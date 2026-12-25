@@ -1,6 +1,6 @@
 [package]
 name = "rust_os"
-version = "2.1.0"
+version = "2.2.0"
 edition = "2021"
 
 [features]
@@ -9,6 +9,8 @@ default = []
 test-boot = []
 test-ro-fault = []
 test-nx-fault = []
+test-smap-fault = []
+test-kguard-fault = []
 test-ring3 = []
 
 [dependencies]

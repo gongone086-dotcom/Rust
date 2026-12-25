@@ -197,7 +197,47 @@ pub fn sha256_self_test() -> bool {
     sha256(b"abc") == EXPECTED
 }
 
+/// Pure `no_std` RFC 2104 HMAC-SHA256.
+pub fn hmac_sha256(key: &[u8], data: &[u8]) -> Sha256Digest {
+    let mut k_block = [0u8; 64];
+    if key.len() > 64 {
+        let hashed = sha256(key);
+        k_block[..32].copy_from_slice(&hashed);
+    } else {
+        k_block[..key.len()].copy_from_slice(key);
+    }
+
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5Cu8; 64];
+    for i in 0..64 {
+        ipad[i] ^= k_block[i];
+        opad[i] ^= k_block[i];
+    }
+
+    let mut inner = Sha256::new();
+    inner.update(&ipad);
+    inner.update(data);
+    let inner_digest = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(&opad);
+    outer.update(&inner_digest);
+    outer.finalize()
+}
+
+/// Verifies HMAC-SHA256 against RFC 4231 Test Case 2 (`"Jefe"` / `"what do ya want for nothing?"`).
+pub fn hmac_self_test() -> bool {
+    const EXPECTED: Sha256Digest = [
+        0x5b, 0xdc, 0xc1, 0x46, 0xbf, 0x60, 0x75, 0x4e,
+        0x6a, 0x04, 0x24, 0x26, 0x08, 0x95, 0x75, 0xc7,
+        0x5a, 0x00, 0x3f, 0x08, 0x9d, 0x27, 0x39, 0x83,
+        0x9d, 0xec, 0x58, 0xb9, 0x64, 0xec, 0x38, 0x43,
+    ];
+    hmac_sha256(b"Jefe", b"what do ya want for nothing?") == EXPECTED
+}
+
 fn compute_entry_hash(
+    hmac_key: &Sha256Digest,
     prev_hash: &Sha256Digest,
     seq: u64,
     tick: u64,
@@ -206,15 +246,30 @@ fn compute_entry_hash(
     code: u64,
     message: &str,
 ) -> Sha256Digest {
-    let mut h = Sha256::new();
-    h.update(prev_hash);
-    h.update(&seq.to_le_bytes());
-    h.update(&tick.to_le_bytes());
-    h.update(&[severity as u8, kind as u8]);
-    h.update(&code.to_le_bytes());
-    h.update(&(message.len() as u32).to_le_bytes());
-    h.update(message.as_bytes());
-    h.finalize()
+    let mut k_block = [0u8; 64];
+    k_block[..32].copy_from_slice(hmac_key);
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5Cu8; 64];
+    for i in 0..64 {
+        ipad[i] ^= k_block[i];
+        opad[i] ^= k_block[i];
+    }
+
+    let mut inner = Sha256::new();
+    inner.update(&ipad);
+    inner.update(prev_hash);
+    inner.update(&seq.to_le_bytes());
+    inner.update(&tick.to_le_bytes());
+    inner.update(&[severity as u8, kind as u8]);
+    inner.update(&code.to_le_bytes());
+    inner.update(&(message.len() as u32).to_le_bytes());
+    inner.update(message.as_bytes());
+    let inner_digest = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(&opad);
+    outer.update(&inner_digest);
+    outer.finalize()
 }
 
 pub struct AuditLog {
@@ -224,6 +279,8 @@ pub struct AuditLog {
     next_seq: u64,
     current_tick: u64,
     overwritten_count: u64,
+    /// Per-boot HMAC-SHA256 secret key initialized from RDRAND/RDTSC entropy.
+    hmac_key: Sha256Digest,
     /// Anchor hash of the last evicted entry (or zeros before wrap), keeping chain integrity intact.
     anchor_hash: Sha256Digest,
     last_hash: Sha256Digest,
@@ -238,9 +295,43 @@ impl AuditLog {
             next_seq: 1,
             current_tick: 0,
             overwritten_count: 0,
+            hmac_key: [0; 32],
             anchor_hash: [0; 32],
             last_hash: [0; 32],
         }
+    }
+
+    /// Installs a per-boot secret HMAC key (must be called before recording entries,
+    /// or re-chains existing stored entries under the new key).
+    pub fn set_hmac_key(&mut self, key: Sha256Digest) {
+        self.hmac_key = key;
+        if self.count == 0 {
+            return;
+        }
+        let start = if self.count < LOG_CAPACITY {
+            0
+        } else {
+            self.write_idx
+        };
+        let mut prev = self.anchor_hash;
+        for i in 0..self.count {
+            let idx = (start + i) % LOG_CAPACITY;
+            if let Some(entry) = self.entries[idx].as_mut() {
+                entry.prev_hash = prev;
+                entry.entry_hash = compute_entry_hash(
+                    &self.hmac_key,
+                    &prev,
+                    entry.seq,
+                    entry.tick,
+                    entry.severity,
+                    entry.kind,
+                    entry.code,
+                    entry.message,
+                );
+                prev = entry.entry_hash;
+            }
+        }
+        self.last_hash = prev;
     }
 
     pub fn record(
@@ -253,7 +344,16 @@ impl AuditLog {
         let seq = self.next_seq;
         let tick = self.current_tick;
         let prev_hash = self.last_hash;
-        let entry_hash = compute_entry_hash(&prev_hash, seq, tick, severity, kind, code, message);
+        let entry_hash = compute_entry_hash(
+            &self.hmac_key,
+            &prev_hash,
+            seq,
+            tick,
+            severity,
+            kind,
+            code,
+            message,
+        );
 
         let entry = AuditEntry {
             seq,
@@ -285,7 +385,7 @@ impl AuditLog {
         self.current_tick = self.current_tick.saturating_add(1);
     }
 
-    /// Verifies the full SHA-256 chain starting from `anchor_hash` through `last_hash`.
+    /// Verifies the full HMAC-SHA256 chain starting from `anchor_hash` through `last_hash`.
     pub fn verify_integrity(&self) -> bool {
         if self.count == 0 {
             return self.last_hash == self.anchor_hash;
@@ -306,6 +406,7 @@ impl AuditLog {
                 return false;
             }
             let recomputed = compute_entry_hash(
+                &self.hmac_key,
                 &entry.prev_hash,
                 entry.seq,
                 entry.tick,
@@ -346,14 +447,14 @@ impl AuditLog {
         };
 
         serial::_print_panic(format_args!(
-            "--- [RustOS SHA-256 Security Audit Log (anchor={:02x}{:02x}{:02x}{:02x}..)] ---\n",
+            "--- [RustOS HMAC-SHA256 Security Audit Log (anchor={:02x}{:02x}{:02x}{:02x}..)] ---\n",
             self.anchor_hash[0], self.anchor_hash[1], self.anchor_hash[2], self.anchor_hash[3]
         ));
         for i in 0..self.count {
             let idx = (start + i) % LOG_CAPACITY;
             if let Some(entry) = self.entries[idx] {
                 serial::_print_panic(format_args!(
-                    "  #{} [t={} {:?} {:?}] code=0x{:x} sha256={:02x}{:02x}{:02x}{:02x}{:02x}{:02x}.. | {}\n",
+                    "  #{} [t={} {:?} {:?}] code=0x{:x} hmac={:02x}{:02x}{:02x}{:02x}{:02x}{:02x}.. | {}\n",
                     entry.seq,
                     entry.tick,
                     entry.severity,
@@ -381,6 +482,18 @@ impl AuditLog {
 }
 
 pub static AUDIT_LOG: Mutex<AuditLog> = Mutex::new(AuditLog::new());
+
+/// Keys the audit log with 256 bits of boot entropy from RDRAND/RDTSC.
+pub fn init_hmac_key() {
+    let mut key = [0u8; 32];
+    for i in 0..4 {
+        let word = crate::cpu_security::aslr_random_u64();
+        key[i * 8..i * 8 + 8].copy_from_slice(&word.to_le_bytes());
+    }
+    interrupts::without_interrupts(|| {
+        AUDIT_LOG.lock().set_hmac_key(key);
+    });
+}
 
 pub fn record(severity: Severity, kind: EventKind, code: u64, message: &'static str) {
     interrupts::without_interrupts(|| {

@@ -56,6 +56,7 @@ extern "C" {
 pub enum InterruptIndex {
     Timer = PIC_1_OFFSET,
     Keyboard,
+    Serial1 = PIC_1_OFFSET + 4,
 }
 
 impl InterruptIndex {
@@ -112,6 +113,7 @@ lazy_static! {
         // Hardware IRQs
         idt[InterruptIndex::Timer.as_usize()].set_handler_fn(timer_interrupt_handler);
         idt[InterruptIndex::Keyboard.as_usize()].set_handler_fn(keyboard_interrupt_handler);
+        idt[InterruptIndex::Serial1.as_usize()].set_handler_fn(serial1_interrupt_handler);
 
         // Legacy Ring 3 syscall gate (int 0x80)
         unsafe {
@@ -124,12 +126,17 @@ lazy_static! {
     };
 }
 
-/// Loads IDT and initializes chained 8259 PICs.
+/// Loads IDT, initializes chained 8259 PICs, and enables COM1 RX IRQ4.
 pub fn init() {
     IDT.load();
     unsafe {
-        PICS.lock().initialize();
+        let mut pics = PICS.lock();
+        pics.initialize();
+        let [m1, m2] = pics.read_masks();
+        // Ensure IRQ0 (timer), IRQ1 (keyboard), and IRQ4 (COM1 RX) are unmasked.
+        pics.write_masks(m1 & !((1 << 0) | (1 << 1) | (1 << 4)), m2);
     }
+    serial::enable_rx_interrupt();
 }
 
 fn emit_fault_safe(title: &str, code: u64, stack_frame: &InterruptStackFrame) {
@@ -344,6 +351,32 @@ extern "x86-interrupt" fn page_fault_handler(
         });
     }
 
+    #[cfg(feature = "test-smap-fault")]
+    {
+        // Under SMAP, a supervisor read of a present USER_ACCESSIBLE page without STAC faults
+        // with PF_PRESENT=true, PF_USER=false.
+        let ok = addr.as_u64() == crate::memory::USER_STACK_PAGE && pf_present && !pf_user;
+        serial::_print_panic(format_args!("[SMAP_TEST] verified={}\n", ok));
+        crate::qemu::exit_qemu(if ok {
+            crate::qemu::QemuExitCode::Success
+        } else {
+            crate::qemu::QemuExitCode::Failed
+        });
+    }
+
+    #[cfg(feature = "test-kguard-fault")]
+    {
+        let guard = crate::memory::KERNEL_STACK_ARENA_BASE
+            + crate::memory::KERNEL_STACK_SLOT_STRIDE;
+        let ok = addr.as_u64() == guard && !pf_present;
+        serial::_print_panic(format_args!("[KGUARD_TEST] verified={}\n", ok));
+        crate::qemu::exit_qemu(if ok {
+            crate::qemu::QemuExitCode::Success
+        } else {
+            crate::qemu::QemuExitCode::Failed
+        });
+    }
+
     if from_user {
         let pid = process::current_pid().map(|p| p.0).unwrap_or(0);
         vga_buffer::_print_panic(format_args!(
@@ -449,5 +482,13 @@ extern "x86-interrupt" fn keyboard_interrupt_handler(_stack_frame: InterruptStac
     unsafe {
         PICS.lock()
             .notify_end_of_interrupt(InterruptIndex::Keyboard.as_u8());
+    }
+}
+
+extern "x86-interrupt" fn serial1_interrupt_handler(_stack_frame: InterruptStackFrame) {
+    serial::on_rx_irq();
+    unsafe {
+        PICS.lock()
+            .notify_end_of_interrupt(InterruptIndex::Serial1.as_u8());
     }
 }

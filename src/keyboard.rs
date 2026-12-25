@@ -177,7 +177,9 @@ pub fn poll_serial_byte() -> Option<u8> {
     None
 }
 
-/// Pops a byte from either PS/2 keyboard buffer or COM1 serial RX.
+/// Pops a byte from PS/2 keyboard buffer or IRQ4-buffered COM1 serial RX.
 pub fn pop_input_byte() -> Option<u8> {
-    pop_byte().or_else(poll_serial_byte)
+    pop_byte()
+        .or_else(crate::serial::pop_rx_byte)
+        .or_else(poll_serial_byte)
 }

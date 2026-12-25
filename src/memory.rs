@@ -875,107 +875,103 @@ pub fn memory_stats(memory_map: &MemoryMap) -> (usize, u64) {
     (regions, total_bytes)
 }
 
-/// Maximum number of freed physical frames tracked directly in the O(1) free-list stack.
-const FREE_LIST_CAPACITY: usize = 4096;
+/// Physical frame bitmap covering up to 512 MiB (131,072 x 4 KiB frames) in 16 KiB RAM.
+const BITMAP_WORDS: usize = 2048;
+const BITMAP_FRAMES: usize = BITMAP_WORDS * 64;
 
-/// O(1) physical frame allocator with free-frame reclamation.
+/// Bitmap-backed physical frame allocator with double-free protection and O(1) word scanning.
+/// Bit = `1` means the 4 KiB frame is free & usable; `0` means allocated or reserved.
 pub struct BootInfoFrameAllocator {
-    memory_map: &'static MemoryMap,
-    region_idx: usize,
-    next_addr: u64,
+    bitmap: [u64; BITMAP_WORDS],
+    search_hint: usize,
     total_usable: usize,
     total_allocs: usize,
     total_frees: usize,
-    free_stack: [u64; FREE_LIST_CAPACITY],
-    free_top: usize,
 }
 
 impl BootInfoFrameAllocator {
     pub unsafe fn init(memory_map: &'static MemoryMap) -> Self {
+        let mut bitmap = [0u64; BITMAP_WORDS];
         let mut total_usable = 0usize;
+
         for r in memory_map.iter() {
-            if r.region_type == MemoryRegionType::Usable {
-                let start = match r.range.start_addr().checked_add(PAGE_SIZE - 1) {
-                    Some(v) => v & !(PAGE_SIZE - 1),
-                    None => continue,
-                };
-                let end = r.range.end_addr() & !(PAGE_SIZE - 1);
-                if start < end {
-                    total_usable += ((end - start) / PAGE_SIZE) as usize;
+            if r.region_type != MemoryRegionType::Usable {
+                continue;
+            }
+            let start = match r.range.start_addr().checked_add(PAGE_SIZE - 1) {
+                Some(v) => v & !(PAGE_SIZE - 1),
+                None => continue,
+            };
+            let end = r.range.end_addr() & !(PAGE_SIZE - 1);
+            let mut addr = start;
+            while addr + PAGE_SIZE <= end {
+                let idx = (addr / PAGE_SIZE) as usize;
+                if idx >= BITMAP_FRAMES {
+                    break;
                 }
+                let word = idx / 64;
+                let bit = idx % 64;
+                if (bitmap[word] & (1u64 << bit)) == 0 {
+                    bitmap[word] |= 1u64 << bit;
+                    total_usable += 1;
+                }
+                addr += PAGE_SIZE;
             }
         }
+
         BootInfoFrameAllocator {
-            memory_map,
-            region_idx: 0,
-            next_addr: 0,
+            bitmap,
+            search_hint: 0,
             total_usable,
             total_allocs: 0,
             total_frees: 0,
-            free_stack: [0; FREE_LIST_CAPACITY],
-            free_top: 0,
         }
-    }
-
-    fn bump_allocate(&mut self) -> Option<PhysFrame<Size4KiB>> {
-        let regions = self.memory_map.iter();
-        let slice_len = regions.len();
-        while self.region_idx < slice_len {
-            let r = self.memory_map.iter().nth(self.region_idx)?;
-            if r.region_type != MemoryRegionType::Usable {
-                self.region_idx += 1;
-                self.next_addr = 0;
-                continue;
-            }
-            let start = r.range.start_addr().checked_add(PAGE_SIZE - 1)? & !(PAGE_SIZE - 1);
-            let end = r.range.end_addr() & !(PAGE_SIZE - 1);
-            let cur = if self.next_addr < start {
-                start
-            } else {
-                self.next_addr
-            };
-            if cur + PAGE_SIZE <= end {
-                self.next_addr = cur + PAGE_SIZE;
-                return Some(PhysFrame::containing_address(PhysAddr::new(cur)));
-            }
-            self.region_idx += 1;
-            self.next_addr = 0;
-        }
-        None
     }
 
     pub fn deallocate_frame(&mut self, frame: PhysFrame<Size4KiB>) {
-        let addr = frame.start_address().as_u64();
-        if self.free_top < FREE_LIST_CAPACITY {
-            self.free_stack[self.free_top] = addr;
-            self.free_top += 1;
+        let idx = (frame.start_address().as_u64() / PAGE_SIZE) as usize;
+        if idx >= BITMAP_FRAMES {
+            return;
         }
-        self.total_frees += 1;
+        let word = idx / 64;
+        let bit = idx % 64;
+        // Guard against double-free.
+        if (self.bitmap[word] & (1u64 << bit)) == 0 {
+            self.bitmap[word] |= 1u64 << bit;
+            if word < self.search_hint {
+                self.search_hint = word;
+            }
+            self.total_frees += 1;
+        }
     }
 
     pub fn stats(&self) -> FrameStats {
+        let live = self.total_allocs.saturating_sub(self.total_frees);
         FrameStats {
             total_usable: self.total_usable,
-            allocated_live: self.total_allocs.saturating_sub(self.total_frees),
+            allocated_live: live,
             total_allocs: self.total_allocs,
             total_frees: self.total_frees,
-            reusable_free_list: self.free_top,
+            reusable_free_list: self.total_usable.saturating_sub(live),
         }
     }
 }
 
 unsafe impl FrameAllocator<Size4KiB> for BootInfoFrameAllocator {
     fn allocate_frame(&mut self) -> Option<PhysFrame<Size4KiB>> {
-        // Reuse freed frames first (LIFO for warm CPU cache).
-        if self.free_top > 0 {
-            self.free_top -= 1;
-            let addr = self.free_stack[self.free_top];
-            self.total_allocs += 1;
-            return Some(PhysFrame::containing_address(PhysAddr::new(addr)));
+        for offset in 0..BITMAP_WORDS {
+            let w = (self.search_hint + offset) % BITMAP_WORDS;
+            let word = self.bitmap[w];
+            if word != 0 {
+                let bit = word.trailing_zeros() as usize;
+                self.bitmap[w] = word & !(1u64 << bit);
+                self.search_hint = w;
+                self.total_allocs += 1;
+                let phys = ((w * 64 + bit) as u64) * PAGE_SIZE;
+                return Some(PhysFrame::containing_address(PhysAddr::new(phys)));
+            }
         }
-        let frame = self.bump_allocate()?;
-        self.total_allocs += 1;
-        Some(frame)
+        None
     }
 }
 

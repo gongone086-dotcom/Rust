@@ -101,6 +101,19 @@ impl Writer {
         self.color_code = ColorCode::new(foreground, background);
     }
 
+    pub fn backspace(&mut self) {
+        if self.column_position > 0 {
+            self.column_position -= 1;
+            let row = BUFFER_HEIGHT - 1;
+            let col = self.column_position;
+            let color_code = self.color_code;
+            self.buffer.chars[row][col].write(ScreenChar {
+                ascii_character: b' ',
+                color_code,
+            });
+        }
+    }
+
     fn new_line(&mut self) {
         for row in 1..BUFFER_HEIGHT {
             for col in 0..BUFFER_WIDTH {
@@ -183,4 +196,10 @@ pub fn try_set_color(foreground: Color, background: Color) {
     if let Some(mut writer) = WRITER.try_lock() {
         writer.set_color(foreground, background);
     }
+}
+
+pub fn backspace() {
+    interrupts::without_interrupts(|| {
+        WRITER.lock().backspace();
+    });
 }

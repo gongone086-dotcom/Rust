@@ -1,0 +1,15 @@
+[package]
+name = "rust_app"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "rust_app"
+path = "src/main.rs"
+test = false
+bench = false
+
+[profile.release]
+opt-level = "s"
+panic = "abort"
+lto = true

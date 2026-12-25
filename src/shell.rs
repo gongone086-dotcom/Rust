@@ -1,5 +1,5 @@
 use crate::{
-    allocator, cpu_security, initrd, ipc, keyboard, memory, print, println, process,
+    allocator, cpu_security, initrd, ipc, keyboard, memory, print, println, process, ramfs,
     security_log, serial_print, serial_println, vga_buffer,
 };
 use x86_64::instructions::port::Port;
@@ -34,18 +34,22 @@ fn parse_u32(s: &str) -> Option<u32> {
 
 fn cmd_help() {
     out_line("Available commands:");
-    out_line("  help          - Show this help");
-    out_line("  ps            - List processes (PID, state, priv, ticks, caps, frames)");
-    out_line("  mem           - Show frame allocator & kernel heap usage");
-    out_line("  log           - Dump SHA-256 audit log to serial");
-    out_line("  verify        - Verify SHA-256 audit chain + NIST vector");
-    out_line("  spawn <name>  - Spawn Ring 3 ELF64 (hello, fast, ipc_tx, ipc_rx, fault_pf, fault_gp, sandbox)");
-    out_line("  kill <pid>    - Terminate process by PID");
-    out_line("  reap          - Reap terminated processes & reclaim physical frames");
-    out_line("  aslr          - Show CPU security flags & ASLR sample");
-    out_line("  ipc           - Show IPC channel stats & run ping test");
-    out_line("  clear         - Clear VGA screen");
-    out_line("  reboot        - Reboot machine");
+    out_line("  help              - Show this help");
+    out_line("  ps                - List processes (PID, state, priv, ticks, caps, frames)");
+    out_line("  mem               - Show bitmap frame allocator & kernel heap usage");
+    out_line("  log               - Dump HMAC-SHA256 audit log to serial");
+    out_line("  verify            - Verify HMAC-SHA256 audit chain + NIST/RFC4231 vectors");
+    out_line("  spawn <name>      - Spawn Ring 3 ELF64 (hello, fast, rust_app, iso_a, iso_b, ipc_tx, ipc_rx, fault_pf, fault_gp, sandbox)");
+    out_line("  kill <pid>        - Terminate process by PID");
+    out_line("  reap              - Reap terminated processes & reclaim physical frames");
+    out_line("  ls                - List files in RamFS");
+    out_line("  cat <file>        - Print file contents from RamFS");
+    out_line("  write <f> <text>  - Write text file into RamFS");
+    out_line("  rm <file>         - Remove writable file from RamFS");
+    out_line("  aslr              - Show CPU security flags & ASLR sample");
+    out_line("  ipc               - Show IPC channel stats & run ping test");
+    out_line("  clear             - Clear VGA screen");
+    out_line("  reboot            - Reboot machine");
 }
 
 fn cmd_ps() {
@@ -114,16 +118,89 @@ fn cmd_mem() {
 fn cmd_verify() {
     let chain_ok = security_log::verify_integrity();
     let nist_ok = security_log::sha256_self_test();
+    let hmac_ok = security_log::hmac_self_test();
     let anchor = security_log::anchor_prefix();
     let (stored, total, over, drop) = security_log::stats();
     println!(
-        "SHA-256 chain_ok={} nist_ok={} stored={} total={} over={} drop={} anchor={:02x}{:02x}{:02x}{:02x}",
-        chain_ok, nist_ok, stored, total, over, drop, anchor[0], anchor[1], anchor[2], anchor[3]
+        "HMAC-SHA256 chain_ok={} nist_ok={} rfc4231_ok={} stored={} total={} over={} drop={} anchor={:02x}{:02x}{:02x}{:02x}",
+        chain_ok, nist_ok, hmac_ok, stored, total, over, drop, anchor[0], anchor[1], anchor[2], anchor[3]
     );
     serial_println!(
-        "SHA-256 chain_ok={} nist_ok={} stored={} total={} over={} drop={} anchor={:02x}{:02x}{:02x}{:02x}",
-        chain_ok, nist_ok, stored, total, over, drop, anchor[0], anchor[1], anchor[2], anchor[3]
+        "HMAC-SHA256 chain_ok={} nist_ok={} rfc4231_ok={} stored={} total={} over={} drop={} anchor={:02x}{:02x}{:02x}{:02x}",
+        chain_ok, nist_ok, hmac_ok, stored, total, over, drop, anchor[0], anchor[1], anchor[2], anchor[3]
     );
+}
+
+fn cmd_ls() {
+    let files = ramfs::list();
+    for (name, size, ro) in files {
+        let mode = if ro { "r-" } else { "rw" };
+        println!("  {} {:>6}B  {}", mode, size, name);
+        serial_println!("  {} {:>6}B  {}", mode, size, name);
+    }
+    println!("  r-  (initrd ELF64): {:?}", initrd::PROGRAM_NAMES);
+    serial_println!("  r-  (initrd ELF64): {:?}", initrd::PROGRAM_NAMES);
+}
+
+fn cmd_cat(name: &str) {
+    if name.is_empty() {
+        out_line("Usage: cat <file>");
+        return;
+    }
+    match ramfs::read(name) {
+        Some(data) => match core::str::from_utf8(&data) {
+            Ok(s) => {
+                print!("{}", s);
+                serial_print!("{}", s);
+                if !s.ends_with('\n') {
+                    println!();
+                    serial_println!();
+                }
+            }
+            Err(_) => {
+                println!("<binary {} bytes>", data.len());
+                serial_println!("<binary {} bytes>", data.len());
+            }
+        },
+        None => out_line("File not found."),
+    }
+}
+
+fn cmd_write(arg: &str) {
+    let mut parts = arg.splitn(2, ' ');
+    let name = parts.next().unwrap_or("").trim();
+    let content = parts.next().unwrap_or("");
+    if name.is_empty() || content.is_empty() {
+        out_line("Usage: write <file> <text>");
+        return;
+    }
+    match ramfs::write(name, content.as_bytes()) {
+        Ok(n) => {
+            println!("Wrote {} bytes to '{}'", n, name);
+            serial_println!("Wrote {} bytes to '{}'", n, name);
+        }
+        Err(e) => {
+            println!("write failed: {}", e);
+            serial_println!("write failed: {}", e);
+        }
+    }
+}
+
+fn cmd_rm(name: &str) {
+    if name.is_empty() {
+        out_line("Usage: rm <file>");
+        return;
+    }
+    match ramfs::remove(name) {
+        Ok(()) => {
+            println!("Removed '{}'", name);
+            serial_println!("Removed '{}'", name);
+        }
+        Err(e) => {
+            println!("rm failed: {}", e);
+            serial_println!("rm failed: {}", e);
+        }
+    }
 }
 
 fn cmd_spawn(arg: &str) {
@@ -225,6 +302,10 @@ pub fn execute_line(line: &str) {
             out_line("Audit log dumped to serial.");
         }
         "verify" => cmd_verify(),
+        "ls" => cmd_ls(),
+        "cat" => cmd_cat(arg),
+        "write" => cmd_write(arg),
+        "rm" => cmd_rm(arg),
         "spawn" => cmd_spawn(arg),
         "kill" => cmd_kill(arg),
         "reap" => cmd_reap(),
@@ -239,7 +320,7 @@ pub fn execute_line(line: &str) {
     }
 }
 
-/// Runs the interactive kernel shell reading from both PS/2 keyboard and COM1 serial.
+/// Runs the interactive kernel shell reading from both PS/2 keyboard and COM1 serial (IRQ4).
 pub fn run() -> ! {
     out_line("Interactive shell ready. Type 'help' for commands.");
     print_both_prompt();
@@ -265,6 +346,7 @@ pub fn run() -> ! {
                 0x08 | 0x7F => {
                     if line_len > 0 {
                         line_len -= 1;
+                        vga_buffer::backspace();
                         serial_print!("\x08 \x08");
                     }
                 }
@@ -281,7 +363,6 @@ pub fn run() -> ! {
             }
         }
 
-        // Brief yield/halt keeps CPU usage low while remaining responsive to IRQs & serial.
         x86_64::instructions::hlt();
     }
 }

@@ -6,7 +6,9 @@
     any(
         feature = "test-ring3",
         feature = "test-ro-fault",
-        feature = "test-nx-fault"
+        feature = "test-nx-fault",
+        feature = "test-smap-fault",
+        feature = "test-kguard-fault"
     ),
     allow(dead_code)
 )]
@@ -33,9 +35,12 @@ mod process;
     feature = "test-boot",
     feature = "test-ring3",
     feature = "test-ro-fault",
-    feature = "test-nx-fault"
+    feature = "test-nx-fault",
+    feature = "test-smap-fault",
+    feature = "test-kguard-fault"
 ))]
 mod qemu;
+mod ramfs;
 mod security_log;
 mod serial;
 mod shell;
@@ -81,21 +86,22 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     vga_buffer::clear_screen();
     vga_buffer::set_color(vga_buffer::Color::LightCyan, vga_buffer::Color::Black);
     println!("========================================");
-    println!("     Welcome to RustOS Kernel v2.1.0    ");
+    println!("     Welcome to RustOS Kernel v2.2.0    ");
     println!("========================================");
     println!();
-
-    security_log::record(
-        security_log::Severity::Info,
-        security_log::EventKind::Boot,
-        5,
-        "Kernel v2.1.0 boot started",
-    );
 
     gdt::init();
     interrupts::init();
     memory::enable_memory_protections();
     let sec_features = cpu_security::init();
+    security_log::init_hmac_key();
+
+    security_log::record(
+        security_log::Severity::Info,
+        security_log::EventKind::Boot,
+        5,
+        "Kernel v2.2.0 boot started",
+    );
 
     let phys_mem_offset = VirtAddr::new(boot_info.physical_memory_offset);
     unsafe {
@@ -108,12 +114,19 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     let mem_report = memory::setup_memory_policies();
     let mem_all_ok = matches!(mem_report, Ok(ref r) if r.all_verified());
 
-    // Initialize kernel heap allocator (now that HEAP_START..HEAP_START+HEAP_SIZE is mapped).
-    let heap_ok = if matches!(mem_report, Ok(ref r) if r.heap_mapped) {
+    // Initialize kernel heap allocator & RamFS.
+    let (heap_ok, ramfs_ok) = if matches!(mem_report, Ok(ref r) if r.heap_mapped) {
         unsafe { allocator::init() };
-        allocator::self_test()
+        let h_ok = allocator::self_test();
+        let r_ok = if h_ok {
+            ramfs::init();
+            ramfs::self_test()
+        } else {
+            false
+        };
+        (h_ok, r_ok)
     } else {
-        false
+        (false, false)
     };
 
     // Initialize fast SYSCALL/SYSRET MSR path and IPC channels.
@@ -128,6 +141,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
 
     let elf_wx_ok = elf::self_test_wx_rejection();
     let sha256_ok = security_log::sha256_self_test();
+    let hmac_ok = security_log::hmac_self_test();
 
     match mem_report {
         Ok(r) if r.all_verified() => {
@@ -193,16 +207,18 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         interrupts_after
     );
     println!(
-        "[{}] Heap={} ELF_WX={} IPC={} SHA256={} MSR={}",
-        if heap_ok && elf_wx_ok && ipc_ok && sha256_ok {
+        "[{}] Heap={} RamFS={} ELF_WX={} IPC={} SHA256={} HMAC={} MSR={}",
+        if heap_ok && ramfs_ok && elf_wx_ok && ipc_ok && sha256_ok && hmac_ok {
             "OK"
         } else {
             "FAIL"
         },
         heap_ok,
+        ramfs_ok,
         elf_wx_ok,
         ipc_ok,
         sha256_ok,
+        hmac_ok,
         syscall_msr_ok
     );
     println!(
@@ -218,7 +234,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         sc_kptr, sc_gap, sc_ovf, non_canonical_blocked, sc_wx_blocked, sc_unk
     );
     println!(
-        "[OK] Audit Log (SHA-256): stored={} total={} over={} drop={} hash_ok={}",
+        "[OK] Audit Log (HMAC-SHA256): stored={} total={} over={} drop={} hash_ok={}",
         stored_logs, total_logs, overwritten_logs, contention_dropped, log_ok
     );
 
@@ -231,9 +247,10 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     );
 
     serial_println!(
-        "[RustOS v2.1.0] Boot OK | mem_ok={} | heap_ok={} | kguard_ok={} | elf_wx_ok={} | ipc_ok={} | sc_ok={} | noncanon={} | ctx_ok={} | hash_ok={} | sha256_ok={} | msr_ok={} | smep={} | smap={} | umip={} | rdrand={}",
+        "[RustOS v2.2.0] Boot OK | mem_ok={} | heap_ok={} | ramfs_ok={} | kguard_ok={} | elf_wx_ok={} | ipc_ok={} | sc_ok={} | noncanon={} | ctx_ok={} | hash_ok={} | sha256_ok={} | hmac_ok={} | msr_ok={} | smep={} | smap={} | umip={} | rdrand={}",
         mem_all_ok,
         heap_ok,
+        ramfs_ok,
         kguard_ok,
         elf_wx_ok,
         ipc_ok,
@@ -242,6 +259,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         ctx_ok,
         log_ok,
         sha256_ok,
+        hmac_ok,
         syscall_msr_ok,
         sec_features.smep,
         sec_features.smap,
@@ -267,6 +285,23 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         qemu::exit_qemu(qemu::QemuExitCode::Failed);
     }
 
+    #[cfg(feature = "test-smap-fault")]
+    unsafe {
+        serial_println!("[TEST] Reading user page directly without STAC (expect SMAP #PF)...");
+        let ptr = memory::USER_STACK_PAGE as *const u64;
+        let _val = ptr.read_volatile();
+        qemu::exit_qemu(qemu::QemuExitCode::Failed);
+    }
+
+    #[cfg(feature = "test-kguard-fault")]
+    unsafe {
+        let guard = memory::KERNEL_STACK_ARENA_BASE + memory::KERNEL_STACK_SLOT_STRIDE;
+        serial_println!("[TEST] Touching unmapped kernel stack guard page at 0x{:x}...", guard);
+        let ptr = guard as *mut u64;
+        ptr.write_volatile(0xBAD);
+        qemu::exit_qemu(qemu::QemuExitCode::Failed);
+    }
+
     #[cfg(feature = "test-ring3")]
     {
         run_ring3_test_suite();
@@ -274,7 +309,6 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
 
     #[cfg(all(feature = "test-boot", not(feature = "test-ring3")))]
     {
-        // Let timer IRQ wake demo_worker at least once, then exit fast via isa-debug-exit.
         for _ in 0..20 {
             if DEMO_WORKER_WOKE_FROM_HLT.load(Ordering::Acquire) {
                 break;
@@ -285,6 +319,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         let woke = DEMO_WORKER_WOKE_FROM_HLT.load(Ordering::Acquire);
         let all_ok = mem_all_ok
             && heap_ok
+            && ramfs_ok
             && kguard_ok
             && elf_wx_ok
             && ipc_ok
@@ -292,6 +327,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
             && ctx_ok
             && log_ok
             && sha256_ok
+            && hmac_ok
             && syscall_msr_ok
             && woke;
         security_log::dump_to_serial_safe();
@@ -310,13 +346,16 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
 fn run_ring3_test_suite() -> ! {
     serial_println!("[RING3_SUITE] Starting multi-process Ring 3 ELF64 isolation tests...");
 
-    // Ensure demo_worker isn't distracting the deterministic test sequence.
+    // Terminate demo_worker so the test sequence is deterministic.
     let _ = process::terminate(process::ProcessId(1), 0);
     let _ = process::reap_terminated();
 
-    let spawn_list: [(&str, u64); 7] = [
+    let spawn_list: [(&str, u64); 10] = [
         ("hello", process::CAPS_STANDARD_USER),
         ("fast", process::CAPS_STANDARD_USER),
+        ("rust_app", process::CAPS_STANDARD_USER),
+        ("iso_a", process::CAPS_STANDARD_USER),
+        ("iso_b", process::CAPS_STANDARD_USER),
         ("ipc_tx", process::CAPS_STANDARD_USER),
         ("ipc_rx", process::CAPS_STANDARD_USER),
         ("sandbox", process::CAPS_SANDBOX_USER),
@@ -339,8 +378,7 @@ fn run_ring3_test_suite() -> ! {
         spawned += 1;
     }
 
-    // Drive scheduler cooperatively until all Ring 3 processes finish or fault.
-    for _ in 0..200 {
+    for _ in 0..300 {
         let (active, _ready, _curr) = process::stats();
         if active <= 1 {
             break;
@@ -354,7 +392,7 @@ fn run_ring3_test_suite() -> ! {
     let log_ok = security_log::verify_integrity();
 
     serial_println!(
-        "[RING3_SUITE] Done: spawned={} reaped_now={} total_reaped={} reclaimed_frames={} live_frames={} free_list={} audit_ok={}",
+        "[RING3_SUITE] Done: spawned={} reaped_now={} total_reaped={} reclaimed_frames={} live_frames={} free_frames={} audit_ok={}",
         spawned,
         reaped_procs,
         total_reaped_procs,
@@ -396,7 +434,9 @@ fn panic(info: &PanicInfo) -> ! {
         feature = "test-boot",
         feature = "test-ring3",
         feature = "test-ro-fault",
-        feature = "test-nx-fault"
+        feature = "test-nx-fault",
+        feature = "test-smap-fault",
+        feature = "test-kguard-fault"
     ))]
     qemu::exit_qemu(qemu::QemuExitCode::Failed);
     hlt_loop();

@@ -14,6 +14,9 @@ concurrency:
   group: rustos-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+
 jobs:
   build-and-qemu:
     name: Build and boot RustOS
@@ -58,9 +61,10 @@ jobs:
             > ci-artifacts/serial-boot.log 2>&1 || status=$?
           cat ci-artifacts/serial-boot.log
           test "$status" -eq 33
-          grep -Fq "[RustOS v2.1.0] Boot OK" ci-artifacts/serial-boot.log
+          grep -Fq "[RustOS v2.2.0] Boot OK" ci-artifacts/serial-boot.log
           grep -Fq "mem_ok=true" ci-artifacts/serial-boot.log
           grep -Fq "heap_ok=true" ci-artifacts/serial-boot.log
+          grep -Fq "ramfs_ok=true" ci-artifacts/serial-boot.log
           grep -Fq "kguard_ok=true" ci-artifacts/serial-boot.log
           grep -Fq "elf_wx_ok=true" ci-artifacts/serial-boot.log
           grep -Fq "ipc_ok=true" ci-artifacts/serial-boot.log
@@ -69,6 +73,7 @@ jobs:
           grep -Fq "ctx_ok=true" ci-artifacts/serial-boot.log
           grep -Fq "hash_ok=true" ci-artifacts/serial-boot.log
           grep -Fq "sha256_ok=true" ci-artifacts/serial-boot.log
+          grep -Fq "hmac_ok=true" ci-artifacts/serial-boot.log
           grep -Fq "msr_ok=true" ci-artifacts/serial-boot.log
           grep -Fq "[CONTEXT] demo_worker woke from HLT via timer interrupt" ci-artifacts/serial-boot.log
 
@@ -90,18 +95,20 @@ jobs:
           grep -Fq "Hello from Ring3 ELF (int 0x80)!" ci-artifacts/serial-ring3.log
           grep -Fq "Fast SYSCALL/SYSRET OK!" ci-artifacts/serial-ring3.log
           grep -Fq "BRK+MMAP+WX OK!" ci-artifacts/serial-ring3.log
+          grep -Fq "Hello from REAL Rust Ring3 ELF" ci-artifacts/serial-ring3.log
+          grep -Fq "ISO_A_INTACT" ci-artifacts/serial-ring3.log
+          grep -Fq "ISO_B_ISOLATED" ci-artifacts/serial-ring3.log
           grep -Fq "IPC_RX got:" ci-artifacts/serial-ring3.log
           grep -Fq "IPC_PING_FROM_RING3" ci-artifacts/serial-ring3.log
           grep -Fq "SANDBOX CAP_DENY OK" ci-artifacts/serial-ring3.log
           grep -Fq "kernel alive" ci-artifacts/serial-ring3.log
-          grep -Fq "total_reaped=7" ci-artifacts/serial-ring3.log
+          grep -Fq "total_reaped=10" ci-artifacts/serial-ring3.log
 
       - name: Build & run read-only page fault test (isa-debug-exit)
         shell: bash
         run: |
           set -euo pipefail
           RUSTFLAGS="-D warnings" cargo bootimage --features test-ro-fault
-          cp target/x86_64-rust_os/debug/bootimage-rust_os.bin ci-artifacts/bootimage-ro-fault.bin
           status=0
           timeout --signal=TERM 10s qemu-system-x86_64 \
             -drive format=raw,file=target/x86_64-rust_os/debug/bootimage-rust_os.bin \
@@ -120,7 +127,6 @@ jobs:
         run: |
           set -euo pipefail
           RUSTFLAGS="-D warnings" cargo bootimage --features test-nx-fault
-          cp target/x86_64-rust_os/debug/bootimage-rust_os.bin ci-artifacts/bootimage-nx-fault.bin
           status=0
           timeout --signal=TERM 10s qemu-system-x86_64 \
             -drive format=raw,file=target/x86_64-rust_os/debug/bootimage-rust_os.bin \
@@ -133,6 +139,38 @@ jobs:
           grep -Fq "PF_ADDR=0x444400010000" ci-artifacts/serial-nx-fault.log
           grep -Fq "PF_PRESENT=true" ci-artifacts/serial-nx-fault.log
           grep -Fq "PF_IFETCH=true" ci-artifacts/serial-nx-fault.log
+
+      - name: Build & run SMAP violation test (isa-debug-exit)
+        shell: bash
+        run: |
+          set -euo pipefail
+          RUSTFLAGS="-D warnings" cargo bootimage --features test-smap-fault
+          status=0
+          timeout --signal=TERM 10s qemu-system-x86_64 \
+            -drive format=raw,file=target/x86_64-rust_os/debug/bootimage-rust_os.bin \
+            -display none -serial stdio -no-reboot \
+            -cpu qemu64,+smep,+smap,+umip,+rdrand \
+            -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
+            > ci-artifacts/serial-smap-fault.log 2>&1 || status=$?
+          cat ci-artifacts/serial-smap-fault.log
+          test "$status" -eq 33
+          grep -Fq "[SMAP_TEST] verified=true" ci-artifacts/serial-smap-fault.log
+
+      - name: Build & run kernel stack guard page test (isa-debug-exit)
+        shell: bash
+        run: |
+          set -euo pipefail
+          RUSTFLAGS="-D warnings" cargo bootimage --features test-kguard-fault
+          status=0
+          timeout --signal=TERM 10s qemu-system-x86_64 \
+            -drive format=raw,file=target/x86_64-rust_os/debug/bootimage-rust_os.bin \
+            -display none -serial stdio -no-reboot \
+            -cpu qemu64,+smep,+smap,+umip,+rdrand \
+            -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
+            > ci-artifacts/serial-kguard-fault.log 2>&1 || status=$?
+          cat ci-artifacts/serial-kguard-fault.log
+          test "$status" -eq 33
+          grep -Fq "[KGUARD_TEST] verified=true" ci-artifacts/serial-kguard-fault.log
 
       - name: Upload boot images and serial logs
         if: always()
