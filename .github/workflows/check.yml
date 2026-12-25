@@ -1,0 +1,144 @@
+name: RustOS Build and QEMU Tests
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rustos-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-qemu:
+    name: Build and boot RustOS
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install pinned Rust nightly
+        run: |
+          rustup toolchain install nightly-2026-12-22 -c rust-src -c llvm-tools-preview
+          rustup default nightly-2026-12-22
+
+      - name: Install QEMU and bootimage
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86
+          cargo +nightly-2026-12-22 install bootimage --locked
+          mkdir -p ci-artifacts
+
+      - name: Build default interactive kernel (zero warnings)
+        shell: bash
+        run: |
+          set -euo pipefail
+          RUSTFLAGS="-D warnings" cargo bootimage
+          cp target/x86_64-rust_os/debug/bootimage-rust_os.bin ci-artifacts/bootimage-default.bin
+
+      - name: Build & run boot self-check suite (isa-debug-exit)
+        shell: bash
+        run: |
+          set -euo pipefail
+          RUSTFLAGS="-D warnings" cargo bootimage --features test-boot
+          cp target/x86_64-rust_os/debug/bootimage-rust_os.bin ci-artifacts/bootimage-test-boot.bin
+          status=0
+          timeout --signal=TERM 10s qemu-system-x86_64 \
+            -drive format=raw,file=target/x86_64-rust_os/debug/bootimage-rust_os.bin \
+            -display none -serial stdio -no-reboot \
+            -cpu qemu64,+smep,+smap,+umip,+rdrand \
+            -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
+            > ci-artifacts/serial-boot.log 2>&1 || status=$?
+          cat ci-artifacts/serial-boot.log
+          test "$status" -eq 33
+          grep -Fq "[RustOS v2.1.0] Boot OK" ci-artifacts/serial-boot.log
+          grep -Fq "mem_ok=true" ci-artifacts/serial-boot.log
+          grep -Fq "heap_ok=true" ci-artifacts/serial-boot.log
+          grep -Fq "kguard_ok=true" ci-artifacts/serial-boot.log
+          grep -Fq "elf_wx_ok=true" ci-artifacts/serial-boot.log
+          grep -Fq "ipc_ok=true" ci-artifacts/serial-boot.log
+          grep -Fq "sc_ok=true" ci-artifacts/serial-boot.log
+          grep -Fq "noncanon=true" ci-artifacts/serial-boot.log
+          grep -Fq "ctx_ok=true" ci-artifacts/serial-boot.log
+          grep -Fq "hash_ok=true" ci-artifacts/serial-boot.log
+          grep -Fq "sha256_ok=true" ci-artifacts/serial-boot.log
+          grep -Fq "msr_ok=true" ci-artifacts/serial-boot.log
+          grep -Fq "[CONTEXT] demo_worker woke from HLT via timer interrupt" ci-artifacts/serial-boot.log
+
+      - name: Build & run Ring 3 multi-process ELF64 suite (isa-debug-exit)
+        shell: bash
+        run: |
+          set -euo pipefail
+          RUSTFLAGS="-D warnings" cargo bootimage --features test-ring3
+          cp target/x86_64-rust_os/debug/bootimage-rust_os.bin ci-artifacts/bootimage-ring3.bin
+          status=0
+          timeout --signal=TERM 10s qemu-system-x86_64 \
+            -drive format=raw,file=target/x86_64-rust_os/debug/bootimage-rust_os.bin \
+            -display none -serial stdio -no-reboot \
+            -cpu qemu64,+smep,+smap,+umip,+rdrand \
+            -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
+            > ci-artifacts/serial-ring3.log 2>&1 || status=$?
+          cat ci-artifacts/serial-ring3.log
+          test "$status" -eq 33
+          grep -Fq "Hello from Ring3 ELF (int 0x80)!" ci-artifacts/serial-ring3.log
+          grep -Fq "Fast SYSCALL/SYSRET OK!" ci-artifacts/serial-ring3.log
+          grep -Fq "BRK+MMAP+WX OK!" ci-artifacts/serial-ring3.log
+          grep -Fq "IPC_RX got:" ci-artifacts/serial-ring3.log
+          grep -Fq "IPC_PING_FROM_RING3" ci-artifacts/serial-ring3.log
+          grep -Fq "SANDBOX CAP_DENY OK" ci-artifacts/serial-ring3.log
+          grep -Fq "kernel alive" ci-artifacts/serial-ring3.log
+          grep -Fq "total_reaped=7" ci-artifacts/serial-ring3.log
+
+      - name: Build & run read-only page fault test (isa-debug-exit)
+        shell: bash
+        run: |
+          set -euo pipefail
+          RUSTFLAGS="-D warnings" cargo bootimage --features test-ro-fault
+          cp target/x86_64-rust_os/debug/bootimage-rust_os.bin ci-artifacts/bootimage-ro-fault.bin
+          status=0
+          timeout --signal=TERM 10s qemu-system-x86_64 \
+            -drive format=raw,file=target/x86_64-rust_os/debug/bootimage-rust_os.bin \
+            -display none -serial stdio -no-reboot \
+            -cpu qemu64,+smep,+smap,+umip,+rdrand \
+            -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
+            > ci-artifacts/serial-ro-fault.log 2>&1 || status=$?
+          cat ci-artifacts/serial-ro-fault.log
+          test "$status" -eq 33
+          grep -Fq "PF_ADDR=0x444400000000" ci-artifacts/serial-ro-fault.log
+          grep -Fq "PF_PRESENT=true" ci-artifacts/serial-ro-fault.log
+          grep -Fq "PF_WRITE=true" ci-artifacts/serial-ro-fault.log
+
+      - name: Build & run NX page fault test (isa-debug-exit)
+        shell: bash
+        run: |
+          set -euo pipefail
+          RUSTFLAGS="-D warnings" cargo bootimage --features test-nx-fault
+          cp target/x86_64-rust_os/debug/bootimage-rust_os.bin ci-artifacts/bootimage-nx-fault.bin
+          status=0
+          timeout --signal=TERM 10s qemu-system-x86_64 \
+            -drive format=raw,file=target/x86_64-rust_os/debug/bootimage-rust_os.bin \
+            -display none -serial stdio -no-reboot \
+            -cpu qemu64,+smep,+smap,+umip,+rdrand \
+            -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
+            > ci-artifacts/serial-nx-fault.log 2>&1 || status=$?
+          cat ci-artifacts/serial-nx-fault.log
+          test "$status" -eq 33
+          grep -Fq "PF_ADDR=0x444400010000" ci-artifacts/serial-nx-fault.log
+          grep -Fq "PF_PRESENT=true" ci-artifacts/serial-nx-fault.log
+          grep -Fq "PF_IFETCH=true" ci-artifacts/serial-nx-fault.log
+
+      - name: Upload boot images and serial logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rustos-qemu-results
+          path: ci-artifacts/
+          if-no-files-found: warn
+          retention-days: 14

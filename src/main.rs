@@ -1,0 +1,403 @@
+#![no_std]
+#![no_main]
+#![feature(abi_x86_interrupt)]
+#![deny(unsafe_op_in_unsafe_fn)]
+#![cfg_attr(
+    any(
+        feature = "test-ring3",
+        feature = "test-ro-fault",
+        feature = "test-nx-fault"
+    ),
+    allow(dead_code)
+)]
+
+extern crate alloc;
+
+use bootloader::{entry_point, BootInfo};
+use core::panic::PanicInfo;
+use core::sync::atomic::{AtomicBool, Ordering};
+use x86_64::VirtAddr;
+
+mod allocator;
+mod context;
+mod cpu_security;
+mod elf;
+mod gdt;
+mod initrd;
+mod interrupts;
+mod ipc;
+mod keyboard;
+mod memory;
+mod process;
+#[cfg(any(
+    feature = "test-boot",
+    feature = "test-ring3",
+    feature = "test-ro-fault",
+    feature = "test-nx-fault"
+))]
+mod qemu;
+mod security_log;
+mod serial;
+mod shell;
+mod syscall;
+mod syscall_msr;
+mod user_mode;
+mod vga_buffer;
+
+static DEMO_WORKER_RAN: AtomicBool = AtomicBool::new(false);
+static DEMO_WORKER_WOKE_FROM_HLT: AtomicBool = AtomicBool::new(false);
+
+/// Kernel demo worker verifying context switching, guard-paged stacks, and timer wakeup.
+fn demo_worker_task() -> ! {
+    DEMO_WORKER_RAN.store(true, Ordering::Release);
+    security_log::record(
+        security_log::Severity::Info,
+        security_log::EventKind::ProcessEvent,
+        1,
+        "demo_worker executed via context switch",
+    );
+    x86_64::instructions::interrupts::enable();
+    serial::_print_panic(format_args!(
+        "[CONTEXT] demo_worker (PID 1) started with IF={}\n",
+        x86_64::instructions::interrupts::are_enabled()
+    ));
+
+    loop {
+        process::yield_now();
+        x86_64::instructions::hlt();
+        if !DEMO_WORKER_WOKE_FROM_HLT.swap(true, Ordering::AcqRel) {
+            serial::_print_panic(format_args!(
+                "[CONTEXT] demo_worker woke from HLT via timer interrupt\n"
+            ));
+        }
+    }
+}
+
+entry_point!(kernel_main);
+
+fn kernel_main(boot_info: &'static BootInfo) -> ! {
+    x86_64::instructions::interrupts::disable();
+
+    vga_buffer::clear_screen();
+    vga_buffer::set_color(vga_buffer::Color::LightCyan, vga_buffer::Color::Black);
+    println!("========================================");
+    println!("     Welcome to RustOS Kernel v2.1.0    ");
+    println!("========================================");
+    println!();
+
+    security_log::record(
+        security_log::Severity::Info,
+        security_log::EventKind::Boot,
+        5,
+        "Kernel v2.1.0 boot started",
+    );
+
+    gdt::init();
+    interrupts::init();
+    memory::enable_memory_protections();
+    let sec_features = cpu_security::init();
+
+    let phys_mem_offset = VirtAddr::new(boot_info.physical_memory_offset);
+    unsafe {
+        memory::init_central_mapper(phys_mem_offset);
+        memory::init_global_frame_allocator(&boot_info.memory_map);
+    }
+    let (usable_regions, usable_bytes) = memory::memory_stats(&boot_info.memory_map);
+    let usable_mb = usable_bytes / (1024 * 1024);
+
+    let mem_report = memory::setup_memory_policies();
+    let mem_all_ok = matches!(mem_report, Ok(ref r) if r.all_verified());
+
+    // Initialize kernel heap allocator (now that HEAP_START..HEAP_START+HEAP_SIZE is mapped).
+    let heap_ok = if matches!(mem_report, Ok(ref r) if r.heap_mapped) {
+        unsafe { allocator::init() };
+        allocator::self_test()
+    } else {
+        false
+    };
+
+    // Initialize fast SYSCALL/SYSRET MSR path and IPC channels.
+    let syscall_msr_ok = syscall_msr::init();
+    ipc::init();
+    let ipc_ok = ipc::self_test();
+
+    // Initialize scheduler (PID 0 bootstrap) and spawn PID 1 demo worker on a guard-paged stack.
+    process::init();
+    let _worker_pid = process::spawn("demo_worker", Some(demo_worker_task));
+    let kguard_ok = memory::is_kernel_stack_guard_unmapped(1);
+
+    let elf_wx_ok = elf::self_test_wx_rejection();
+    let sha256_ok = security_log::sha256_self_test();
+
+    match mem_report {
+        Ok(r) if r.all_verified() => {
+            vga_buffer::set_color(vga_buffer::Color::LightGreen, vga_buffer::Color::Black);
+            println!(
+                "[OK] Page policy: RO={} NX={} UC={} US={} Guard={} Heap={} KGuard={}",
+                r.ro_verified,
+                r.nx_verified,
+                r.user_code_verified,
+                r.user_stack_verified,
+                r.guard_unmapped,
+                r.heap_mapped,
+                kguard_ok
+            );
+        }
+        Ok(r) => {
+            vga_buffer::set_color(vga_buffer::Color::LightRed, vga_buffer::Color::Black);
+            println!(
+                "[FAIL] Memory policy incomplete: RO={} NX={} UC={} US={} Guard={} Heap={}",
+                r.ro_verified,
+                r.nx_verified,
+                r.user_code_verified,
+                r.user_stack_verified,
+                r.guard_unmapped,
+                r.heap_mapped
+            );
+        }
+        Err(err) => {
+            vga_buffer::set_color(vga_buffer::Color::LightRed, vga_buffer::Color::Black);
+            println!("[FAIL] Memory policy setup error: {}", err);
+        }
+    }
+
+    let (sc_kptr, sc_gap, sc_ovf, sc_wx_blocked, sc_unk) = syscall::self_test();
+    let non_canonical_blocked = !memory::validate_user_read_range(0x0000_8000_0000_0000, 8);
+    let sc_all_ok =
+        sc_kptr && sc_gap && sc_ovf && sc_wx_blocked && sc_unk && non_canonical_blocked;
+
+    if mem_all_ok && sc_all_ok && heap_ok {
+        x86_64::instructions::interrupts::enable();
+    } else {
+        vga_buffer::set_color(vga_buffer::Color::LightRed, vga_buffer::Color::Black);
+        println!("[WARN] Interrupts kept disabled due to failed boot check");
+    }
+
+    // Context switch roundtrip test: PID 0 -> demo_worker (PID 1) -> PID 0.
+    let interrupts_before = x86_64::instructions::interrupts::are_enabled();
+    process::yield_now();
+    let interrupts_after = x86_64::instructions::interrupts::are_enabled();
+    let ctx_ok =
+        DEMO_WORKER_RAN.load(Ordering::Acquire) && (interrupts_before == interrupts_after);
+
+    let cpl = user_mode::current_privilege_level();
+    let (active_procs, ready_procs, current_pid) = process::stats();
+    let log_ok = security_log::verify_integrity();
+    let (stored_logs, total_logs, overwritten_logs, contention_dropped) = security_log::stats();
+
+    println!(
+        "[{}] Context switch={} (IF {} -> {})",
+        if ctx_ok { "OK" } else { "FAIL" },
+        ctx_ok,
+        interrupts_before,
+        interrupts_after
+    );
+    println!(
+        "[{}] Heap={} ELF_WX={} IPC={} SHA256={} MSR={}",
+        if heap_ok && elf_wx_ok && ipc_ok && sha256_ok {
+            "OK"
+        } else {
+            "FAIL"
+        },
+        heap_ok,
+        elf_wx_ok,
+        ipc_ok,
+        sha256_ok,
+        syscall_msr_ok
+    );
+    println!(
+        "[OK] CPU sec: SMEP={} SMAP={} UMIP={} RDRAND={} SYSCALL={}",
+        sec_features.smep,
+        sec_features.smap,
+        sec_features.umip,
+        sec_features.rdrand,
+        sec_features.syscall_ext
+    );
+    println!(
+        "[OK] Syscalls: kptr={} gap={} ovf={} noncanon={} wx_blocked={} unk={}",
+        sc_kptr, sc_gap, sc_ovf, non_canonical_blocked, sc_wx_blocked, sc_unk
+    );
+    println!(
+        "[OK] Audit Log (SHA-256): stored={} total={} over={} drop={} hash_ok={}",
+        stored_logs, total_logs, overwritten_logs, contention_dropped, log_ok
+    );
+
+    let vga_phys = memory::translate_addr(VirtAddr::new(0xb8000));
+    let (h_used, h_free, h_total) = allocator::stats();
+    vga_buffer::set_color(vga_buffer::Color::White, vga_buffer::Color::Black);
+    println!(
+        "Info: CPL={:?} RAM={}MiB ({} regions) Heap={}/{}B ({} free) Procs={}({}) PID={:?} VGA={:?}",
+        cpl, usable_mb, usable_regions, h_used, h_total, h_free, active_procs, ready_procs, current_pid, vga_phys
+    );
+
+    serial_println!(
+        "[RustOS v2.1.0] Boot OK | mem_ok={} | heap_ok={} | kguard_ok={} | elf_wx_ok={} | ipc_ok={} | sc_ok={} | noncanon={} | ctx_ok={} | hash_ok={} | sha256_ok={} | msr_ok={} | smep={} | smap={} | umip={} | rdrand={}",
+        mem_all_ok,
+        heap_ok,
+        kguard_ok,
+        elf_wx_ok,
+        ipc_ok,
+        sc_all_ok,
+        non_canonical_blocked,
+        ctx_ok,
+        log_ok,
+        sha256_ok,
+        syscall_msr_ok,
+        sec_features.smep,
+        sec_features.smap,
+        sec_features.umip,
+        sec_features.rdrand
+    );
+
+    #[cfg(feature = "test-ro-fault")]
+    unsafe {
+        serial_println!("[TEST] Writing to Read-Only page (expect PF_PRESENT=true PF_WRITE=true)...");
+        let ptr = memory::READ_ONLY_TEST_PAGE as *mut u64;
+        ptr.write_volatile(0xDEAD_BEEF);
+        qemu::exit_qemu(qemu::QemuExitCode::Failed);
+    }
+
+    #[cfg(feature = "test-nx-fault")]
+    unsafe {
+        serial_println!("[TEST] Executing NX data page (expect PF_PRESENT=true PF_IFETCH=true)...");
+        let data_ptr = memory::NX_DATA_PAGE as *mut u8;
+        data_ptr.write_volatile(0xC3); // ret
+        let func: extern "C" fn() = core::mem::transmute(memory::NX_DATA_PAGE);
+        func();
+        qemu::exit_qemu(qemu::QemuExitCode::Failed);
+    }
+
+    #[cfg(feature = "test-ring3")]
+    {
+        run_ring3_test_suite();
+    }
+
+    #[cfg(all(feature = "test-boot", not(feature = "test-ring3")))]
+    {
+        // Let timer IRQ wake demo_worker at least once, then exit fast via isa-debug-exit.
+        for _ in 0..20 {
+            if DEMO_WORKER_WOKE_FROM_HLT.load(Ordering::Acquire) {
+                break;
+            }
+            process::yield_now();
+            x86_64::instructions::hlt();
+        }
+        let woke = DEMO_WORKER_WOKE_FROM_HLT.load(Ordering::Acquire);
+        let all_ok = mem_all_ok
+            && heap_ok
+            && kguard_ok
+            && elf_wx_ok
+            && ipc_ok
+            && sc_all_ok
+            && ctx_ok
+            && log_ok
+            && sha256_ok
+            && syscall_msr_ok
+            && woke;
+        security_log::dump_to_serial_safe();
+        qemu::exit_qemu(if all_ok {
+            qemu::QemuExitCode::Success
+        } else {
+            qemu::QemuExitCode::Failed
+        });
+    }
+
+    #[cfg(not(feature = "test-ring3"))]
+    shell::run();
+}
+
+#[cfg(feature = "test-ring3")]
+fn run_ring3_test_suite() -> ! {
+    serial_println!("[RING3_SUITE] Starting multi-process Ring 3 ELF64 isolation tests...");
+
+    // Ensure demo_worker isn't distracting the deterministic test sequence.
+    let _ = process::terminate(process::ProcessId(1), 0);
+    let _ = process::reap_terminated();
+
+    let spawn_list: [(&str, u64); 7] = [
+        ("hello", process::CAPS_STANDARD_USER),
+        ("fast", process::CAPS_STANDARD_USER),
+        ("ipc_tx", process::CAPS_STANDARD_USER),
+        ("ipc_rx", process::CAPS_STANDARD_USER),
+        ("sandbox", process::CAPS_SANDBOX_USER),
+        ("fault_pf", process::CAPS_STANDARD_USER),
+        ("fault_gp", process::CAPS_STANDARD_USER),
+    ];
+
+    let mut spawned = 0usize;
+    for (name, caps) in spawn_list {
+        let (fname, bytes) = initrd::lookup(name).expect("missing initrd ELF");
+        let (pid, entry, rsp) = process::spawn_user_elf(fname, bytes, caps, true)
+            .expect("failed to spawn Ring 3 ELF");
+        serial_println!(
+            "[RING3_SUITE] Spawned {} PID={} entry=0x{:x} user_rsp=0x{:x}",
+            fname,
+            pid.0,
+            entry,
+            rsp
+        );
+        spawned += 1;
+    }
+
+    // Drive scheduler cooperatively until all Ring 3 processes finish or fault.
+    for _ in 0..200 {
+        let (active, _ready, _curr) = process::stats();
+        if active <= 1 {
+            break;
+        }
+        process::yield_now();
+    }
+
+    let (reaped_procs, reaped_frames) = process::reap_terminated();
+    let (total_reaped_procs, total_reaped_frames) = process::reap_stats();
+    let fstats = memory::frame_stats();
+    let log_ok = security_log::verify_integrity();
+
+    serial_println!(
+        "[RING3_SUITE] Done: spawned={} reaped_now={} total_reaped={} reclaimed_frames={} live_frames={} free_list={} audit_ok={}",
+        spawned,
+        reaped_procs,
+        total_reaped_procs,
+        reaped_frames.max(total_reaped_frames),
+        fstats.allocated_live,
+        fstats.reusable_free_list,
+        log_ok
+    );
+
+    let ok = total_reaped_procs >= spawned && total_reaped_frames > 0 && log_ok;
+    qemu::exit_qemu(if ok {
+        qemu::QemuExitCode::Success
+    } else {
+        qemu::QemuExitCode::Failed
+    });
+    hlt_loop();
+}
+
+pub fn hlt_loop() -> ! {
+    loop {
+        process::reschedule_if_needed();
+        x86_64::instructions::hlt();
+    }
+}
+
+#[panic_handler]
+fn panic(info: &PanicInfo) -> ! {
+    x86_64::instructions::interrupts::disable();
+    security_log::record(
+        security_log::Severity::Critical,
+        security_log::EventKind::Panic,
+        0,
+        "Kernel panic occurred",
+    );
+    vga_buffer::try_set_color(vga_buffer::Color::LightRed, vga_buffer::Color::Black);
+    vga_buffer::_print_panic(format_args!("\n[KERNEL PANIC] {}\n", info));
+    serial::_print_panic(format_args!("\n[KERNEL PANIC] {}\n", info));
+    #[cfg(any(
+        feature = "test-boot",
+        feature = "test-ring3",
+        feature = "test-ro-fault",
+        feature = "test-nx-fault"
+    ))]
+    qemu::exit_qemu(qemu::QemuExitCode::Failed);
+    hlt_loop();
+}

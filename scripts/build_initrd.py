@@ -1,0 +1,368 @@
+#!/usr/bin/env python3
+"""Assembles minimal Ring 3 x86_64 user programs and packs them as strict W^X
+ELF64 executables into src/initrd.rs.
+
+Each ELF64 uses separate 4KiB-aligned PT_LOAD segments:
+  - 0x4000_0000: PF_R | PF_X  (code)
+  - 0x4000_1000: PF_R         (rodata strings)
+  - 0x4000_2000: PF_R | PF_W  (optional writable data/bss)
+"""
+
+import os
+import struct
+import subprocess
+import tempfile
+
+USER_CODE_VA = 0x4000_0000
+USER_RODATA_VA = 0x4000_1000
+USER_DATA_VA = 0x4000_2000
+
+ELF_MAGIC = b"\x7fELF"
+ELFCLASS64 = 2
+ELFDATA2LSB = 1
+ET_EXEC = 2
+EM_X86_64 = 62
+PT_LOAD = 1
+PF_X, PF_W, PF_R = 1, 2, 4
+
+
+def assemble_flat(asm_src: str) -> bytes:
+    with tempfile.TemporaryDirectory() as td:
+        s_path = os.path.join(td, "prog.s")
+        o_path = os.path.join(td, "prog.o")
+        b_path = os.path.join(td, "prog.bin")
+        with open(s_path, "w") as f:
+            f.write(".intel_syntax noprefix\n.text\n.global _start\n_start:\n")
+            f.write(asm_src)
+            f.write("\n")
+        subprocess.run(["as", "--64", s_path, "-o", o_path], check=True)
+        subprocess.run(["objcopy", "-O", "binary", "-j", ".text", o_path, b_path], check=True)
+        with open(b_path, "rb") as f:
+            return f.read()
+
+
+def build_elf64(code: bytes, rodata: bytes, with_rw_data: bool = False) -> bytes:
+    phdrs = []
+    segs = []
+
+    phdrs.append((PF_R | PF_X, USER_CODE_VA, code, len(code)))
+    if rodata:
+        phdrs.append((PF_R, USER_RODATA_VA, rodata, len(rodata)))
+    if with_rw_data:
+        phdrs.append((PF_R | PF_W, USER_DATA_VA, b"", 4096))
+
+    ehdr_size = 64
+    phdr_size = 56
+    data_offset = ehdr_size + phdr_size * len(phdrs)
+
+    ph_bytes = bytearray()
+    payload = bytearray()
+    cur_off = data_offset
+
+    for flags, vaddr, content, memsz in phdrs:
+        filesz = len(content)
+        off = cur_off if filesz > 0 else 0
+        ph_bytes += struct.pack(
+            "<IIQQQQQQ",
+            PT_LOAD,
+            flags,
+            off,
+            vaddr,
+            vaddr,
+            filesz,
+            memsz,
+            0x1000,
+        )
+        if filesz > 0:
+            payload += content
+            cur_off += filesz
+
+    e_ident = ELF_MAGIC + bytes([ELFCLASS64, ELFDATA2LSB, 1, 0]) + b"\x00" * 8
+    ehdr = struct.pack(
+        "<16sHHIQQQIHHHHHH",
+        e_ident,
+        ET_EXEC,
+        EM_X86_64,
+        1,
+        USER_CODE_VA,
+        ehdr_size,
+        0,
+        0,
+        ehdr_size,
+        phdr_size,
+        len(phdrs),
+        0,
+        0,
+        0,
+    )
+    return ehdr + bytes(ph_bytes) + bytes(payload)
+
+
+def fmt_rust_array(name: str, data: bytes, comment: str) -> str:
+    lines = [f"/// {comment}", f"pub const {name}: &[u8] = &["]
+    for i in range(0, len(data), 16):
+        chunk = ", ".join(f"0x{b:02x}" for b in data[i : i + 16])
+        lines.append(f"    {chunk},")
+    lines.append("];\n")
+    return "\n".join(lines)
+
+
+def main():
+    # 1. hello.elf (int 0x80)
+    msg_hello = b"Hello from Ring3 ELF (int 0x80)!\n"
+    hello_code = assemble_flat(f"""
+        mov eax, 2          # SYS_GETPID
+        int 0x80
+        test rax, rax
+        jz fail
+        mov eax, 1          # SYS_WRITE
+        mov rdi, {USER_RODATA_VA}
+        mov rsi, {len(msg_hello)}
+        int 0x80
+        mov eax, 4          # SYS_EXIT
+        xor edi, edi
+        int 0x80
+    fail:
+        mov eax, 4
+        mov edi, 1
+        int 0x80
+        jmp fail
+    """)
+    hello_elf = build_elf64(hello_code, msg_hello)
+
+    # 2. fast.elf (SYSCALL/SYSRET + SYS_BRK + W^X MMAP check)
+    msg_fast1 = b"Fast SYSCALL/SYSRET OK!\n"
+    msg_fast2 = b"BRK+MMAP+WX OK!\n"
+    fast_code = assemble_flat(f"""
+        # SYS_GETPID via syscall
+        mov eax, 2
+        syscall
+        test rax, rax
+        jz fail_exit
+        # SYS_WRITE banner
+        mov eax, 1
+        mov rdi, {USER_RODATA_VA}
+        mov rsi, {len(msg_fast1)}
+        syscall
+        # SYS_BRK grow heap by 1 page
+        mov eax, 6
+        mov rdi, 0x40201000
+        syscall
+        mov rcx, 0x40201000
+        cmp rax, rcx
+        jne fail_exit
+        mov rbx, 0x40200000
+        mov dword ptr [rbx], 0xCAFEBABE
+        cmp dword ptr [rbx], 0xCAFEBABE
+        jne fail_exit
+        # SYS_MMAP with PROT_WRITE | PROT_EXEC (6) MUST FAIL (-4)
+        mov eax, 7
+        xor edi, edi
+        mov esi, 4096
+        mov edx, 6
+        syscall
+        cmp rax, -4
+        jne fail_exit
+        # SYS_MMAP with PROT_READ | PROT_WRITE (3) MUST SUCCEED
+        mov eax, 7
+        xor edi, edi
+        mov esi, 4096
+        mov edx, 3
+        syscall
+        test rax, rax
+        js fail_exit
+        mov byte ptr [rax], 0x42
+        cmp byte ptr [rax], 0x42
+        jne fail_exit
+        # SYS_MUNMAP
+        mov rdi, rax
+        mov eax, 11
+        mov esi, 4096
+        syscall
+        # SYS_WRITE confirmation
+        mov eax, 1
+        mov rdi, {USER_RODATA_VA + len(msg_fast1)}
+        mov rsi, {len(msg_fast2)}
+        syscall
+        mov eax, 4
+        xor edi, edi
+        syscall
+    fail_exit:
+        mov eax, 4
+        mov edi, 9
+        syscall
+        jmp fail_exit
+    """)
+    fast_elf = build_elf64(fast_code, msg_fast1 + msg_fast2)
+
+    # 3. ipc_tx.elf (sends message on channel 0 via SYS_IPC_SEND)
+    msg_ipc = b"IPC_PING_FROM_RING3"
+    msg_tx_done = b"IPC_TX done\n"
+    ipc_tx_code = assemble_flat(f"""
+        mov eax, 8          # SYS_IPC_SEND
+        xor edi, edi        # channel 0
+        mov rsi, {USER_RODATA_VA}
+        mov rdx, {len(msg_ipc)}
+        syscall
+        cmp rax, {len(msg_ipc)}
+        jne fail_tx
+        mov eax, 3          # SYS_YIELD
+        syscall
+        mov eax, 1          # SYS_WRITE
+        mov rdi, {USER_RODATA_VA + len(msg_ipc)}
+        mov rsi, {len(msg_tx_done)}
+        syscall
+        mov eax, 4          # SYS_EXIT(0)
+        xor edi, edi
+        syscall
+    fail_tx:
+        mov eax, 4
+        mov edi, 2
+        syscall
+        jmp fail_tx
+    """)
+    ipc_tx_elf = build_elf64(ipc_tx_code, msg_ipc + msg_tx_done)
+
+    # 4. ipc_rx.elf (receives from channel 0 into RW buffer and prints it)
+    msg_rx_prefix = b"IPC_RX got: "
+    msg_nl = b"\n"
+    ipc_rx_code = assemble_flat(f"""
+        mov r12, 32         # max retries
+    retry:
+        mov eax, 9          # SYS_IPC_RECV
+        xor edi, edi        # channel 0
+        mov rsi, {USER_DATA_VA}
+        mov rdx, 64
+        syscall
+        test rax, rax
+        jg got_msg
+        dec r12
+        jz fail_rx
+        mov eax, 3          # SYS_YIELD
+        syscall
+        jmp retry
+    got_msg:
+        mov r13, rax        # save received len
+        mov eax, 1
+        mov rdi, {USER_RODATA_VA}
+        mov rsi, {len(msg_rx_prefix)}
+        syscall
+        mov eax, 1
+        mov rdi, {USER_DATA_VA}
+        mov rsi, r13
+        syscall
+        mov eax, 1
+        mov rdi, {USER_RODATA_VA + len(msg_rx_prefix)}
+        mov rsi, 1
+        syscall
+        mov eax, 4
+        xor edi, edi
+        syscall
+    fail_rx:
+        mov eax, 4
+        mov edi, 3
+        syscall
+        jmp fail_rx
+    """)
+    ipc_rx_elf = build_elf64(ipc_rx_code, msg_rx_prefix + msg_nl, with_rw_data=True)
+
+    # 5. fault_pf.elf (triggers Ring 3 #PF writing unmapped address)
+    msg_pf = b"Ring3 triggering #PF...\n"
+    pf_code = assemble_flat(f"""
+        mov eax, 1
+        mov rdi, {USER_RODATA_VA}
+        mov rsi, {len(msg_pf)}
+        syscall
+        mov rax, 0x50000000
+        mov qword ptr [rax], 0xDEAD
+        mov eax, 4
+        mov edi, 99
+        syscall
+    """)
+    fault_pf_elf = build_elf64(pf_code, msg_pf)
+
+    # 6. fault_gp.elf (triggers Ring 3 #GP executing privileged cli)
+    msg_gp = b"Ring3 triggering #GP...\n"
+    gp_code = assemble_flat(f"""
+        mov eax, 1
+        mov rdi, {USER_RODATA_VA}
+        mov rsi, {len(msg_gp)}
+        syscall
+        cli
+        mov eax, 4
+        mov edi, 99
+        syscall
+    """)
+    fault_gp_elf = build_elf64(gp_code, msg_gp)
+
+    # 7. sandbox.elf (spawned with CAPS_SANDBOX_USER; verifies SYS_MMAP denied)
+    msg_sb_ok = b"SANDBOX CAP_DENY OK\n"
+    sb_code = assemble_flat(f"""
+        mov eax, 7          # SYS_MMAP (denied by CAPS_SANDBOX_USER)
+        xor edi, edi
+        mov esi, 4096
+        mov edx, 3
+        syscall
+        cmp rax, -4         # PermissionDenied
+        jne sb_fail
+        mov eax, 1          # SYS_WRITE (allowed)
+        mov rdi, {USER_RODATA_VA}
+        mov rsi, {len(msg_sb_ok)}
+        syscall
+        mov eax, 4          # SYS_EXIT(0) (allowed)
+        xor edi, edi
+        syscall
+    sb_fail:
+        mov eax, 4
+        mov edi, 7
+        syscall
+        jmp sb_fail
+    """)
+    sandbox_elf = build_elf64(sb_code, msg_sb_ok)
+
+    out = [
+        "//! Embedded static x86_64 ELF64 initrd images generated by `scripts/build_initrd.py`.",
+        "//! Every image uses page-aligned strict W^X PT_LOAD segments (RX code, RO rodata, optional RW data).\n",
+        fmt_rust_array("ELF_HELLO", hello_elf, "hello.elf: Ring 3 int 0x80 GETPID + WRITE + EXIT"),
+        fmt_rust_array("ELF_FAST", fast_elf, "fast.elf: Ring 3 SYSCALL/SYSRET + BRK + MMAP + W^X test"),
+        fmt_rust_array("ELF_IPC_TX", ipc_tx_elf, "ipc_tx.elf: Ring 3 IPC sender on channel 0"),
+        fmt_rust_array("ELF_IPC_RX", ipc_rx_elf, "ipc_rx.elf: Ring 3 IPC receiver on channel 0"),
+        fmt_rust_array("ELF_FAULT_PF", fault_pf_elf, "fault_pf.elf: Intentional Ring 3 #PF isolation test"),
+        fmt_rust_array("ELF_FAULT_GP", fault_gp_elf, "fault_gp.elf: Intentional Ring 3 #GP isolation test"),
+        fmt_rust_array("ELF_SANDBOX", sandbox_elf, "sandbox.elf: Restricted capability allowlist test"),
+        """/// Looks up an embedded ELF64 image by name in the ramdisk table.
+pub fn lookup(name: &str) -> Option<(&'static str, &'static [u8])> {
+    match name {
+        "hello" => Some(("hello.elf", ELF_HELLO)),
+        "fast" => Some(("fast.elf", ELF_FAST)),
+        "ipc_tx" => Some(("ipc_tx.elf", ELF_IPC_TX)),
+        "ipc_rx" => Some(("ipc_rx.elf", ELF_IPC_RX)),
+        "fault_pf" => Some(("fault_pf.elf", ELF_FAULT_PF)),
+        "fault_gp" => Some(("fault_gp.elf", ELF_FAULT_GP)),
+        "sandbox" => Some(("sandbox.elf", ELF_SANDBOX)),
+        _ => None,
+    }
+}
+
+/// Names of all available embedded ELF64 programs.
+pub const PROGRAM_NAMES: &[&str] = &[
+    "hello",
+    "fast",
+    "ipc_tx",
+    "ipc_rx",
+    "fault_pf",
+    "fault_gp",
+    "sandbox",
+];
+""",
+    ]
+
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    target = os.path.join(repo_root, "src", "initrd.rs")
+    with open(target, "w") as f:
+        f.write("\n".join(out))
+    print(f"Generated {target} ({sum(len(x) for x in [hello_elf, fast_elf, ipc_tx_elf, ipc_rx_elf, fault_pf_elf, fault_gp_elf, sandbox_elf])} bytes total ELF payload)")
+
+
+if __name__ == "__main__":
+    main()

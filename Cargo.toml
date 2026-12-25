@@ -1,0 +1,32 @@
+[package]
+name = "rust_os"
+version = "2.1.0"
+edition = "2021"
+
+[features]
+default = []
+# Automated QEMU test features (exit fast via isa-debug-exit port 0xf4):
+test-boot = []
+test-ro-fault = []
+test-nx-fault = []
+test-ring3 = []
+
+[dependencies]
+bootloader = { version = "0.9", features = ["map_physical_memory"] }
+volatile = "0.2.6"
+spin = "0.5.2"
+uart_16550 = "0.2.0"
+x86_64 = { version = "0.14.13", default-features = false, features = ["const_fn", "abi_x86_interrupt", "instructions"] }
+pic8259 = "0.10.1"
+
+[dependencies.lazy_static]
+version = "1.4"
+features = ["spin_no_std"]
+
+[package.metadata.bootimage]
+run-args = [
+    "-serial", "stdio",
+    "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+    "-cpu", "qemu64,+smep,+smap,+umip,+rdrand",
+]
+
