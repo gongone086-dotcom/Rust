@@ -1,4 +1,4 @@
-# RustOS Syscall ABI (v2.30.0)
+# RustOS Syscall ABI (v2.32.0)
 
 ## Calling convention
 Two entry points share the same dispatcher (`src/syscall.rs`):
@@ -56,6 +56,11 @@ The kernel shell (PID 0) runs with `CAPS_ALL`. Denied calls are recorded in the 
 | 21 | `SYS_UDP_RECV` | port, ptr, max_len | bytes received (or `-7 Again`) | `CAP_UDP_RECV` |
 | 22 | `SYS_DNS_RESOLVE` | name_ptr, name_len, out_ip_ptr | 0 (writes 4-byte IPv4) | `CAP_DNS_RESOLVE` |
 | 23 | `SYS_NET_INFO` | out_ptr, out_len | 32 | `CAP_NET_INFO` |
+| 24 | `SYS_FS_OPEN` | path_ptr, path_len, flags | fd (0..15) | `CAP_FS_OPEN` |
+| 25 | `SYS_FS_READ` | fd, buf_ptr, max_len | bytes read (0 = EOF) | `CAP_FS_READ` |
+| 26 | `SYS_FS_WRITE` | fd, buf_ptr, len | bytes written | `CAP_FS_WRITE` |
+| 27 | `SYS_FS_CLOSE` | fd, –, – | 0 | `CAP_FS_CLOSE` |
+| 28 | `SYS_FS_SIZE` | path_ptr, path_len, – | file size in bytes | `CAP_FS_SIZE` |
 
 ### Semantics
 - **Pointer validation:** every user buffer is validated page-by-page (`PRESENT|USER_ACCESSIBLE`,
@@ -111,6 +116,13 @@ The kernel shell (PID 0) runs with `CAPS_ALL`. Denied calls are recorded in the 
 - **`SYS_NET_INFO`:** copies a 32-byte snapshot: `[0..4] ip, [4..8] gateway, [8..12] dns,
   [12..18] mac, [18] link_up, [19] dhcp_ok, [20] arp_ok, [21] icmp_ok, [22] dns_ok, [23] present,
   [24..28] lease_secs, [28..32] dns_ip` (u32 fields big-endian).
+- **`SYS_FS_OPEN` / `SYS_FS_READ` / `SYS_FS_WRITE` / `SYS_FS_CLOSE`:** per-process file
+  descriptor table (16 slots) over the VFS (`/ram/...`, `/fat/...`, `/ext2/...`). Flags:
+  `0 = O_RDONLY` (file must exist), `1 = O_WRONLY` (create or truncate). Write handles append
+  through `vfs::write` up to 4096 bytes; read handles stream from the current offset and
+  return 0 at EOF. Descriptors are owned by the opening PID and released on close or when the
+  process is reaped.
+- **`SYS_FS_SIZE`:** returns the size in bytes of the VFS file at `path`.
 - **PIE/ELF:** `ET_EXEC` loads at link addresses; `ET_DYN` loads at a randomized page-aligned
   base in `0x4110_0000..0x41C0_0000` (ChaCha20 DRBG). Entry must be inside a file-backed
   executable `PT_LOAD`; overlapping segments sharing a page are merged with strict W^X.

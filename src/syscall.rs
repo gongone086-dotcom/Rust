@@ -1,4 +1,4 @@
-use crate::{ipc, keyboard, memory, net, process, security_log, serial, signal};
+use crate::{fd, ipc, keyboard, memory, net, process, security_log, serial, signal};
 use x86_64::VirtAddr;
 
 pub const SYS_WRITE: u64 = 1;
@@ -24,6 +24,11 @@ pub const SYS_UDP_SEND: u64 = 20;
 pub const SYS_UDP_RECV: u64 = 21;
 pub const SYS_DNS_RESOLVE: u64 = 22;
 pub const SYS_NET_INFO: u64 = 23;
+pub const SYS_FS_OPEN: u64 = 24;
+pub const SYS_FS_READ: u64 = 25;
+pub const SYS_FS_WRITE: u64 = 26;
+pub const SYS_FS_CLOSE: u64 = 27;
+pub const SYS_FS_SIZE: u64 = 28;
 
 pub const MAX_WRITE_LEN: usize = 256;
 pub const MAX_READ_LEN: usize = 256;
@@ -107,6 +112,11 @@ pub fn dispatch(
             | SYS_UDP_RECV
             | SYS_DNS_RESOLVE
             | SYS_NET_INFO
+            | SYS_FS_OPEN
+            | SYS_FS_READ
+            | SYS_FS_WRITE
+            | SYS_FS_CLOSE
+            | SYS_FS_SIZE
     ) {
         security_log::record(
             security_log::Severity::Warning,
@@ -291,7 +301,7 @@ pub fn dispatch(
             if len == 0 || len > 1472 {
                 return Err(SyscallError::InvalidLength);
             }
-            let mut kbuf = [0u8; 1472];
+            let mut kbuf = alloc::vec![0u8; len];
             if memory::copy_from_user(arg3, &mut kbuf[..len]).is_err() {
                 return Err(SyscallError::InvalidAddress);
             }
@@ -310,7 +320,7 @@ pub fn dispatch(
             if max_len == 0 || max_len > 1472 {
                 return Err(SyscallError::InvalidLength);
             }
-            let mut kbuf = [0u8; 1472];
+            let mut kbuf = alloc::vec![0u8; max_len];
             match net::udp_recv(port, &mut kbuf[..max_len], 100) {
                 Some((_sip, _sport, n)) => {
                     if memory::copy_to_user(arg2, &kbuf[..n]).is_err() {
@@ -371,6 +381,90 @@ pub fn dispatch(
                 return Err(SyscallError::InvalidAddress);
             }
             Ok(32)
+        }
+        SYS_FS_OPEN => {
+            // SYS_FS_OPEN(path_ptr, path_len, flags): flags 0 = read-only, 1 = create/truncate
+            // for writing. Returns the file descriptor index.
+            let path_len = arg2 as usize;
+            if path_len == 0 || path_len > fd::MAX_PATH {
+                return Err(SyscallError::InvalidLength);
+            }
+            let mut kbuf = [0u8; fd::MAX_PATH];
+            if memory::copy_from_user(arg1, &mut kbuf[..path_len]).is_err() {
+                return Err(SyscallError::InvalidAddress);
+            }
+            let Ok(path) = core::str::from_utf8(&kbuf[..path_len]) else {
+                return Err(SyscallError::InvalidAddress);
+            };
+            let pid = process::current_pid().map(|p| p.0).unwrap_or(0);
+            match fd::open(pid, path, arg3) {
+                Ok(handle) => Ok(handle as u64),
+                Err(_) => Err(SyscallError::IoError),
+            }
+        }
+        SYS_FS_READ => {
+            // SYS_FS_READ(fd, buf_ptr, max_len): reads up to max_len bytes (0 = EOF).
+            let handle = arg1 as usize;
+            let max_len = arg3 as usize;
+            if max_len == 0 || max_len > fd::MAX_FILE_SIZE {
+                return Err(SyscallError::InvalidLength);
+            }
+            let mut kbuf = alloc::vec![0u8; max_len];
+            let pid = process::current_pid().map(|p| p.0).unwrap_or(0);
+            match fd::read(pid, handle, &mut kbuf[..max_len]) {
+                Ok(0) => Ok(0),
+                Ok(n) => {
+                    if memory::copy_to_user(arg2, &kbuf[..n]).is_err() {
+                        return Err(SyscallError::InvalidAddress);
+                    }
+                    Ok(n as u64)
+                }
+                Err(_) => Err(SyscallError::IoError),
+            }
+        }
+        SYS_FS_WRITE => {
+            // SYS_FS_WRITE(fd, buf_ptr, len): appends len bytes to the open file.
+            let handle = arg1 as usize;
+            let len = arg3 as usize;
+            if len == 0 || len > fd::MAX_FILE_SIZE {
+                return Err(SyscallError::InvalidLength);
+            }
+            let mut kbuf = alloc::vec![0u8; len];
+            if memory::copy_from_user(arg2, &mut kbuf[..len]).is_err() {
+                return Err(SyscallError::InvalidAddress);
+            }
+            let pid = process::current_pid().map(|p| p.0).unwrap_or(0);
+            match fd::write(pid, handle, &kbuf[..len]) {
+                Ok(n) => Ok(n as u64),
+                Err(_) => Err(SyscallError::IoError),
+            }
+        }
+        SYS_FS_CLOSE => {
+            // SYS_FS_CLOSE(fd): closes the descriptor.
+            let handle = arg1 as usize;
+            let pid = process::current_pid().map(|p| p.0).unwrap_or(0);
+            match fd::close(pid, handle) {
+                Ok(()) => Ok(0),
+                Err(_) => Err(SyscallError::IoError),
+            }
+        }
+        SYS_FS_SIZE => {
+            // SYS_FS_SIZE(path_ptr, path_len): returns the file size in bytes.
+            let path_len = arg2 as usize;
+            if path_len == 0 || path_len > fd::MAX_PATH {
+                return Err(SyscallError::InvalidLength);
+            }
+            let mut kbuf = [0u8; fd::MAX_PATH];
+            if memory::copy_from_user(arg1, &mut kbuf[..path_len]).is_err() {
+                return Err(SyscallError::InvalidAddress);
+            }
+            let Ok(path) = core::str::from_utf8(&kbuf[..path_len]) else {
+                return Err(SyscallError::InvalidAddress);
+            };
+            match fd::size(path) {
+                Ok(size) => Ok(size as u64),
+                Err(_) => Err(SyscallError::IoError),
+            }
         }
         SYS_WAITPID => {
             let pid = arg1 as u32;

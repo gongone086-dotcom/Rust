@@ -42,6 +42,15 @@ pub const SYS_UDP_SEND: u64 = 20;
 pub const SYS_UDP_RECV: u64 = 21;
 pub const SYS_DNS_RESOLVE: u64 = 22;
 pub const SYS_NET_INFO: u64 = 23;
+pub const SYS_FS_OPEN: u64 = 24;
+pub const SYS_FS_READ: u64 = 25;
+pub const SYS_FS_WRITE: u64 = 26;
+pub const SYS_FS_CLOSE: u64 = 27;
+pub const SYS_FS_SIZE: u64 = 28;
+
+// ---- File open flags (v2.32.0) ----
+pub const O_RDONLY: u64 = 0;
+pub const O_WRONLY: u64 = 1; // create + truncate
 
 // ---- Signal handler sentinels (v2.27.0) ----
 pub const SIG_DFL: u64 = 0;
@@ -362,6 +371,71 @@ pub fn dns_resolve(name: &str) -> Result<u32, i64> {
 /// Reads a 32-byte network status snapshot (see `docs/SYSCALL-ABI.md`).
 pub fn net_info(out: &mut [u8; 32]) -> Result<usize, i64> {
     match result(unsafe { syscall2(SYS_NET_INFO, out.as_mut_ptr() as u64, 32) }) {
+        Ok(n) => Ok(n as usize),
+        Err(e) => Err(e),
+    }
+}
+
+// ---- VFS file descriptors (v2.32.0) ----
+
+/// Opens a VFS path (`/ram/...`, `/fat/...`, `/ext2/...`) and returns a file descriptor.
+/// `O_RDONLY` requires the file to exist; `O_WRONLY` creates or truncates it.
+pub fn fs_open(path: &str, flags: u64) -> Result<usize, i64> {
+    let bytes = path.as_bytes();
+    if bytes.is_empty() || bytes.len() > 72 {
+        return Err(ERR_INVALID_LENGTH);
+    }
+    match result(unsafe {
+        syscall3(SYS_FS_OPEN, bytes.as_ptr() as u64, bytes.len() as u64, flags)
+    }) {
+        Ok(fd) => Ok(fd as usize),
+        Err(e) => Err(e),
+    }
+}
+
+/// Reads up to `buf.len()` bytes from `fd`; returns 0 at end-of-file.
+pub fn fs_read(fd: usize, buf: &mut [u8]) -> Result<usize, i64> {
+    if buf.is_empty() || buf.len() > 4096 {
+        return Err(ERR_INVALID_LENGTH);
+    }
+    match result(unsafe {
+        syscall3(SYS_FS_READ, fd as u64, buf.as_mut_ptr() as u64, buf.len() as u64)
+    }) {
+        Ok(n) => Ok(n as usize),
+        Err(e) => Err(e),
+    }
+}
+
+/// Appends `data` to the open write handle `fd`.
+pub fn fs_write(fd: usize, data: &[u8]) -> Result<usize, i64> {
+    if data.is_empty() || data.len() > 4096 {
+        return Err(ERR_INVALID_LENGTH);
+    }
+    match result(unsafe {
+        syscall3(SYS_FS_WRITE, fd as u64, data.as_ptr() as u64, data.len() as u64)
+    }) {
+        Ok(n) => Ok(n as usize),
+        Err(e) => Err(e),
+    }
+}
+
+/// Closes file descriptor `fd`.
+pub fn fs_close(fd: usize) -> Result<(), i64> {
+    match result(unsafe { syscall1(SYS_FS_CLOSE, fd as u64) }) {
+        Ok(_) => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Returns the size in bytes of the file at `path`.
+pub fn fs_size(path: &str) -> Result<usize, i64> {
+    let bytes = path.as_bytes();
+    if bytes.is_empty() || bytes.len() > 72 {
+        return Err(ERR_INVALID_LENGTH);
+    }
+    match result(unsafe {
+        syscall2(SYS_FS_SIZE, bytes.as_ptr() as u64, bytes.len() as u64)
+    }) {
         Ok(n) => Ok(n as usize),
         Err(e) => Err(e),
     }

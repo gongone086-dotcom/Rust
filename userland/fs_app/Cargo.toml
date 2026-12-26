@@ -1,0 +1,18 @@
+[package]
+name = "fs_app"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "fs_app"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+rustos-sdk = { path = "../rustos-sdk" }
+
+[profile.release]
+opt-level = "s"
+panic = "abort"
+lto = true

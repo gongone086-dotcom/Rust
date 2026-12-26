@@ -1,6 +1,14 @@
-# RustOS Secure Kernel (x86_64) — v2.31.0
+# RustOS Secure Kernel (x86_64) — v2.32.0
 
 نواة `no_std` مكتوبة بلغة Rust لمعمارية `x86_64`، تم التحقق من بنائها دون تحذيرات (`RUSTFLAGS="-D warnings"`) وتشغيلها فعليًا على QEMU وGitHub Actions مع 6 حزم اختبار سريعة عبر `isa-debug-exit`.
+
+## جديد `v2.32.0` — VFS File-Descriptor Syscalls + تطبيق Ring 3 للملفات
+
+1. **جدول واصفات ملفات لكل عملية** (`src/fd.rs`): 16 واصفًا مملوكة لـPID فوق VFS: `open` بعلامتين `O_RDONLY=0` (يجب أن يوجد) و`O_WRONLY=1` (إنشاء/اقتطاع)، `read` متدفق مع offset وEOF، `write` إلحاقي عبر `vfs::write` (حد 4 KiB)، `close`، `size`، وتنظيف تلقائي `close_all(pid)` عند إعادة تدوير العملية، مع اختبار ذاتي `fd_ok=true`.
+2. **5 syscalls جديدة**: `SYS_FS_OPEN (24)`، `SYS_FS_READ (25)`، `SYS_FS_WRITE (26)`، `SYS_FS_CLOSE (27)`، `SYS_FS_SIZE (28)` — كلها ضمن `CAPS_STANDARD_USER` (bits 24..28).
+3. **إصلاح أمان المكدس**: المخازن الكبيرة في `dispatch()` (4 KiB للملفات و1472 بايت لـUDP) أصبحت على الـheap بدل مكدس النواة (16 KiB)، بعد أن تسببت في Double Fault عند استدعاء Ring 3.
+4. **SDK + تطبيق Ring 3 جديد `fs_app.elf`** (`userland/fs_app`): ينشئ `/ram/fsapp.txt` ويكتب `HELLO_FS_RING3`، يتحقق من `SYS_FS_SIZE`، يعيد الفتح ويقرأ (`FS_READ_OK`)، يتحقق من EOF (`FS_EOF_OK`)، ويختبر رفض إغلاق واصف مغلق (`FSAPP_DONE`).
+5. **النتيجة**: `test-ring3`: `spawned=18 total_reaped=22` مع `FSAPP_START`/`FS_READ_OK`/`FS_EOF_OK`/`FSAPP_DONE`.
 
 ## جديد `v2.31.0` — درايفر NVMe
 
