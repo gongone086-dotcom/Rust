@@ -53,6 +53,7 @@ mod syscall;
 mod syscall_msr;
 mod user_mode;
 mod vga_buffer;
+mod vfs;
 
 static DEMO_WORKER_RAN: AtomicBool = AtomicBool::new(false);
 static DEMO_WORKER_WOKE_FROM_HLT: AtomicBool = AtomicBool::new(false);
@@ -91,7 +92,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     vga_buffer::clear_screen();
     vga_buffer::set_color(vga_buffer::Color::LightCyan, vga_buffer::Color::Black);
     println!("========================================");
-    println!("     Welcome to RustOS Kernel v2.11.0    ");
+    println!("     Welcome to RustOS Kernel v2.12.0    ");
     println!("========================================");
     println!();
 
@@ -105,7 +106,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         security_log::Severity::Info,
         security_log::EventKind::Boot,
         5,
-        "Kernel v2.11.0 boot started",
+        "Kernel v2.12.0 boot started",
     );
 
     let phys_mem_offset = VirtAddr::new(boot_info.physical_memory_offset);
@@ -186,8 +187,10 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     let acpi_ok = acpi_found && acpi::self_test();
     // v2.9.0 addition: AHCI driver (IDENTIFY + DMA sector read + kernel marker scan).
     let ahci_ok = ahci_init_ok && ahci::self_test();
-    // v2.10.0 addition: read-only FAT32 volume over AHCI (root listing + HELLO.TXT read).
+    // v2.10.0 addition: FAT32 volume over AHCI (root listing + HELLO.TXT read + writes).
     let fat_ok = fat_init_ok && fat::self_test();
+    // v2.12.0 addition: unified VFS paths over RamFS (/ram) and FAT32 (/fat).
+    let vfs_ok = vfs::self_test();
     let hardening_ok = elf_hard_ok
         && vma_ok
         && ipc_safety_ok
@@ -198,7 +201,8 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         && pci_ok
         && acpi_ok
         && ahci_ok
-        && fat_ok;
+        && fat_ok
+        && vfs_ok;
 
     match mem_report {
         Ok(r) if r.all_verified() => {
@@ -279,7 +283,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         syscall_msr_ok
     );
     println!(
-        "[{}] Hardening: ELF={} VMA={} IPC_safety={} SpawnCleanup={} Keyboard={} HeapGrow={} Crash={} PCI={} ACPI={} AHCI={} FAT={}",
+        "[{}] Hardening: ELF={} VMA={} IPC_safety={} SpawnCleanup={} Keyboard={} HeapGrow={} Crash={} PCI={} ACPI={} AHCI={} FAT={} VFS={}",
         if hardening_ok { "OK" } else { "FAIL" },
         elf_hard_ok,
         vma_ok,
@@ -291,10 +295,11 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         pci_ok,
         acpi_ok,
         ahci_ok,
-        fat_ok
+        fat_ok,
+        vfs_ok
     );
     serial_println!(
-        "[{}] Hardening: ELF={} VMA={} IPC_safety={} SpawnCleanup={} Keyboard={} HeapGrow={} Crash={} PCI={} ACPI={} AHCI={} FAT={}",
+        "[{}] Hardening: ELF={} VMA={} IPC_safety={} SpawnCleanup={} Keyboard={} HeapGrow={} Crash={} PCI={} ACPI={} AHCI={} FAT={} VFS={}",
         if hardening_ok { "OK" } else { "FAIL" },
         elf_hard_ok,
         vma_ok,
@@ -306,7 +311,8 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         pci_ok,
         acpi_ok,
         ahci_ok,
-        fat_ok
+        fat_ok,
+        vfs_ok
     );
     println!(
         "[OK] CPU sec: SMEP={} SMAP={} UMIP={} RDRAND={} SYSCALL={}",
@@ -334,7 +340,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     );
 
     serial_println!(
-        "[RustOS v2.11.0] Boot OK | mem_ok={} | heap_ok={} | ramfs_ok={} | kguard_ok={} | elf_wx_ok={} | ipc_ok={} | sc_ok={} | noncanon={} | ctx_ok={} | hash_ok={} | sha256_ok={} | hmac_ok={} | msr_ok={} | hardening_ok={} | pci_ok={} | acpi_ok={} | ahci_ok={} | fat_ok={} | smep={} | smap={} | umip={} | rdrand={}",
+        "[RustOS v2.12.0] Boot OK | mem_ok={} | heap_ok={} | ramfs_ok={} | kguard_ok={} | elf_wx_ok={} | ipc_ok={} | sc_ok={} | noncanon={} | ctx_ok={} | hash_ok={} | sha256_ok={} | hmac_ok={} | msr_ok={} | hardening_ok={} | pci_ok={} | acpi_ok={} | ahci_ok={} | fat_ok={} | vfs_ok={} | smep={} | smap={} | umip={} | rdrand={}",
         mem_all_ok,
         heap_ok,
         ramfs_ok,
@@ -353,6 +359,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         acpi_ok,
         ahci_ok,
         fat_ok,
+        vfs_ok,
         sec_features.smep,
         sec_features.smap,
         sec_features.umip,

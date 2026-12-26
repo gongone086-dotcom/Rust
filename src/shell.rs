@@ -2,7 +2,7 @@ extern crate alloc;
 
 use crate::{
     acpi, ahci, allocator, cpu_security, fat, initrd, ipc, keyboard, memory, pci, print, println,
-    process, ramfs, security_log, serial_print, serial_println, vga_buffer,
+    process, ramfs, security_log, serial_print, serial_println, vga_buffer, vfs,
 };
 use x86_64::instructions::port::Port;
 
@@ -102,10 +102,11 @@ fn cmd_help() {
     out_line("  spawn <name>      - Spawn Ring 3 ELF64 (hello, fast, rust_app, iso_a, iso_b, ipc_tx, ipc_rx, fault_pf, fault_gp, sandbox, pie)");
     out_line("  kill <pid>        - Terminate process by PID");
     out_line("  reap              - Reap terminated processes & reclaim physical frames");
-    out_line("  ls                - List files in RamFS");
-    out_line("  cat <file>        - Print file contents from RamFS");
-    out_line("  write <f> <text>  - Write text file into RamFS");
-    out_line("  rm <file>         - Remove writable file from RamFS");
+    out_line("  ls [path]         - List files (default /ram; try / or /fat)");
+    out_line("  cat <path>        - Print file contents (e.g. cat version, cat /fat/HELLO.TXT)");
+    out_line("  write <p> <text>  - Write text file (default RamFS, or /fat/NAME.TXT)");
+    out_line("  rm <path>         - Remove writable file (RamFS)");
+    out_line("  mounts            - Show VFS mount points (/ram, /fat)");
     out_line("  layout [us|ar]    - Show or switch keyboard layout (Right Alt toggles too)");
     out_line("  crash             - Show last recorded crash/exception snapshot");
     out_line("  lspci             - Enumerate PCI/PCIe devices (config mechanism #1)");
@@ -199,54 +200,117 @@ fn cmd_verify() {
     );
 }
 
-fn cmd_ls() {
-    let files = ramfs::list();
-    for (name, size, ro) in files {
-        let mode = if ro { "r-" } else { "rw" };
-        println!("  {} {:>6}B  {}", mode, size, name);
-        serial_println!("  {} {:>6}B  {}", mode, size, name);
+fn cmd_ls(arg: &str) {
+    let path = if arg.trim().is_empty() { "/ram" } else { arg.trim() };
+    match vfs::list(path) {
+        Ok(entries) => {
+            for e in entries {
+                let kind = if e.is_dir {
+                    "d-"
+                } else if e.read_only {
+                    "r-"
+                } else {
+                    "rw"
+                };
+                println!("  {} {:>6}B  {:<16} [{}]", kind, e.size, e.name, e.fs);
+                serial_println!("  {} {:>6}B  {:<16} [{}]", kind, e.size, e.name, e.fs);
+            }
+            if path == "/ram" || path == "/ram/" {
+                let (count, bytes) = ramfs::usage();
+                println!(
+                    "RamFS usage: {}/{} files, {}/{} bytes",
+                    count,
+                    ramfs::MAX_FILES,
+                    bytes,
+                    ramfs::MAX_TOTAL_BYTES
+                );
+                serial_println!(
+                    "RamFS usage: {}/{} files, {}/{} bytes",
+                    count,
+                    ramfs::MAX_FILES,
+                    bytes,
+                    ramfs::MAX_TOTAL_BYTES
+                );
+                println!("  r-  (initrd ELF64): {:?}", initrd::PROGRAM_NAMES);
+                serial_println!("  r-  (initrd ELF64): {:?}", initrd::PROGRAM_NAMES);
+            }
+        }
+        Err(e) => {
+            let msg = e.message();
+            println!("ls failed: {}", msg);
+            serial_println!("ls failed: {}", msg);
+        }
     }
-    let (count, bytes) = ramfs::usage();
+}
+
+fn cmd_mounts() {
+    let (files, bytes) = ramfs::usage();
+    println!("/      vfs    virtual root");
+    serial_println!("/      vfs    virtual root");
     println!(
-        "RamFS usage: {}/{} files, {}/{} bytes",
-        count,
+        "/ram   ramfs  {}/{} files, {}/{} bytes",
+        files,
         ramfs::MAX_FILES,
         bytes,
         ramfs::MAX_TOTAL_BYTES
     );
     serial_println!(
-        "RamFS usage: {}/{} files, {}/{} bytes",
-        count,
+        "/ram   ramfs  {}/{} files, {}/{} bytes",
+        files,
         ramfs::MAX_FILES,
         bytes,
         ramfs::MAX_TOTAL_BYTES
     );
-    println!("  r-  (initrd ELF64): {:?}", initrd::PROGRAM_NAMES);
-    serial_println!("  r-  (initrd ELF64): {:?}", initrd::PROGRAM_NAMES);
+    let (_mounted, entries, _hello, write_ok) = fat::status();
+    match fat::volume() {
+        Some(vol) => {
+            let label = core::str::from_utf8(&vol.label).unwrap_or("?").trim();
+            println!(
+                "/fat   fat32  mounted drive={} label='{}' clusters={} entries={} write_ok={}",
+                vol.drive_index, label, vol.cluster_count, entries, write_ok
+            );
+            serial_println!(
+                "/fat   fat32  mounted drive={} label='{}' clusters={} entries={} write_ok={}",
+                vol.drive_index,
+                label,
+                vol.cluster_count,
+                entries,
+                write_ok
+            );
+        }
+        None => {
+            println!("/fat   fat32  not mounted");
+            serial_println!("/fat   fat32  not mounted");
+        }
+    }
 }
 
-fn cmd_cat(name: &str) {
-    if name.is_empty() {
-        out_line("Usage: cat <file>");
+fn cmd_cat(path: &str) {
+    let path = path.trim();
+    if path.is_empty() {
+        out_line("Usage: cat <path> (e.g. cat version, cat /fat/HELLO.TXT)");
         return;
     }
-    // Zero-copy read: print straight from the RamFS-owned buffer while it is locked.
-    let found = ramfs::with_file(name, |data| match core::str::from_utf8(data) {
-        Ok(s) => {
-            print!("{}", s);
-            serial_print!("{}", s);
-            if !s.ends_with('\n') {
-                println!();
-                serial_println!();
+    match vfs::read(path) {
+        Ok(data) => match core::str::from_utf8(&data) {
+            Ok(text) => {
+                print!("{}", text);
+                serial_print!("{}", text);
+                if !text.ends_with('\n') {
+                    println!();
+                    serial_println!();
+                }
             }
+            Err(_) => {
+                println!("<binary {} bytes>", data.len());
+                serial_println!("<binary {} bytes>", data.len());
+            }
+        },
+        Err(e) => {
+            let msg = e.message();
+            println!("cat failed: {}", msg);
+            serial_println!("cat failed: {}", msg);
         }
-        Err(_) => {
-            println!("<binary {} bytes>", data.len());
-            serial_println!("<binary {} bytes>", data.len());
-        }
-    });
-    if found.is_none() {
-        out_line("File not found.");
     }
 }
 
@@ -255,34 +319,37 @@ fn cmd_write(arg: &str) {
     let name = parts.next().unwrap_or("").trim();
     let content = parts.next().unwrap_or("");
     if name.is_empty() || content.is_empty() {
-        out_line("Usage: write <file> <text>");
+        out_line("Usage: write <path> <text> (e.g. write note hello, write /fat/N.TXT hi)");
         return;
     }
-    match ramfs::write(name, content.as_bytes()) {
+    match vfs::write(name, content.as_bytes()) {
         Ok(n) => {
             println!("Wrote {} bytes to '{}'", n, name);
             serial_println!("Wrote {} bytes to '{}'", n, name);
         }
         Err(e) => {
-            println!("write failed: {}", e);
-            serial_println!("write failed: {}", e);
+            let msg = e.message();
+            println!("write failed: {}", msg);
+            serial_println!("write failed: {}", msg);
         }
     }
 }
 
 fn cmd_rm(name: &str) {
+    let name = name.trim();
     if name.is_empty() {
-        out_line("Usage: rm <file>");
+        out_line("Usage: rm <path>");
         return;
     }
-    match ramfs::remove(name) {
+    match vfs::remove(name) {
         Ok(()) => {
             println!("Removed '{}'", name);
             serial_println!("Removed '{}'", name);
         }
         Err(e) => {
-            println!("rm failed: {}", e);
-            serial_println!("rm failed: {}", e);
+            let msg = e.message();
+            println!("rm failed: {}", msg);
+            serial_println!("rm failed: {}", msg);
         }
     }
 }
@@ -689,10 +756,11 @@ pub fn execute_line(line: &str) {
             out_line("Audit log dumped to serial.");
         }
         "verify" => cmd_verify(),
-        "ls" => cmd_ls(),
+        "ls" => cmd_ls(arg),
         "cat" => cmd_cat(arg),
         "write" => cmd_write(arg),
         "rm" => cmd_rm(arg),
+        "mounts" => cmd_mounts(),
         "layout" => cmd_layout(arg),
         "crash" => cmd_crash(),
         "lspci" => cmd_lspci(),

@@ -1,6 +1,17 @@
-# RustOS Secure Kernel (x86_64) — v2.11.0
+# RustOS Secure Kernel (x86_64) — v2.12.0
 
 نواة `no_std` مكتوبة بلغة Rust لمعمارية `x86_64`، تم التحقق من بنائها بدون تحذيرات (`RUSTFLAGS="-D warnings"`) وتشغيلها فعليًا على QEMU وGitHub Actions مع 6 حزم اختبار سريعة عبر `isa-debug-exit`.
+
+## جديد `v2.12.0` — طبقة VFS موحّدة فوق RamFS وFAT32
+
+1. **`src/vfs.rs`**: جذر افتراضي `/` يعرض نقاط التركيب، مع مسارات موحّدة:
+   - `/` قائمة الـmounts، `/ram` ملفات RamFS، `/fat` ملفات FAT32.
+   - `/ram/<file>` أو اسم مجرّد (توافقاً مع أوامر الـShell القديمة) ⇒ RamFS، و`/fat/<FILE>` ⇒ FAT32.
+   - رفض `..`/`.` والمسارات المتداخلة غير المدعومة حالياً.
+2. **واجهة موحّدة**: `vfs::list/read/write/remove` مع `VfsError` مصنّف (NotFound, ReadOnly, NoSpace, DirectoryFull, InvalidName, Unsupported, Io...).
+3. **أوامر Shell محدّثة**: `ls [path]` (الافتراضي `/ram`، و`ls /` للـmounts، و`ls /fat` لـFAT)، `cat <path>`، `write <path> <text>`، `rm <path>`، وأمر جديد `mounts`.
+4. **اختبار ذاتي `vfs_ok`**: التحقق من الجذر، قراءة `/ram/version`، round-trip كتابة/قراءة/حذف على `/ram`، رفض المسارات غير الصالحة، وعند وجود FAT32: قراءة `/fat/HELLO.TXT` وكتابة/قراءة `/fat/VFS.TXT`.
+5. **تحقق على الجهاز المضيف**: بعد تشغيل QEMU q35 على صورة FAT، الصورة نفسها احتوت `VFS.TXT` (الكلاستر 6، الحجم 28، المحتوى `VFS wrote this through /fat\n`) — أي أن الكتابة عبر مسار VFS وصلت القرص فعلاً.
 
 ## جديد `v2.11.0` — FAT32 للقراءة والكتابة (WRITE DMA EXT)
 

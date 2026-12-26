@@ -1,8 +1,8 @@
 # RustOS — خريطة التطوير (Roadmap)
 
-> الحالة الحالية: **v2.11.0** — نواة x86_64 أحادية النواة (Uniprocessor) بـ Ring 3 multi-process،
+> الحالة الحالية: **v2.12.0** — نواة x86_64 أحادية النواة (Uniprocessor) بـ Ring 3 multi-process،
 > إدارة ذاكرة افتراضية/فيزيائية، جدولة استباقية، IPC، RamFS، ELF64، وسجل تدقيق HMAC-SHA256،
-> مع توسيع ديناميكي للـKernel Heap وOOM handler وCrashRecord، ودعم ELF PIE (ET_DYN + ASLR)، تعداد PCI، واكتشاف جداول ACPI، وBARs/Capabilities لأجهزة PCI، ووصول ECAM عبر MCFG، وأول درايفر تخزين AHCI (قراءة أقراص SATA)، وFAT32 قراءة/كتابة فوقه.
+> مع توسيع ديناميكي للـKernel Heap وOOM handler وCrashRecord، ودعم ELF PIE (ET_DYN + ASLR)، تعداد PCI، واكتشاف جداول ACPI، وBARs/Capabilities لأجهزة PCI، ووصول ECAM عبر MCFG، وأول درايفر تخزين AHCI (قراءة أقراص SATA)، وFAT32 قراءة/كتابة فوقه، وطبقة VFS موحّدة.
 >
 > الرموز: ✅ منفّذ ومغطّى باختبار — 🟡 جزئي/أساس موجود — ⛔ مخطط (لم يبدأ)
 
@@ -40,7 +40,7 @@
 
 | البند | الحالة | ملاحظات |
 |---|---|---|
-| VFS (Virtual File System) | ⛔ | المطلوب طبقة VFS موحدة (inode/dentry/file_operations) قبل أي FS حقيقي. |
+| VFS (Virtual File System) | 🟡 | طبقة VFS مبسطة (v2.12.0): جذر افتراضي + mount table (`/ram`, `/fat`) + `list/read/write/remove` موحّدة؛ المطلوب inodes/dentries/أذونات ومجلدات متداخلة. |
 | FAT32 | ✅ | قراءة وكتابة: BPB، سلاسل FAT، جذر 8.3، قراءة/إنشاء/استبدال ملفات (v2.10.0–v2.11.0)؛ المجلدات الفرعية/الحذف/VFS لاحقاً. |
 | Ext2 | ⛔ | بعد VFS + Block Device. |
 | RamFS محسّن | ✅ | حدود 64 ملف/128 KiB/16 KiB للملف، تحقق أسماء، قراءة zero-copy عبر `with_file`، حماية read-only. |
@@ -128,7 +128,8 @@
 - ✅ إضافات v2.9.0: درايفر AHCI — IDENTIFY + READ DMA EXT + فحص علامة النواة على القرص + أمر `ahci` + خطوة CI على q35.
 - ✅ إضافات v2.10.0: FAT32 للقراءة فوق AHCI (تركيب تلقائي، `fatls`/`fatcat`، اختبار `HELLO.TXT`، صورة قرص مولّدة في CI).
 - ✅ إضافات v2.11.0: FAT32 للكتابة — `WRITE DMA EXT`، إنشاء/استبدال ملفات، `fatwrite`، تحقق على القرص الفعلي.
-- ⏭️ التالي: طبقة VFS فوق RamFS+FAT32، أو المجلدات الفرعية/الحذف في FAT، أو IOAPIC/HPET، أو Threads/Signals، أو KPTI.
+- ✅ إضافات v2.12.0: طبقة VFS موحّدة (`/`, `/ram`, `/fat`) + أوامر `ls/cat/write/rm/mounts` + اختبار `vfs_ok`.
+- ⏭️ التالي: مجلدات فرعية/حذف في FAT32، أو IOAPIC/HPET، أو Threads/Signals، أو KPTI، أو Ext2/Partition Manager.
 - **معيار القبول**: كل اختبارات `test-*` خضراء + اختبارات جديدة لـ threads/ELF PIE/OOM.
 
 ### Phase 2 — Hardware Foundation
