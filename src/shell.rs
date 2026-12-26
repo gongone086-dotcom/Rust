@@ -106,7 +106,8 @@ fn cmd_help() {
     out_line("  cat <path>        - Print file contents (e.g. cat version, cat /fat/HELLO.TXT)");
     out_line("  write <p> <text>  - Write text file (default RamFS, or /fat/NAME.TXT)");
     out_line("  rm <path>         - Remove writable file (RamFS)");
-    out_line("  mounts            - Show VFS mount points (/ram, /fat)");
+    out_line("  mounts            - Show VFS mount points (/ram, /fat, /ext2)");
+    out_line("  vfs               - Show VFS dentry cache statistics (hits/misses/invalidations)");
     out_line("  hpet              - Show HPET clock info and uptime (ns/ms)");
     out_line("  ioapic            - Show I/O APIC, Local APIC and APIC-mode timer/routing info");
     out_line("  power             - Show ACPI power management (PM1a_CNT / reset register)");
@@ -1124,6 +1125,40 @@ fn cmd_blk() {
     }
 }
 
+fn cmd_vfs() {
+    let (hits, misses, inv, live) = vfs::cache_stats();
+    println!(
+        "VFS dentry cache: hits={} misses={} invalidations={} live={}/64",
+        hits, misses, inv, live
+    );
+    serial_println!(
+        "VFS dentry cache: hits={} misses={} invalidations={} live={}/64",
+        hits,
+        misses,
+        inv,
+        live
+    );
+    for path in ["/", "/ram", "/fat", "/ext2", "/ram/motd"] {
+        match vfs::stat(path) {
+            Ok(st) => {
+                println!(
+                    "  {} ino={} size={} mode={:o} dir={}",
+                    path, st.ino, st.size, st.mode, st.is_dir
+                );
+                serial_println!(
+                    "  {} ino={} size={} mode={:o} dir={}",
+                    path,
+                    st.ino,
+                    st.size,
+                    st.mode,
+                    st.is_dir
+                );
+            }
+            Err(_) => out_line("  <stat failed>"),
+        }
+    }
+}
+
 fn cmd_cache() {
     let (hits, misses, entries) = block_cache::stats();
     println!(
@@ -1335,6 +1370,7 @@ pub fn execute_line(line: &str) {
         "write" => cmd_write(arg),
         "rm" => cmd_rm(arg),
         "mounts" => cmd_mounts(),
+        "vfs" => cmd_vfs(),
         "layout" => cmd_layout(arg),
         "crash" => cmd_crash(),
         "lspci" => cmd_lspci(),

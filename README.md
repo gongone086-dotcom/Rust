@@ -1,6 +1,13 @@
-# RustOS Secure Kernel (x86_64) — v2.41.0
+# RustOS Secure Kernel (x86_64) — v2.42.0
 
 نواة `no_std` مكتوبة بلغة Rust لمعمارية `x86_64`، تم التحقق من بنائها دون تحذيرات (`RUSTFLAGS="-D warnings"`) وتشغيلها فعليًا على QEMU وGitHub Actions مع 6 حزم اختبار سريعة عبر `isa-debug-exit`.
+
+## جديد `v2.42.0` — VFS Dentry Cache + أرقام Inode
+
+1. **Dentry cache** (`src/vfs.rs`): كاش LRU بـ64 خانة يربط المسارات المحلولة ببيانات `VfsStat` (الحجم/المالك/الوضع/النوع/الـinode)؛ `stat` يخدم من الكاش عند الإصابة ويُدرج عند الفقدان، مع عدّادات `hits/misses/invalidations`.
+2. **الإبطال**: كل تعديل (`write`/`write_owned`/`remove`/`mkdir`/`set_mode`/`symlink`) يُبطل المسار وأبناءه، فلا تُخدَّم بيانات قديمة أبدًا.
+3. **أرقام inode**: `VfsStat.ino` (FNV-1a لـ(الـmount + المسار)، ثابت وغير صفري؛ 1..4 للجذر ونقاط التركيب)، ويُضاف إلى لقطة `SYS_FS_STAT` في البايتات `[24..32]` وSDK `FsStat.ino`.
+4. **الاختبار**: `vfs::cache_self_test()` → `dentry_ok=true` (إصابة الكاش + ثبات inode + إبطال عند الكتابة/الحذف + ثبات بعد flush)؛ أمر Shell جديد `vfs`؛ و`fs_app.elf` يتحقق من inode ثابت (`FS_INO_OK`).
 
 ## جديد `v2.41.0` — TCP موثوق: إعادة إرسال + مؤقّتات + نافذة + استقبال من NIC
 

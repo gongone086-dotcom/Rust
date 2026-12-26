@@ -521,6 +521,8 @@ pub struct FsStat {
     pub uid: u32,
     pub gid: u32,
     pub mode: u32,
+    /// Stable synthetic inode number of the resolved path (v2.42.0).
+    pub ino: u64,
 }
 
 /// Returns the calling process UID (0 = root).
@@ -566,6 +568,9 @@ pub fn fs_stat(path: &str) -> Result<FsStat, i64> {
             uid: u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]),
             gid: u32::from_le_bytes([raw[16], raw[17], raw[18], raw[19]]),
             mode: u32::from_le_bytes([raw[20], raw[21], raw[22], raw[23]]),
+            ino: u64::from_le_bytes([
+                raw[24], raw[25], raw[26], raw[27], raw[28], raw[29], raw[30], raw[31],
+            ]),
         }),
         Err(e) => Err(e),
     }

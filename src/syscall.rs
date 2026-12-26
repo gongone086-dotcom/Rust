@@ -573,7 +573,7 @@ pub fn dispatch(
         SYS_FS_STAT => {
             // SYS_FS_STAT(path_ptr, path_len, out_ptr): 32-byte metadata snapshot:
             // [0..8] size u64 LE, [8] is_dir, [9] is_symlink, [12..16] uid u32 LE,
-            // [16..20] gid u32 LE, [20..24] mode u32 LE.
+            // [16..20] gid u32 LE, [20..24] mode u32 LE, [24..32] ino u64 LE (v2.42.0).
             let path_len = arg2 as usize;
             if path_len == 0 || path_len > fd::MAX_PATH {
                 return Err(SyscallError::InvalidLength);
@@ -594,6 +594,7 @@ pub fn dispatch(
                     out[12..16].copy_from_slice(&st.uid.to_le_bytes());
                     out[16..20].copy_from_slice(&st.gid.to_le_bytes());
                     out[20..24].copy_from_slice(&st.mode.to_le_bytes());
+                    out[24..32].copy_from_slice(&st.ino.to_le_bytes());
                     if memory::copy_to_user(arg3, &out).is_err() {
                         return Err(SyscallError::InvalidAddress);
                     }

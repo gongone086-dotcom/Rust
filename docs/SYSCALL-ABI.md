@@ -1,4 +1,4 @@
-# RustOS Syscall ABI (v2.41.0)
+# RustOS Syscall ABI (v2.42.0)
 
 ## Calling convention
 Two entry points share the same dispatcher (`src/syscall.rs`):
@@ -157,7 +157,7 @@ The kernel shell (PID 0) runs with `CAPS_ALL`. Denied calls are recorded in the 
   0444 for read-only system files, 0777 for symlinks). `SYS_FS_OPEN` enforces read/write
   permission bits (root bypasses); newly created files are owned by the caller. `SYS_FS_STAT`
   returns a 32-byte snapshot: `[0..8] size u64 LE, [8] is_dir, [9] is_symlink, [12..16] uid,
-  [16..20] gid, [20..24] mode` (u32 LE). `SYS_FS_CHMOD` changes mode bits (owner or root,
+  [16..20] gid, [20..24] mode` (u32 LE), `[24..32] ino u64 LE` (synthetic inode, v2.42.0). `SYS_FS_CHMOD` changes mode bits (owner or root,
   RamFS only).
 - **Symlinks (RamFS):** `SYS_FS_SYMLINK` creates a link to a VFS path; `open`/`read`/`stat`
   follow links (up to 4 levels) and `SYS_FS_READLINK` returns the target.

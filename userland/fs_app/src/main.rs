@@ -3,7 +3,7 @@
 
 use core::panic::PanicInfo;
 use rustos_sdk::{
-    exit, fs_close, fs_open, fs_read, fs_size, fs_write, write, O_RDONLY, O_WRONLY,
+    exit, fs_close, fs_open, fs_read, fs_size, fs_stat, fs_write, write, O_RDONLY, O_WRONLY,
 };
 
 const PATH: &str = "/ram/fsapp.txt";
@@ -26,6 +26,14 @@ pub extern "C" fn _start() -> ! {
     // 2. Size check through the VFS.
     if fs_size(PATH) != Ok(PAYLOAD.len()) {
         exit(4);
+    }
+
+    // 2b. VFS dentry cache + synthetic inode: repeated stat returns the same non-zero inode.
+    let (Ok(st1), Ok(st2)) = (fs_stat(PATH), fs_stat(PATH)) else { exit(10) };
+    if st1.ino != 0 && st1.ino == st2.ino && st1.size == PAYLOAD.len() as u64 && st1.mode == 0o644 {
+        let _ = write(b"FS_INO_OK\n");
+    } else {
+        exit(11);
     }
 
     // 3. Read back and compare.

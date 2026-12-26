@@ -15,6 +15,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+use spin::Mutex;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VfsError {
@@ -62,6 +63,179 @@ pub struct VfsStat {
     pub mode: u32,
     pub is_dir: bool,
     pub is_symlink: bool,
+    /// Stable synthetic inode number for the resolved path (v2.42.0).
+    pub ino: u64,
+}
+
+// ---------------------------------------------------------------------------------------
+// Dentry cache + synthetic inode numbers (v2.42.0)
+// ---------------------------------------------------------------------------------------
+
+const DENTRY_SLOTS: usize = 64;
+const DENTRY_PATH_MAX: usize = 72;
+
+#[derive(Clone, Copy)]
+struct Dentry {
+    path: [u8; DENTRY_PATH_MAX],
+    path_len: u8,
+    valid: bool,
+    stat: VfsStat,
+    lru: u64,
+}
+
+impl Dentry {
+    const fn empty() -> Self {
+        Self {
+            path: [0u8; DENTRY_PATH_MAX],
+            path_len: 0,
+            valid: false,
+            stat: VfsStat {
+                size: 0,
+                uid: 0,
+                gid: 0,
+                mode: 0,
+                is_dir: false,
+                is_symlink: false,
+                ino: 0,
+            },
+            lru: 0,
+        }
+    }
+}
+
+struct DentryCache {
+    entries: [Dentry; DENTRY_SLOTS],
+    hits: u64,
+    misses: u64,
+    invalidations: u64,
+    clock: u64,
+}
+
+impl DentryCache {
+    const fn new() -> Self {
+        Self {
+            entries: [Dentry::empty(); DENTRY_SLOTS],
+            hits: 0,
+            misses: 0,
+            invalidations: 0,
+            clock: 0,
+        }
+    }
+}
+
+static DENTRY_CACHE: Mutex<DentryCache> = Mutex::new(DentryCache::new());
+
+/// Deterministic synthetic inode number for a mount + path (FNV-1a 64-bit, never zero).
+fn ino_for(mount_tag: u8, name: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in core::iter::once(mount_tag).chain(name.as_bytes().iter().copied()) {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x1000_0000_01b3);
+    }
+    if hash == 0 {
+        1
+    } else {
+        hash
+    }
+}
+
+fn cache_lookup(path: &str) -> Option<VfsStat> {
+    let bytes = path.as_bytes();
+    if bytes.len() > DENTRY_PATH_MAX {
+        return None;
+    }
+    let mut cache = DENTRY_CACHE.lock();
+    cache.clock = cache.clock.wrapping_add(1);
+    let now = cache.clock;
+    for entry in cache.entries.iter_mut() {
+        if entry.valid && entry.path_len as usize == bytes.len() && &entry.path[..bytes.len()] == bytes {
+            entry.lru = now;
+            let stat = entry.stat;
+            cache.hits += 1;
+            return Some(stat);
+        }
+    }
+    cache.misses += 1;
+    None
+}
+
+fn cache_store(path: &str, stat: &VfsStat) {
+    let bytes = path.as_bytes();
+    if bytes.is_empty() || bytes.len() > DENTRY_PATH_MAX {
+        return;
+    }
+    let mut cache = DENTRY_CACHE.lock();
+    cache.clock = cache.clock.wrapping_add(1);
+    let now = cache.clock;
+    let mut slot: Option<usize> = None;
+    let mut lru_slot = 0usize;
+    let mut lru_val = u64::MAX;
+    for (i, entry) in cache.entries.iter().enumerate() {
+        if entry.valid && entry.path_len as usize == bytes.len() && &entry.path[..bytes.len()] == bytes {
+            slot = Some(i);
+            break;
+        }
+        if !entry.valid && slot.is_none() {
+            slot = Some(i);
+        }
+        if entry.valid && entry.lru < lru_val {
+            lru_val = entry.lru;
+            lru_slot = i;
+        }
+    }
+    let idx = match slot {
+        Some(i) => i,
+        None => lru_slot,
+    };
+    let entry = &mut cache.entries[idx];
+    entry.path = [0u8; DENTRY_PATH_MAX];
+    entry.path[..bytes.len()].copy_from_slice(bytes);
+    entry.path_len = bytes.len() as u8;
+    entry.valid = true;
+    entry.stat = *stat;
+    entry.lru = now;
+}
+
+/// Drops cached entries for `path` and everything below it (prefix `path/`).
+pub fn cache_invalidate(path: &str) {
+    let trimmed = path.trim();
+    let bytes = trimmed.as_bytes();
+    let mut cache = DENTRY_CACHE.lock();
+    let mut removed = 0u64;
+    for entry in cache.entries.iter_mut() {
+        if !entry.valid {
+            continue;
+        }
+        let len = entry.path_len as usize;
+        let ep = &entry.path[..len];
+        let same = ep == bytes;
+        let child = len > bytes.len() && ep.starts_with(bytes) && ep[bytes.len()] == b'/';
+        if same || child {
+            entry.valid = false;
+            removed += 1;
+        }
+    }
+    cache.invalidations += removed;
+}
+
+/// Flushes the whole dentry cache (used by mount-wide mutations).
+pub fn cache_flush() {
+    let mut cache = DENTRY_CACHE.lock();
+    let mut removed = 0u64;
+    for entry in cache.entries.iter_mut() {
+        if entry.valid {
+            entry.valid = false;
+            removed += 1;
+        }
+    }
+    cache.invalidations += removed;
+}
+
+/// Dentry cache counters: `(hits, misses, invalidations, live_entries)`.
+pub fn cache_stats() -> (u64, u64, u64, usize) {
+    let cache = DENTRY_CACHE.lock();
+    let live = cache.entries.iter().filter(|e| e.valid).count();
+    (cache.hits, cache.misses, cache.invalidations, live)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -284,6 +458,7 @@ pub fn read(path: &str) -> Result<Vec<u8>, VfsError> {
 pub fn write(path: &str, data: &[u8]) -> Result<usize, VfsError> {
     let resolved = follow_symlinks(path, 0)?;
     let path = resolved.as_str();
+    cache_invalidate(path);
     match resolve(path)? {
         Target::File(Mount::Ram, name) => {
             ramfs::write(&name, data).map_err(|e| map_ramfs_error(e))
@@ -302,6 +477,7 @@ pub fn write(path: &str, data: &[u8]) -> Result<usize, VfsError> {
 
 /// Removes a file (RamFS) or a file/empty directory (FAT32 / ext2).
 pub fn remove(path: &str) -> Result<(), VfsError> {
+    cache_invalidate(path);
     match resolve(path)? {
         Target::File(Mount::Ram, name) => ramfs::remove(&name).map_err(|e| map_ramfs_error(e)),
         Target::File(Mount::Fat, name) => {
@@ -318,6 +494,7 @@ pub fn remove(path: &str) -> Result<(), VfsError> {
 
 /// Creates a directory (FAT32 / ext2; RamFS is flat).
 pub fn mkdir(path: &str) -> Result<(), VfsError> {
+    cache_invalidate(path);
     match resolve(path)? {
         Target::File(Mount::Fat, name) => {
             let vol = fat::volume().ok_or(VfsError::NotFound)?;
@@ -337,6 +514,7 @@ pub fn mkdir(path: &str) -> Result<(), VfsError> {
 pub fn write_owned(path: &str, data: &[u8], uid: u32, gid: u32) -> Result<usize, VfsError> {
     let resolved = follow_symlinks(path, 0)?;
     let p = resolved.as_str();
+    cache_invalidate(p);
     match resolve(p)? {
         Target::File(Mount::Ram, name) => {
             ramfs::write_owned(&name, data, uid, gid).map_err(|e| map_ramfs_error(e))
@@ -345,18 +523,42 @@ pub fn write_owned(path: &str, data: &[u8], uid: u32, gid: u32) -> Result<usize,
     }
 }
 
-/// Returns metadata (size, owner, group, mode, type) for `path` (follows symlinks).
+/// Returns metadata (size, owner, group, mode, type, inode) for `path` (follows symlinks).
+/// Served from the dentry cache when possible; mutations invalidate affected entries.
 pub fn stat(path: &str) -> Result<VfsStat, VfsError> {
     let resolved = follow_symlinks(path, 0)?;
     let p = resolved.as_str();
+    if let Some(st) = cache_lookup(p) {
+        return Ok(st);
+    }
+    let st = stat_uncached(p)?;
+    cache_store(p, &st);
+    Ok(st)
+}
+
+fn stat_uncached(p: &str) -> Result<VfsStat, VfsError> {
     match resolve(p)? {
-        Target::Root | Target::MountRoot(_) => Ok(VfsStat {
+        Target::Root => Ok(VfsStat {
             size: 0,
             uid: 0,
             gid: 0,
             mode: 0o755,
             is_dir: true,
             is_symlink: false,
+            ino: 1,
+        }),
+        Target::MountRoot(mount) => Ok(VfsStat {
+            size: 0,
+            uid: 0,
+            gid: 0,
+            mode: 0o755,
+            is_dir: true,
+            is_symlink: false,
+            ino: match mount {
+                Mount::Ram => 2,
+                Mount::Fat => 3,
+                Mount::Ext2 => 4,
+            },
         }),
         Target::File(Mount::Ram, name) => match ramfs::stat(&name) {
             Some((size, uid, gid, mode, is_sym)) => Ok(VfsStat {
@@ -366,6 +568,7 @@ pub fn stat(path: &str) -> Result<VfsStat, VfsError> {
                 mode,
                 is_dir: false,
                 is_symlink: is_sym,
+                ino: ino_for(1, &name),
             }),
             None => Err(VfsError::NotFound),
         },
@@ -379,6 +582,7 @@ pub fn stat(path: &str) -> Result<VfsStat, VfsError> {
                 mode: if entry.is_dir { 0o755 } else { 0o644 },
                 is_dir: entry.is_dir,
                 is_symlink: false,
+                ino: ino_for(2, &name),
             })
         }
         Target::File(Mount::Ext2, name) => {
@@ -391,6 +595,7 @@ pub fn stat(path: &str) -> Result<VfsStat, VfsError> {
                 mode: if entry.is_dir { 0o755 } else { 0o644 },
                 is_dir: entry.is_dir,
                 is_symlink: false,
+                ino: ino_for(3, &name),
             })
         }
     }
@@ -399,6 +604,7 @@ pub fn stat(path: &str) -> Result<VfsStat, VfsError> {
 /// Changes the permission bits of a RamFS file (`mode` is masked to 0o777).
 pub fn set_mode(path: &str, mode: u32) -> Result<(), VfsError> {
     let resolved = follow_symlinks(path, 0)?;
+    cache_invalidate(resolved.as_str());
     match resolve(resolved.as_str())? {
         Target::File(Mount::Ram, name) => {
             ramfs::set_mode(&name, mode).map_err(|e| map_ramfs_error(e))
@@ -409,6 +615,7 @@ pub fn set_mode(path: &str, mode: u32) -> Result<(), VfsError> {
 
 /// Creates a symbolic link at `link_path` (RamFS only) pointing at `target`.
 pub fn symlink(target: &str, link_path: &str, uid: u32, gid: u32) -> Result<(), VfsError> {
+    cache_invalidate(link_path);
     match resolve(link_path)? {
         Target::File(Mount::Ram, name) => {
             ramfs::symlink(&name, target, uid, gid).map_err(|e| map_ramfs_error(e))
@@ -444,6 +651,42 @@ fn map_ext2_error(err: &'static str) -> VfsError {
     } else {
         VfsError::Io
     }
+}
+
+/// Self-test for the dentry cache and synthetic inode numbers (v2.42.0): repeated `stat`
+/// hits the cache and returns a stable inode, mutations invalidate entries so stale data
+/// is never served, and inode numbers are stable across flushes.
+pub fn cache_self_test() -> bool {
+    let Ok(first) = stat("/ram/version") else {
+        return false;
+    };
+    let (h0, _, _, _) = cache_stats();
+    let Ok(second) = stat("/ram/version") else {
+        return false;
+    };
+    let (h1, _, _, _) = cache_stats();
+    let hit_ok = h1 == h0 + 1 && first == second && first.ino != 0;
+
+    let _ = remove("/ram/_dentry_test");
+    let wrote = write("/ram/_dentry_test", b"dentry").is_ok();
+    let (_, _, inv0, _) = cache_stats();
+    let Ok(st) = stat("/ram/_dentry_test") else {
+        return false;
+    };
+    let (_, _, inv1, _) = cache_stats();
+    let ino_ok = st.ino != first.ino && st.size == 6 && st.ino != 0;
+
+    // Growing the file must invalidate the cached size.
+    let grew = write("/ram/_dentry_test", b"dentry-cache").is_ok();
+    let size_ok = matches!(stat("/ram/_dentry_test"), Ok(s) if s.size == 12);
+
+    let removed = remove("/ram/_dentry_test").is_ok();
+    let gone_ok = matches!(stat("/ram/_dentry_test"), Err(VfsError::NotFound));
+
+    cache_flush();
+    let stable_ok = matches!(stat("/ram/version"), Ok(s) if s.ino == first.ino);
+
+    wrote && hit_ok && ino_ok && grew && size_ok && removed && gone_ok && stable_ok && inv1 >= inv0
 }
 
 /// Self-test: root lists mounts, RamFS round-trip through VFS works, and (when a FAT32
