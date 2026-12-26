@@ -149,10 +149,19 @@ fn emit_fault_safe(title: &str, code: u64, stack_frame: &InterruptStackFrame) {
     ));
 }
 
-fn handle_ring3_or_halt(title: &str, vector: i64, code: u64, stack_frame: &InterruptStackFrame) {
+fn handle_ring3_or_halt(title: &'static str, vector: i64, code: u64, stack_frame: &InterruptStackFrame) {
     let from_user = (stack_frame.code_segment & 0b11) == 3;
+    let pid = process::current_pid().map(|p| p.0).unwrap_or(0);
+    security_log::record_crash(security_log::CrashInfo {
+        kind: title,
+        vector: vector as u64,
+        error_code: code,
+        rip: stack_frame.instruction_pointer.as_u64(),
+        cr2: 0,
+        cr3: crate::memory::current_cr3_phys().as_u64(),
+        pid,
+    });
     if from_user {
-        let pid = process::current_pid().map(|p| p.0).unwrap_or(0);
         vga_buffer::_print_panic(format_args!(
             "\n[ISOLATION] Ring 3 PID {} fault '{}' (code=0x{:x}) — terminated\n",
             pid, title, code
@@ -321,6 +330,15 @@ extern "x86-interrupt" fn page_fault_handler(
     let pf_ifetch = error_code.contains(PageFaultErrorCode::INSTRUCTION_FETCH);
     let pf_user = error_code.contains(PageFaultErrorCode::USER_MODE);
     let from_user = (stack_frame.code_segment & 0b11) == 3;
+    security_log::record_crash(security_log::CrashInfo {
+        kind: "page_fault",
+        vector: 14,
+        error_code: error_code.bits(),
+        rip: stack_frame.instruction_pointer.as_u64(),
+        cr2: addr.as_u64(),
+        cr3: crate::memory::current_cr3_phys().as_u64(),
+        pid: process::current_pid().map(|p| p.0).unwrap_or(0),
+    });
 
     serial::_print_panic(format_args!(
         "[PF_DETAIL] PF_ADDR=0x{:x} PF_PRESENT={} PF_WRITE={} PF_IFETCH={} PF_USER={}\n",

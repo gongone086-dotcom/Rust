@@ -543,3 +543,66 @@ pub fn dump_to_serial_safe() {
         }
     });
 }
+
+/// Snapshot of the most recent CPU exception or kernel panic, kept for post-mortem
+/// inspection (`crash` shell command, audit log, crash-dump tooling).
+#[derive(Clone, Copy)]
+pub struct CrashInfo {
+    pub kind: &'static str,
+    pub vector: u64,
+    pub error_code: u64,
+    pub rip: u64,
+    pub cr2: u64,
+    pub cr3: u64,
+    pub pid: u32,
+}
+
+static LAST_CRASH: Mutex<Option<CrashInfo>> = Mutex::new(None);
+
+/// Records crash metadata (lock-free fallback if the slot is busy during a fault).
+pub fn record_crash(info: CrashInfo) {
+    interrupts::without_interrupts(|| {
+        if let Some(mut slot) = LAST_CRASH.try_lock() {
+            *slot = Some(info);
+        }
+    });
+}
+
+/// Returns the most recent crash record, if any.
+pub fn crash_info() -> Option<CrashInfo> {
+    interrupts::without_interrupts(|| LAST_CRASH.try_lock().and_then(|slot| *slot))
+}
+
+/// Self-test for the crash-record slot: records a synthetic entry, reads it back, and
+/// restores the previous value.
+pub fn self_test_crash_record() -> bool {
+    let previous = crash_info();
+    let probe = CrashInfo {
+        kind: "self_test",
+        vector: 0xDE,
+        error_code: 0xAD,
+        rip: 0x4000_0042,
+        cr2: 0x1234_5678,
+        cr3: 0x9999_0000,
+        pid: 7,
+    };
+    record_crash(probe);
+    let ok = match crash_info() {
+        Some(c) => {
+            c.vector == 0xDE
+                && c.error_code == 0xAD
+                && c.rip == 0x4000_0042
+                && c.cr2 == 0x1234_5678
+                && c.cr3 == 0x9999_0000
+                && c.pid == 7
+                && c.kind == "self_test"
+        }
+        None => false,
+    };
+    interrupts::without_interrupts(|| {
+        if let Some(mut slot) = LAST_CRASH.try_lock() {
+            *slot = previous;
+        }
+    });
+    ok
+}

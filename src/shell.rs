@@ -105,6 +105,7 @@ fn cmd_help() {
     out_line("  write <f> <text>  - Write text file into RamFS");
     out_line("  rm <file>         - Remove writable file from RamFS");
     out_line("  layout [us|ar]    - Show or switch keyboard layout (Right Alt toggles too)");
+    out_line("  crash             - Show last recorded crash/exception snapshot");
     out_line("  aslr              - Show CPU security flags & ASLR sample");
     out_line("  ipc               - Show IPC channel stats & run ping test");
     out_line("  clear             - Clear VGA screen");
@@ -372,6 +373,28 @@ fn cmd_layout(arg: &str) {
     );
 }
 
+fn cmd_crash() {
+    match security_log::crash_info() {
+        Some(c) => {
+            println!(
+                "Crash: kind='{}' vector={} error=0x{:x} rip=0x{:x} cr2=0x{:x} cr3=0x{:x} pid={}",
+                c.kind, c.vector, c.error_code, c.rip, c.cr2, c.cr3, c.pid
+            );
+            serial_println!(
+                "Crash: kind='{}' vector={} error=0x{:x} rip=0x{:x} cr2=0x{:x} cr3=0x{:x} pid={}",
+                c.kind,
+                c.vector,
+                c.error_code,
+                c.rip,
+                c.cr2,
+                c.cr3,
+                c.pid
+            );
+        }
+        None => out_line("No crash recorded since boot."),
+    }
+}
+
 fn cmd_reboot() -> ! {
     out_line("Rebooting...");
     x86_64::instructions::interrupts::disable();
@@ -406,6 +429,7 @@ pub fn execute_line(line: &str) {
         "write" => cmd_write(arg),
         "rm" => cmd_rm(arg),
         "layout" => cmd_layout(arg),
+        "crash" => cmd_crash(),
         "spawn" => cmd_spawn(arg),
         "kill" => cmd_kill(arg),
         "reap" => cmd_reap(),

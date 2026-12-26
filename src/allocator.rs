@@ -6,8 +6,12 @@ use x86_64::instructions::interrupts;
 
 /// Virtual address range reserved for the kernel heap.
 pub const HEAP_START: usize = 0x4444_4444_0000;
-/// 2 MiB kernel heap (512 x 4 KiB pages) to leave headroom for RamFS + IPC + process metadata.
+/// 2 MiB initial kernel heap (512 x 4 KiB pages) to leave headroom for RamFS + IPC + process metadata.
 pub const HEAP_SIZE: usize = 2 * 1024 * 1024;
+/// Maximum size the kernel heap may grow to on demand (16 MiB virtual arena).
+pub const HEAP_MAX_SIZE: usize = 16 * 1024 * 1024;
+/// Growth granularity when the heap is expanded on allocation pressure (256 KiB = 64 pages).
+pub const HEAP_GROW_CHUNK: usize = 256 * 1024;
 
 static HEAP_TOTAL: AtomicUsize = AtomicUsize::new(0);
 static HEAP_USED: AtomicUsize = AtomicUsize::new(0);
@@ -71,6 +75,53 @@ impl LinkedListAllocator {
         self.initialized = true;
         HEAP_TOTAL.store(usable, Ordering::Release);
         HEAP_USED.store(0, Ordering::Release);
+    }
+
+    /// Appends a newly mapped contiguous region `[region_start, region_start + region_size)`
+    /// to the free list (coalescing with adjacent blocks) and updates the heap total.
+    pub fn extend(&mut self, region_start: usize, region_size: usize) {
+        let node_size = core::mem::size_of::<FreeNode>();
+        if !self.initialized || region_size < node_size {
+            return;
+        }
+        let align = core::mem::align_of::<FreeNode>();
+        let aligned_start = (region_start + align - 1) & !(align - 1);
+        let lost = aligned_start.saturating_sub(region_start);
+        if region_size <= lost + node_size {
+            return;
+        }
+        let usable = region_size - lost;
+        let node = aligned_start as *mut FreeNode;
+        unsafe {
+            (*node).size = usable;
+            (*node).next = null_mut();
+
+            // Insert keeping the free list sorted by address and coalesce both neighbours.
+            let mut prev: *mut FreeNode = null_mut();
+            let mut curr = self.head;
+            while !curr.is_null() && (curr as usize) < aligned_start {
+                prev = curr;
+                curr = (*curr).next;
+            }
+            if !curr.is_null() && aligned_start.saturating_add(usable) == curr as usize {
+                (*node).size = usable.saturating_add((*curr).size);
+                (*node).next = (*curr).next;
+            } else {
+                (*node).next = curr;
+            }
+            if !prev.is_null() {
+                let prev_end = (prev as usize).saturating_add((*prev).size);
+                if prev_end == aligned_start {
+                    (*prev).size = (*prev).size.saturating_add((*node).size);
+                    (*prev).next = (*node).next;
+                } else {
+                    (*prev).next = node;
+                }
+            } else {
+                self.head = node;
+            }
+        }
+        HEAP_TOTAL.fetch_add(usable, Ordering::Release);
     }
 
     fn alloc_align_and_size(layout: Layout) -> Option<(usize, usize)> {
@@ -262,7 +313,18 @@ impl LockedHeap {
 
 unsafe impl GlobalAlloc for LockedHeap {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        interrupts::without_interrupts(|| self.0.lock().allocate(layout))
+        interrupts::without_interrupts(|| loop {
+            // Fast path: allocate from the current free list (lock released immediately).
+            let ptr = self.0.lock().allocate(layout);
+            if !ptr.is_null() {
+                return ptr;
+            }
+            // Slow path: OOM handler expands the heap on demand (up to HEAP_MAX_SIZE) by
+            // mapping another chunk of RW+NX pages, then retries the allocation.
+            if !crate::memory::grow_kernel_heap() {
+                return null_mut();
+            }
+        })
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
@@ -278,6 +340,14 @@ pub unsafe fn init() {
     unsafe {
         ALLOCATOR.init(HEAP_START, HEAP_SIZE);
     }
+}
+
+/// Adds a freshly mapped region to the global heap free list (called by
+/// `memory::grow_kernel_heap` after the pages are mapped).
+pub fn extend_region(start: usize, size: usize) {
+    interrupts::without_interrupts(|| {
+        ALLOCATOR.0.lock().extend(start, size);
+    });
 }
 
 /// Returns `(used_bytes, free_bytes, total_bytes)`.
@@ -343,4 +413,24 @@ pub fn self_test() -> bool {
         (aligned.0.as_ptr() as usize) % 64 == 0 && aligned.0[0] == 0x5A && aligned.0[63] == 0x5A;
     drop(aligned);
     ok && aligned_ok && stats().0 == baseline
+}
+
+/// Self-test for dynamic kernel heap expansion: requests a block larger than the initial
+/// heap, verifies the heap grew by whole chunks, the block is fully usable, and all bytes
+/// are accounted back after free.
+pub fn self_test_heap_growth() -> bool {
+    extern crate alloc;
+    let (used_before, _, total_before) = stats();
+    let request = HEAP_SIZE + 4096;
+    let big: alloc::vec::Vec<u8> = alloc::vec![0x5A; request];
+    let data_ok = big.len() == request && big[0] == 0x5A && big[request - 1] == 0x5A;
+    let (_, _, total_after_alloc) = stats();
+    drop(big);
+    let (used_after, _, total_after) = stats();
+    data_ok
+        && total_after_alloc > total_before
+        && total_after == total_after_alloc
+        && total_after <= HEAP_MAX_SIZE
+        && total_after % HEAP_GROW_CHUNK == 0
+        && used_after == used_before
 }

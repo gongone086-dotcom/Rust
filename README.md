@@ -1,6 +1,13 @@
-# RustOS Secure Kernel (x86_64) — v2.3.0
+# RustOS Secure Kernel (x86_64) — v2.4.0
 
 نواة `no_std` مكتوبة بلغة Rust لمعمارية `x86_64`، تم التحقق من بنائها بدون تحذيرات (`RUSTFLAGS="-D warnings"`) وتشغيلها فعليًا على QEMU وGitHub Actions مع 6 حزم اختبار سريعة عبر `isa-debug-exit`.
+
+## جديد `v2.4.0` — إضافات Phase 1
+
+1. **توسيع Kernel Heap ديناميكياً**: عند فشل التخصيص (OOM) ينمو الـHeap تلقائياً بكتل 256 KiB (حتى 16 MiB) عبر `memory::grow_kernel_heap()` + `allocator::extend_region()` مع rollback لو فشل تخطيط الصفحات، ودمج الكتل المجاورة في قائمة الحرة. اختبار `allocator::self_test_heap_growth` يطلب كتلة أكبر من الـHeap الابتدائي ويتحقق من النمو والعودة الدقيقة للمحاسبة.
+2. **OOM Handler**: `#[alloc_error_handler]` يسجّل الحجم/المحاذاة في سجل التدقيق + `CrashInfo`، يطبع على VGA/Serial، ثم يوقف النواة (أو يخرج QEMU بفشل في اختبارات CI) بدل سلوك غير محدد.
+3. **CrashRecord**: بنية `security_log::CrashInfo { kind, vector, error_code, rip, cr2, cr3, pid }` تُسجَّل عند `#PF`، `#GP`، باقي استثناءات CPU، `panic`، وOOM؛ وتُعرض بأمر `crash` في الـShell (`kind/vector/error/rip/cr2/cr3/pid`).
+4. **CI**: اختبارات `HeapGrow` و`Crash` مدمجة في `hardening_ok=true` ضمن `test-boot`.
 
 ## جديد `v2.3.0` — إصلاحات المراجعة الأمنية والصلابة
 

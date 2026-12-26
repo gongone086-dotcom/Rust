@@ -58,6 +58,8 @@ static PAGE_MANAGER: Mutex<Option<OffsetPageTable<'static>>> = Mutex::new(None);
 pub static FRAME_ALLOCATOR: Mutex<Option<BootInfoFrameAllocator>> = Mutex::new(None);
 static PHYSICAL_MEMORY_OFFSET: AtomicU64 = AtomicU64::new(0);
 static KERNEL_CR3_PHYS: AtomicU64 = AtomicU64::new(0);
+/// End of the currently mapped kernel-heap region (grows on demand up to HEAP_MAX_SIZE).
+static HEAP_MAPPED_END: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Copy)]
 pub struct MemoryPolicyReport {
@@ -566,6 +568,9 @@ pub fn setup_memory_policies() -> Result<MemoryPolicyReport, &'static str> {
                 break;
             }
             page_addr += PAGE_SIZE;
+        }
+        if heap_mapped {
+            HEAP_MAPPED_END.store(heap_end, Ordering::Release);
         }
 
         let ro_verified = verify_effective_flags_p4(
@@ -1408,6 +1413,90 @@ pub fn map_protected_page(
             .flush();
     }
     Ok(())
+}
+
+/// Dynamically grows the kernel heap by up to `allocator::HEAP_GROW_CHUNK` bytes (capped at
+/// `allocator::HEAP_MAX_SIZE`) by mapping fresh RW+NX zeroed pages right after the current
+/// heap end and adding them to the allocator free list. Returns `true` if the heap grew.
+///
+/// Called from the allocator slow path on allocation failure (OOM handler). Partially mapped
+/// chunks are rolled back so a failed expansion never leaks frames.
+pub fn grow_kernel_heap() -> bool {
+    let phys_offset = phys_mem_offset();
+    if phys_offset.as_u64() == 0 {
+        return false;
+    }
+    let mapped = interrupts::without_interrupts(|| -> Option<(usize, usize)> {
+        let current_end = HEAP_MAPPED_END.load(Ordering::Acquire);
+        if current_end == 0 {
+            return None;
+        }
+        let limit = (allocator::HEAP_START + allocator::HEAP_MAX_SIZE) as u64;
+        if current_end >= limit {
+            return None;
+        }
+        let chunk = allocator::HEAP_GROW_CHUNK.min((limit - current_end) as usize)
+            & !(PAGE_SIZE as usize - 1);
+        if chunk == 0 {
+            return None;
+        }
+        let mut mapper_guard = PAGE_MANAGER.try_lock()?;
+        let mapper = mapper_guard.as_mut()?;
+        let mut alloc_guard = FRAME_ALLOCATOR.try_lock()?;
+        let frame_allocator = alloc_guard.as_mut()?;
+
+        let flags = PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE;
+        let chunk_end = current_end + chunk as u64;
+        let mut addr = current_end;
+        let mut mapped_pages = 0usize;
+        while addr < chunk_end {
+            let Some(frame) = frame_allocator.allocate_frame() else {
+                break;
+            };
+            unsafe { zero_frame(frame, phys_offset) };
+            let page = Page::<Size4KiB>::containing_address(VirtAddr::new(addr));
+            if map_protected_page(page, frame, flags, mapper, frame_allocator).is_ok() {
+                mapped_pages += 1;
+                addr += PAGE_SIZE;
+            } else {
+                frame_allocator.deallocate_frame(frame);
+                break;
+            }
+        }
+        if mapped_pages == 0 {
+            return None;
+        }
+        // Roll back a short chunk (frame exhaustion mid-way) so the heap stays contiguous.
+        if addr < chunk_end {
+            let mut unmap_addr = addr;
+            while unmap_addr > current_end {
+                unmap_addr -= PAGE_SIZE;
+                let page = Page::<Size4KiB>::containing_address(VirtAddr::new(unmap_addr));
+                if let Ok((frame, flush)) = mapper.unmap(page) {
+                    flush.flush();
+                    frame_allocator.deallocate_frame(frame);
+                    mapped_pages -= 1;
+                }
+            }
+            if mapped_pages == 0 {
+                return None;
+            }
+            // Re-map only the successful prefix? Simpler: if any rollback happened, treat the
+            // whole expansion as failed (all pages were unmapped above).
+            return None;
+        }
+        let added = mapped_pages * PAGE_SIZE as usize;
+        HEAP_MAPPED_END.store(current_end + added as u64, Ordering::Release);
+        Some((current_end as usize, added))
+    });
+
+    match mapped {
+        Some((start, added)) => {
+            allocator::extend_region(start, added);
+            true
+        }
+        None => false,
+    }
 }
 
 /// Self-test for VMA-based `mmap`/`munmap`: overlap rejection, hint overflow/alignment,

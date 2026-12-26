@@ -1,7 +1,8 @@
 # RustOS — خريطة التطوير (Roadmap)
 
-> الحالة الحالية: **v2.3.0** — نواة x86_64 أحادية النواة (Uniprocessor) بـ Ring 3 multi-process،
-> إدارة ذاكرة افتراضية/فيزيائية، جدولة استباقية، IPC، RamFS، ELF64، وسجل تدقيق HMAC-SHA256.
+> الحالة الحالية: **v2.4.0** — نواة x86_64 أحادية النواة (Uniprocessor) بـ Ring 3 multi-process،
+> إدارة ذاكرة افتراضية/فيزيائية، جدولة استباقية، IPC، RamFS، ELF64، وسجل تدقيق HMAC-SHA256،
+> مع توسيع ديناميكي للـKernel Heap وOOM handler وCrashRecord.
 >
 > الرموز: ✅ منفّذ ومغطّى باختبار — 🟡 جزئي/أساس موجود — ⛔ مخطط (لم يبدأ)
 
@@ -16,9 +17,9 @@
 | Thread Management | ⛔ | العمليات فقط. المطلوب: threads تشترك في `UserAddressSpace` مع مكدسات وملكية إطارات منفصلة (refcount لمساحة العنوان). |
 | Virtual Memory Manager | ✅ | Page tables لكل عملية (`CR3` خاص + `PDPT[1]` معزول)، VMA registry لـ `mmap/munmap`، W^X، guard pages، SMEP/SMAP/UMIP، NX. |
 | Physical Memory Manager | ✅ | Bitmap frames (حتى 512 MiB) مع حماية double-free، إحصاءات دقيقة، وإعادة كل الإطارات عند `reap`. |
-| Kernel Heap Expansion | 🟡 | Heap ثابت 2 MiB مع محاسب دقيق (رأس تخصيص). المطلوب: توسيع ديناميكي عند الطلب عبر `extend_region` + mapping صفحات إضافية. |
-| OOM Handler | 🟡 | `GlobalAlloc` يُرجع `null` عند النفاد وتفشل الاستدعاءات بأخطاء (`OutOfMemory`/`ENOMEM`). المطلوب: `alloc_error_handler` يسجّل في سجل التدقيق ثم سلوك محدد. |
-| Kernel Panic Recovery | 🟡 | Panic handler يسجّل في سجل التدقيق ويطبع VGA + Serial. المطلوب: بنية `CrashRecord` (RIP/CR2/error code/registers) قابلة للاستخراج + خيار إعادة تشغيل تلقائي. |
+| Kernel Heap Expansion | ✅ | Heap ابتدائي 2 MiB ينمو تلقائياً بكتل 256 KiB حتى 16 MiB عند OOM (`grow_kernel_heap` + `extend_region`) مع rollback ودمج كتل، ومُختبر بـ`self_test_heap_growth`. |
+| OOM Handler | ✅ | `#[alloc_error_handler]` يسجّل `size/align` في سجل التدقيق + `CrashInfo`، يطبع VGA/Serial، ويخرج QEMU بفشل في CI. |
+| Kernel Panic Recovery | ✅ | `CrashInfo { kind, vector, error_code, rip, cr2, cr3, pid }` تُسجَّل عند `#PF/#GP/الاستثناءات/panic/OOM` وتُعرض بأمر `crash`. (إعادة التشغيل التلقائي لاحقاً.) |
 
 ## 2. إدارة العمليات والتطبيقات
 
@@ -119,8 +120,8 @@
 
 ### Phase 1 — Kernel Stabilization (الأولوية الحالية)
 - ✅ إصلاحات المراجعة الأمنية في v2.3.0: MMAP/VMA، ELF، IPC، Kernel Heap، RamFS، CSPRNG، Kernel Stack leaks، Keyboard/Shell.
-- ⏭️ التالي: Kernel Heap Expansion (ديناميكي) + OOM/`alloc_error_handler` + `CrashRecord` + KPTI.
-- ⏭️ Threads + Signals + ABI موثق + `ET_DYN`/PIE.
+- ✅ إضافات v2.4.0: Kernel Heap Expansion (ديناميكي) + OOM/`alloc_error_handler` + `CrashRecord`.
+- ⏭️ التالي: KPTI + Threads + Signals + ABI موثق + `ET_DYN`/PIE.
 - **معيار القبول**: كل اختبارات `test-*` خضراء + اختبارات جديدة لـ threads/ELF PIE/OOM.
 
 ### Phase 2 — Hardware Foundation
@@ -147,8 +148,8 @@
 
 ## 10. Sprint القادم (مقترح تنفيذي)
 
-1. **Kernel Heap Expansion**: `allocator::extend_region()` + `memory::grow_kernel_heap(pages)` + استدعاؤه من OOM handler حتى حد 16 MiB.
-2. **CrashRecord**: حفظ `RIP/CR2/error_code/CR3/PID` عند `#PF/#GP/panic` وطباعته في `log` و`verify`.
+1. ~~**Kernel Heap Expansion**~~ ✅ (v2.4.0): `allocator::extend_region()` + `memory::grow_kernel_heap()` تلقائياً عند OOM حتى 16 MiB.
+2. ~~**CrashRecord**~~ ✅ (v2.4.0): `CrashInfo` عند `#PF/#GP/panic/OOM` و`crash` shell command.
 3. **Threads (أساس)**: `ProcessControlBlock` يدعم `is_thread` + refcount لـ `UserAddressSpace` + `SYS_CLONE` مبسط.
 4. **ELF PIE (ET_DYN)**: تحميل بقاعدة عشوائية من DRBG + اختبار `pie.elf`.
 5. **PCIe enumeration**: مسح ECAM على QEMU وطباعة الأجهزة في `lspci` shell command.

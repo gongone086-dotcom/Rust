@@ -1,6 +1,7 @@
 #![no_std]
 #![no_main]
 #![feature(abi_x86_interrupt)]
+#![feature(alloc_error_handler)]
 #![deny(unsafe_op_in_unsafe_fn)]
 #![cfg_attr(
     any(
@@ -86,7 +87,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     vga_buffer::clear_screen();
     vga_buffer::set_color(vga_buffer::Color::LightCyan, vga_buffer::Color::Black);
     println!("========================================");
-    println!("     Welcome to RustOS Kernel v2.3.0    ");
+    println!("     Welcome to RustOS Kernel v2.4.0    ");
     println!("========================================");
     println!();
 
@@ -100,7 +101,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         security_log::Severity::Info,
         security_log::EventKind::Boot,
         5,
-        "Kernel v2.3.0 boot started",
+        "Kernel v2.4.0 boot started",
     );
 
     let phys_mem_offset = VirtAddr::new(boot_info.physical_memory_offset);
@@ -156,8 +157,16 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     #[cfg(feature = "test-ring3")]
     let spawn_cleanup_ok = true;
     let keyboard_ok = keyboard::self_test();
-    let hardening_ok =
-        elf_hard_ok && vma_ok && ipc_safety_ok && spawn_cleanup_ok && keyboard_ok;
+    // v2.4.0 additions: on-demand kernel heap growth and crash-record slot.
+    let heap_grow_ok = allocator::self_test_heap_growth();
+    let crash_record_ok = security_log::self_test_crash_record();
+    let hardening_ok = elf_hard_ok
+        && vma_ok
+        && ipc_safety_ok
+        && spawn_cleanup_ok
+        && keyboard_ok
+        && heap_grow_ok
+        && crash_record_ok;
 
     match mem_report {
         Ok(r) if r.all_verified() => {
@@ -238,13 +247,15 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         syscall_msr_ok
     );
     println!(
-        "[{}] Hardening: ELF={} VMA={} IPC_safety={} SpawnCleanup={} Keyboard={}",
+        "[{}] Hardening: ELF={} VMA={} IPC_safety={} SpawnCleanup={} Keyboard={} HeapGrow={} Crash={}",
         if hardening_ok { "OK" } else { "FAIL" },
         elf_hard_ok,
         vma_ok,
         ipc_safety_ok,
         spawn_cleanup_ok,
-        keyboard_ok
+        keyboard_ok,
+        heap_grow_ok,
+        crash_record_ok
     );
     println!(
         "[OK] CPU sec: SMEP={} SMAP={} UMIP={} RDRAND={} SYSCALL={}",
@@ -272,7 +283,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     );
 
     serial_println!(
-        "[RustOS v2.3.0] Boot OK | mem_ok={} | heap_ok={} | ramfs_ok={} | kguard_ok={} | elf_wx_ok={} | ipc_ok={} | sc_ok={} | noncanon={} | ctx_ok={} | hash_ok={} | sha256_ok={} | hmac_ok={} | msr_ok={} | hardening_ok={} | smep={} | smap={} | umip={} | rdrand={}",
+        "[RustOS v2.4.0] Boot OK | mem_ok={} | heap_ok={} | ramfs_ok={} | kguard_ok={} | elf_wx_ok={} | ipc_ok={} | sc_ok={} | noncanon={} | ctx_ok={} | hash_ok={} | sha256_ok={} | hmac_ok={} | msr_ok={} | hardening_ok={} | smep={} | smap={} | umip={} | rdrand={}",
         mem_all_ok,
         heap_ok,
         ramfs_ok,
@@ -454,9 +465,63 @@ fn panic(info: &PanicInfo) -> ! {
         0,
         "Kernel panic occurred",
     );
+    security_log::record_crash(security_log::CrashInfo {
+        kind: "kernel_panic",
+        vector: 0,
+        error_code: 0,
+        rip: info.location().map(|l| l.line() as u64).unwrap_or(0),
+        cr2: 0,
+        cr3: memory::current_cr3_phys().as_u64(),
+        pid: process::current_pid().map(|p| p.0).unwrap_or(0),
+    });
     vga_buffer::try_set_color(vga_buffer::Color::LightRed, vga_buffer::Color::Black);
     vga_buffer::_print_panic(format_args!("\n[KERNEL PANIC] {}\n", info));
     serial::_print_panic(format_args!("\n[KERNEL PANIC] {}\n", info));
+    #[cfg(any(
+        feature = "test-boot",
+        feature = "test-ring3",
+        feature = "test-ro-fault",
+        feature = "test-nx-fault",
+        feature = "test-smap-fault",
+        feature = "test-kguard-fault"
+    ))]
+    qemu::exit_qemu(qemu::QemuExitCode::Failed);
+    hlt_loop();
+}
+
+/// OOM handler: invoked by `alloc` when an allocation fails even after the heap has been
+/// expanded to `HEAP_MAX_SIZE`. Logs the failed layout to the audit log + serial/VGA,
+/// records a crash entry, then halts (or exits QEMU in test builds).
+#[alloc_error_handler]
+fn alloc_error_handler(layout: core::alloc::Layout) -> ! {
+    x86_64::instructions::interrupts::disable();
+    let code = ((layout.size() as u64) << 16) | ((layout.align() as u64) & 0xFFFF);
+    security_log::record(
+        security_log::Severity::Critical,
+        security_log::EventKind::Panic,
+        code,
+        "Kernel OOM: allocation failed after heap expansion",
+    );
+    security_log::record_crash(security_log::CrashInfo {
+        kind: "oom",
+        vector: 0,
+        error_code: code,
+        rip: 0,
+        cr2: 0,
+        cr3: memory::current_cr3_phys().as_u64(),
+        pid: process::current_pid().map(|p| p.0).unwrap_or(0),
+    });
+    vga_buffer::try_set_color(vga_buffer::Color::LightRed, vga_buffer::Color::Black);
+    vga_buffer::_print_panic(format_args!(
+        "\n[KERNEL OOM] allocation failed: size={} align={}\n",
+        layout.size(),
+        layout.align()
+    ));
+    serial::_print_panic(format_args!(
+        "\n[KERNEL OOM] allocation failed: size={} align={}\n",
+        layout.size(),
+        layout.align()
+    ));
     #[cfg(any(
         feature = "test-boot",
         feature = "test-ring3",
