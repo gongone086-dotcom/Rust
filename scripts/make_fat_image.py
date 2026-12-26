@@ -92,6 +92,7 @@ def build_image() -> bytes:
     struct.pack_into("<I", fat, 16, 0x0FFFFFFF)   # cluster 4 (INFO.TXT)
     struct.pack_into("<I", fat, 20, 0x0FFFFFFF)   # cluster 5 (SUB directory)
     struct.pack_into("<I", fat, 24, 0x0FFFFFFF)   # cluster 6 (SUB/NOTE.TXT)
+    struct.pack_into("<I", fat, 28, 0x0FFFFFFF)   # cluster 7 (LongFileName.txt)
     for i in range(NUM_FATS):
         off = (RESERVED + i * fat_size) * SECTOR
         img[off : off + len(fat)] = fat
@@ -100,12 +101,40 @@ def build_image() -> bytes:
     hello = b"Hello from FAT32!\n"
     info = b"RustOS FAT32 volume\n"
     note = b"Nested FAT32 note\n"
+    long_content = b"Long file name content\n"
+    long_name = "LongFileName.txt"
+    short_name = "LONGFI~1TXT"
+    checksum = 0
+    for b in short_name.encode("ascii"):
+        checksum = (((checksum & 1) << 7) | (checksum >> 1)) + b & 0xFF
+    units = [ord(c) for c in long_name]
+    chunks = [units[i : i + 13] for i in range(0, len(units), 13)]
+    lfn_entries = b""
+    for seq in range(len(chunks), 0, -1):
+        part = chunks[seq - 1]
+        if len(part) < 13:
+            part = part + [0]
+            part = part + [0xFFFF] * (13 - len(part))
+        ent = bytearray(32)
+        ent[0] = seq | (0x40 if seq == len(chunks) else 0)
+        ent[11] = 0x0F
+        ent[13] = checksum
+        positions = [(1, 5), (14, 6), (28, 2)]
+        idx = 0
+        for start, count in positions:
+            for k in range(count):
+                struct.pack_into("<H", ent, start + k * 2, part[idx])
+                idx += 1
+        lfn_entries += bytes(ent)
     root = bytearray(SPC * SECTOR)
-    entries = (
+    fixed = (
         dir_entry("HELLO", "TXT", 0x20, 3, len(hello))
         + dir_entry("INFO", "TXT", 0x20, 4, len(info))
         + dir_entry("SUB", "", 0x10, 5, 0)
+        + lfn_entries
     )
+    short_ent = dir_entry("LONGFI~1", "TXT", 0x20, 7, len(long_content))
+    entries = fixed + short_ent
     root[0 : len(entries)] = entries
     c2 = data_start * SECTOR
     img[c2 : c2 + len(root)] = root
@@ -126,6 +155,8 @@ def build_image() -> bytes:
     img[c5 : c5 + len(sub)] = sub
     c6 = (data_start + 4 * SPC) * SECTOR
     img[c6 : c6 + len(note)] = note
+    c7 = (data_start + 5 * SPC) * SECTOR
+    img[c7 : c7 + len(long_content)] = long_content
     return bytes(img)
 
 

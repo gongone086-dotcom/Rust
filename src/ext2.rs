@@ -4,7 +4,7 @@
 
 extern crate alloc;
 
-use crate::{ahci, partition};
+use crate::{block_cache, partition};
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -77,7 +77,7 @@ impl Ext2Volume {
             let lba = self.part_start_lba + pos / 512;
             let sec_off = (pos % 512) as usize;
             let mut sec = [0u8; 512];
-            if ahci::read_sector_at(self.drive, lba, &mut sec).is_none() {
+            if block_cache::read_sector_at(self.drive, lba, &mut sec).is_none() {
                 return false;
             }
             let take = (512 - sec_off).min(out.len() - done);
@@ -327,8 +327,8 @@ fn probe_partition(drive: usize, part: &partition::Partition) -> Option<Ext2Volu
     let lba = part.start_lba + 2;
     let mut sb0 = [0u8; 512];
     let mut sb1 = [0u8; 512];
-    ahci::read_sector_at(drive, lba, &mut sb0)?;
-    ahci::read_sector_at(drive, lba + 1, &mut sb1)?;
+    block_cache::read_sector_at(drive, lba, &mut sb0)?;
+    block_cache::read_sector_at(drive, lba + 1, &mut sb1)?;
     let mut sb = [0u8; 1024];
     sb[..512].copy_from_slice(&sb0);
     sb[512..].copy_from_slice(&sb1);
@@ -403,7 +403,7 @@ fn probe_partition(drive: usize, part: &partition::Partition) -> Option<Ext2Volu
 /// Probes every partition of every AHCI drive for an ext2 superblock and mounts the first
 /// one found. Safe to call when no ext2 partition exists.
 pub fn init() -> bool {
-    let drives = ahci::port_count();
+    let drives = crate::ahci::port_count();
     interrupts::without_interrupts(|| {
         *EXT2_SEEN.lock() = drives > 0;
     });
@@ -537,12 +537,12 @@ impl Ext2Volume {
             let mut sec = [0u8; 512];
             let take = (512 - sec_off).min(data.len() - done);
             if (sec_off != 0 || take < 512)
-                && ahci::read_sector_at(self.drive, lba, &mut sec).is_none()
+                && block_cache::read_sector_at(self.drive, lba, &mut sec).is_none()
             {
                 return false;
             }
             sec[sec_off..sec_off + take].copy_from_slice(&data[done..done + take]);
-            if ahci::write_sector_at(self.drive, lba, &sec).is_none() {
+            if block_cache::write_sector_at(self.drive, lba, &sec).is_none() {
                 return false;
             }
             done += take;

@@ -4,7 +4,7 @@
 //! names), and file reads. Mounted automatically at boot on the first AHCI drive that
 //! contains a valid FAT32 volume (the boot disk itself is a raw bootimage, not a filesystem).
 
-use crate::ahci;
+use crate::block_cache;
 use alloc::string::String;
 use alloc::vec::Vec;
 use spin::Mutex;
@@ -17,7 +17,10 @@ const ATTR_LFN: u8 = 0x0F;
 
 #[derive(Clone)]
 pub struct FatEntry {
+    /// Display name (long file name when LFN entries are present, otherwise 8.3).
     pub name: String,
+    /// Raw 11-byte 8.3 name (used for directory slot lookup / deletion).
+    pub short_name: [u8; 11],
     pub size: u32,
     pub first_cluster: u32,
     pub is_dir: bool,
@@ -42,6 +45,7 @@ struct FatStatus {
     volume: FatVolume,
     root_entries: usize,
     hello_ok: bool,
+    lfn_ok: bool,
     write_ok: bool,
     dir_ops_ok: bool,
 }
@@ -94,7 +98,7 @@ impl FatVolume {
             .checked_add(fat_offset / self.bytes_per_sector as u32)?;
         let ent_off = (fat_offset % self.bytes_per_sector as u32) as usize;
         let mut sec = [0u8; SECTOR_SIZE];
-        ahci::read_sector_at(self.drive_index, fat_sector as u64, &mut sec)?;
+        block_cache::read_sector_at(self.drive_index, fat_sector as u64, &mut sec)?;
         let raw = u32::from_le_bytes([
             sec[ent_off],
             sec[ent_off + 1],
@@ -110,11 +114,69 @@ impl FatVolume {
     }
 }
 
-/// Lists the entries of a directory starting at `dir_cluster` (8.3 names only).
+fn lfn_checksum(raw: &[u8; 11]) -> u8 {
+    let mut sum = 0u8;
+    for &b in raw {
+        sum = sum.rotate_right(1).wrapping_add(b);
+    }
+    sum
+}
+
+/// Assembles a long file name from its LFN entries (validated against the 8.3 checksum).
+fn decode_lfn(parts: &[(u8, [u16; 13])], checksum: u8, short_raw: &[u8; 11]) -> Option<String> {
+    if parts.is_empty() || lfn_checksum(short_raw) != checksum {
+        return None;
+    }
+    let max_seq = parts.iter().map(|(seq, _)| *seq).max()? as usize;
+    if max_seq == 0 || max_seq > 20 {
+        return None;
+    }
+    let mut units = [0xFFFFu16; 20 * 13];
+    for (seq, chunk) in parts {
+        let idx = (*seq as usize - 1) * 13;
+        if idx + 13 > units.len() {
+            return None;
+        }
+        units[idx..idx + 13].copy_from_slice(chunk);
+    }
+    let mut name = String::new();
+    for &u in units[..max_seq * 13].iter() {
+        if u == 0x0000 || u == 0xFFFF {
+            break;
+        }
+        match core::char::from_u32(u as u32) {
+            Some(c) => name.push(c),
+            None => name.push('?'),
+        }
+    }
+    if name.is_empty() {
+        None
+    } else {
+        Some(name)
+    }
+}
+
+fn lfn_chars(chunk: &[u8]) -> [u16; 13] {
+    let mut out = [0xFFFFu16; 13];
+    let mut idx = 0usize;
+    for (start, count) in [(1usize, 5usize), (14usize, 6usize), (28usize, 2usize)] {
+        for k in 0..count {
+            let off = start + k * 2;
+            out[idx] = u16::from_le_bytes([chunk[off], chunk[off + 1]]);
+            idx += 1;
+        }
+    }
+    out
+}
+
+/// Lists the entries of a directory starting at `dir_cluster`. Long file names are
+/// reassembled from their LFN entries (validated with the 8.3 checksum).
 pub fn list_dir(volume: &FatVolume, dir_cluster: u32) -> Vec<FatEntry> {
     let mut entries = Vec::new();
     let mut cluster = dir_cluster;
     let mut guard = 0usize;
+    let mut lfn_parts: Vec<(u8, [u16; 13])> = Vec::new();
+    let mut lfn_checksum = 0u8;
     while cluster >= 2 && guard < 256 {
         guard += 1;
         let Some(lba) = volume.cluster_to_lba(cluster) else {
@@ -122,7 +184,7 @@ pub fn list_dir(volume: &FatVolume, dir_cluster: u32) -> Vec<FatEntry> {
         };
         for s in 0..volume.sectors_per_cluster as u32 {
             let mut sec = [0u8; SECTOR_SIZE];
-            if ahci::read_sector_at(volume.drive_index, (lba + s) as u64, &mut sec).is_none() {
+            if block_cache::read_sector_at(volume.drive_index, (lba + s) as u64, &mut sec).is_none() {
                 return entries;
             }
             for chunk in sec.chunks(32) {
@@ -130,18 +192,35 @@ pub fn list_dir(volume: &FatVolume, dir_cluster: u32) -> Vec<FatEntry> {
                     return entries;
                 }
                 if chunk[0] == 0xE5 {
+                    lfn_parts.clear();
                     continue;
                 }
                 let attr = chunk[11];
-                if attr == ATTR_LFN || (attr & ATTR_VOLUME_ID) != 0 {
+                if attr == ATTR_LFN {
+                    let seq = chunk[0];
+                    if (seq & 0x40) != 0 {
+                        lfn_parts.clear();
+                        lfn_checksum = chunk[13];
+                    }
+                    lfn_parts.push((seq & 0x1F, lfn_chars(chunk)));
                     continue;
                 }
+                if (attr & ATTR_VOLUME_ID) != 0 {
+                    lfn_parts.clear();
+                    continue;
+                }
+                let mut short_raw = [0u8; 11];
+                short_raw.copy_from_slice(&chunk[0..11]);
+                let name = decode_lfn(&lfn_parts, lfn_checksum, &short_raw)
+                    .unwrap_or_else(|| format_83(&short_raw));
+                lfn_parts.clear();
                 let cluster_hi = u16::from_le_bytes([chunk[20], chunk[21]]) as u32;
                 let cluster_lo = u16::from_le_bytes([chunk[26], chunk[27]]) as u32;
                 let first_cluster = (cluster_hi << 16) | cluster_lo;
                 let size = u32::from_le_bytes([chunk[28], chunk[29], chunk[30], chunk[31]]);
                 entries.push(FatEntry {
-                    name: format_83(&chunk[0..11]),
+                    name,
+                    short_name: short_raw,
                     size,
                     first_cluster,
                     is_dir: (attr & ATTR_DIRECTORY) != 0,
@@ -156,11 +235,11 @@ pub fn list_dir(volume: &FatVolume, dir_cluster: u32) -> Vec<FatEntry> {
     entries
 }
 
-/// Finds an entry by 8.3 name (case-insensitive) in the given directory cluster.
+/// Finds an entry by long or 8.3 name (case-insensitive) in the given directory cluster.
 pub fn find_entry(volume: &FatVolume, dir_cluster: u32, name: &str) -> Option<FatEntry> {
-    list_dir(volume, dir_cluster)
-        .into_iter()
-        .find(|e| e.name.eq_ignore_ascii_case(name))
+    list_dir(volume, dir_cluster).into_iter().find(|e| {
+        e.name.eq_ignore_ascii_case(name) || format_83(&e.short_name).eq_ignore_ascii_case(name)
+    })
 }
 
 /// Reads the full contents of a file entry into `out`. Returns bytes written (up to `size`).
@@ -180,7 +259,7 @@ pub fn read_entry(volume: &FatVolume, entry: &FatEntry, out: &mut [u8]) -> Optio
                 break;
             }
             let mut sec = [0u8; SECTOR_SIZE];
-            ahci::read_sector_at(volume.drive_index, (lba + s) as u64, &mut sec)?;
+            block_cache::read_sector_at(volume.drive_index, (lba + s) as u64, &mut sec)?;
             let space = out.len().saturating_sub(written);
             let take = remaining.min(SECTOR_SIZE).min(space);
             if take == 0 {
@@ -201,7 +280,7 @@ pub fn read_entry(volume: &FatVolume, entry: &FatEntry, out: &mut [u8]) -> Optio
 /// Probes an AHCI drive for a valid FAT32 volume and parses its BPB.
 pub fn mount(drive_index: usize) -> Option<FatVolume> {
     let mut sec = [0u8; SECTOR_SIZE];
-    ahci::read_sector_at(drive_index, 0, &mut sec)?;
+    block_cache::read_sector_at(drive_index, 0, &mut sec)?;
     if sec[510] != 0x55 || sec[511] != 0xAA {
         return None;
     }
@@ -274,7 +353,7 @@ fn write_fat_entry(volume: &FatVolume, cluster: u32, value: u32) -> Option<()> {
             .checked_add(copy.checked_mul(volume.fat_size_sectors)?)?
             .checked_add(fat_sector_rel)?;
         let mut sec = [0u8; SECTOR_SIZE];
-        ahci::read_sector_at(volume.drive_index, lba as u64, &mut sec)?;
+        block_cache::read_sector_at(volume.drive_index, lba as u64, &mut sec)?;
         let old = u32::from_le_bytes([
             sec[ent_off],
             sec[ent_off + 1],
@@ -283,7 +362,7 @@ fn write_fat_entry(volume: &FatVolume, cluster: u32, value: u32) -> Option<()> {
         ]);
         let new = (old & 0xF000_0000) | (value & 0x0FFF_FFFF);
         sec[ent_off..ent_off + 4].copy_from_slice(&new.to_le_bytes());
-        ahci::write_sector_at(volume.drive_index, lba as u64, &sec)?;
+        block_cache::write_sector_at(volume.drive_index, lba as u64, &sec)?;
     }
     Some(())
 }
@@ -295,7 +374,7 @@ fn fat_entry(volume: &FatVolume, cluster: u32) -> Option<u32> {
         .checked_add(fat_offset / volume.bytes_per_sector as u32)?;
     let ent_off = (fat_offset % volume.bytes_per_sector as u32) as usize;
     let mut sec = [0u8; SECTOR_SIZE];
-    ahci::read_sector_at(volume.drive_index, fat_sector as u64, &mut sec)?;
+    block_cache::read_sector_at(volume.drive_index, fat_sector as u64, &mut sec)?;
     Some(
         u32::from_le_bytes([
             sec[ent_off],
@@ -359,7 +438,7 @@ fn write_chain_data(volume: &FatVolume, chain: &[u32], data: &[u8]) -> Option<()
                 sec[..take].copy_from_slice(&data[offset..offset + take]);
                 offset += take;
             }
-            ahci::write_sector_at(volume.drive_index, (lba + s) as u64, &sec)?;
+            block_cache::write_sector_at(volume.drive_index, (lba + s) as u64, &sec)?;
         }
     }
     Some(())
@@ -407,7 +486,7 @@ fn scan_dir_slots(
         };
         for s in 0..volume.sectors_per_cluster as u32 {
             let mut sec = [0u8; SECTOR_SIZE];
-            if ahci::read_sector_at(volume.drive_index, (lba + s) as u64, &mut sec).is_none() {
+            if block_cache::read_sector_at(volume.drive_index, (lba + s) as u64, &mut sec).is_none() {
                 return (existing, free);
             }
             for i in 0..16usize {
@@ -492,7 +571,7 @@ pub fn write_file_in_dir(
     let (existing, free_slot) = scan_dir_slots(volume, dir_cluster, &raw);
     if let Some(slot) = existing {
         let mut sec = [0u8; SECTOR_SIZE];
-        ahci::read_sector_at(volume.drive_index, slot.lba as u64, &mut sec)
+        block_cache::read_sector_at(volume.drive_index, slot.lba as u64, &mut sec)
             .ok_or("directory read failed")?;
         let old_hi = u16::from_le_bytes([sec[slot.offset + 20], sec[slot.offset + 21]]) as u32;
         let old_lo = u16::from_le_bytes([sec[slot.offset + 26], sec[slot.offset + 27]]) as u32;
@@ -505,7 +584,7 @@ pub fn write_file_in_dir(
         }
         let ent = build_dir_entry(&raw, first_cluster, data.len() as u32);
         sec[slot.offset..slot.offset + 32].copy_from_slice(&ent);
-        ahci::write_sector_at(volume.drive_index, slot.lba as u64, &sec)
+        block_cache::write_sector_at(volume.drive_index, slot.lba as u64, &sec)
             .ok_or("directory write failed")?;
         if old_cluster >= 2 {
             let _ = free_chain(volume, old_cluster);
@@ -513,11 +592,11 @@ pub fn write_file_in_dir(
         Ok(data.len())
     } else if let Some(slot) = free_slot {
         let mut sec = [0u8; SECTOR_SIZE];
-        ahci::read_sector_at(volume.drive_index, slot.lba as u64, &mut sec)
+        block_cache::read_sector_at(volume.drive_index, slot.lba as u64, &mut sec)
             .ok_or("directory read failed")?;
         let ent = build_dir_entry(&raw, first_cluster, data.len() as u32);
         sec[slot.offset..slot.offset + 32].copy_from_slice(&ent);
-        ahci::write_sector_at(volume.drive_index, slot.lba as u64, &sec)
+        block_cache::write_sector_at(volume.drive_index, slot.lba as u64, &sec)
             .ok_or("directory write failed")?;
         Ok(data.len())
     } else {
@@ -621,18 +700,18 @@ pub fn mkdir_path(volume: &FatVolume, path: &str) -> Result<(), &'static str> {
         let mut sec = [0u8; SECTOR_SIZE];
         let off = (s as usize) * SECTOR_SIZE;
         sec.copy_from_slice(&cluster_data[off..off + SECTOR_SIZE]);
-        ahci::write_sector_at(volume.drive_index, (lba + s) as u64, &sec)
+        block_cache::write_sector_at(volume.drive_index, (lba + s) as u64, &sec)
             .ok_or("disk write failed")?;
     }
 
     // Insert the directory entry in the parent directory.
     let mut sec = [0u8; SECTOR_SIZE];
-    ahci::read_sector_at(volume.drive_index, slot.lba as u64, &mut sec)
+    block_cache::read_sector_at(volume.drive_index, slot.lba as u64, &mut sec)
         .ok_or("directory read failed")?;
     let mut ent = build_dir_entry(&raw, new_cluster, 0);
     ent[11] = ATTR_DIRECTORY;
     sec[slot.offset..slot.offset + 32].copy_from_slice(&ent);
-    ahci::write_sector_at(volume.drive_index, slot.lba as u64, &sec)
+    block_cache::write_sector_at(volume.drive_index, slot.lba as u64, &sec)
         .ok_or("directory write failed")?;
     Ok(())
 }
@@ -642,11 +721,15 @@ pub fn mkdir_path(volume: &FatVolume, path: &str) -> Result<(), &'static str> {
 pub fn delete_path(volume: &FatVolume, path: &str) -> Result<(), &'static str> {
     let (parent, name) = split_parent(path).ok_or("invalid path")?;
     let dir_cluster = resolve_dir(volume, parent).ok_or("parent directory not found")?;
-    let raw = parse_83(name).ok_or("invalid 8.3 name")?;
+    // Resolve by long or 8.3 name to obtain the raw 8.3 slot name.
+    let raw = match find_entry(volume, dir_cluster, name) {
+        Some(entry) => entry.short_name,
+        None => parse_83(name).ok_or("invalid 8.3 name")?,
+    };
     let (existing, _) = scan_dir_slots(volume, dir_cluster, &raw);
     let slot = existing.ok_or("not found")?;
     let mut sec = [0u8; SECTOR_SIZE];
-    ahci::read_sector_at(volume.drive_index, slot.lba as u64, &mut sec)
+    block_cache::read_sector_at(volume.drive_index, slot.lba as u64, &mut sec)
         .ok_or("directory read failed")?;
     let attr = sec[slot.offset + 11];
     let hi = u16::from_le_bytes([sec[slot.offset + 20], sec[slot.offset + 21]]) as u32;
@@ -659,7 +742,7 @@ pub fn delete_path(volume: &FatVolume, path: &str) -> Result<(), &'static str> {
             let lba = volume.cluster_to_lba(first_cluster).ok_or("cluster out of range")?;
             for s in 0..volume.sectors_per_cluster as u32 {
                 let mut dsec = [0u8; SECTOR_SIZE];
-                ahci::read_sector_at(volume.drive_index, (lba + s) as u64, &mut dsec)
+                block_cache::read_sector_at(volume.drive_index, (lba + s) as u64, &mut dsec)
                     .ok_or("directory read failed")?;
                 for chunk in dsec.chunks(32) {
                     if chunk[0] == 0x00 {
@@ -689,7 +772,7 @@ pub fn delete_path(volume: &FatVolume, path: &str) -> Result<(), &'static str> {
     for b in &mut sec[slot.offset + 1..slot.offset + 32] {
         *b = 0;
     }
-    ahci::write_sector_at(volume.drive_index, slot.lba as u64, &sec)
+    block_cache::write_sector_at(volume.drive_index, slot.lba as u64, &sec)
         .ok_or("directory write failed")?;
     Ok(())
 }
@@ -697,7 +780,7 @@ pub fn delete_path(volume: &FatVolume, path: &str) -> Result<(), &'static str> {
 /// Mounts the first FAT32 volume found on any initialized AHCI drive and runs a quick
 /// self-check (`HELLO.TXT` content). Safe to call when no AHCI/FAT disk is attached.
 pub fn init() -> bool {
-    let drives = ahci::port_count();
+    let drives = crate::ahci::port_count();
     interrupts::without_interrupts(|| {
         *AHCI_PRESENT.lock() = drives > 0;
     });
@@ -708,6 +791,17 @@ pub fn init() -> bool {
                     let mut buf = [0u8; 64];
                     match read_entry(&volume, &entry, &mut buf) {
                         Some(n) => buf[..n].starts_with(b"Hello from FAT32!"),
+                        None => false,
+                    }
+                }
+                None => false,
+            };
+            // Long file name self-check: read the LFN-named file from the test image.
+            let lfn_ok = match find_path(&volume, "LongFileName.txt") {
+                Some(entry) => {
+                    let mut buf = [0u8; 64];
+                    match read_entry(&volume, &entry, &mut buf) {
+                        Some(n) => buf[..n].starts_with(b"Long file name content"),
                         None => false,
                     }
                 }
@@ -770,6 +864,7 @@ pub fn init() -> bool {
                     volume,
                     root_entries: entries.len(),
                     hello_ok,
+                    lfn_ok,
                     write_ok,
                     dir_ops_ok,
                 });
@@ -785,20 +880,27 @@ pub fn volume() -> Option<FatVolume> {
     interrupts::without_interrupts(|| FAT_VOLUME.lock().map(|s| s.volume))
 }
 
-/// Returns `(mounted, root_entries, hello_ok, write_ok, dir_ops_ok)` for the mounted volume.
-pub fn status() -> (bool, usize, bool, bool, bool) {
+/// Returns `(mounted, root_entries, hello_ok, lfn_ok, write_ok, dir_ops_ok)`.
+pub fn status() -> (bool, usize, bool, bool, bool, bool) {
     interrupts::without_interrupts(|| match *FAT_VOLUME.lock() {
-        Some(s) => (true, s.root_entries, s.hello_ok, s.write_ok, s.dir_ops_ok),
-        None => (false, 0, false, false, false),
+        Some(s) => (
+            true,
+            s.root_entries,
+            s.hello_ok,
+            s.lfn_ok,
+            s.write_ok,
+            s.dir_ops_ok,
+        ),
+        None => (false, 0, false, false, false, false),
     })
 }
 
-/// Self-test: passes when no FAT32 disk is attached; otherwise requires a mounted volume
-/// with valid `HELLO.TXT`/`KWRITE.TXT` checks and successful nested directory operations.
+/// Self-test: passes when no FAT32 disk is attached; otherwise requires valid
+/// `HELLO.TXT`/LFN/`KWRITE.TXT` checks and successful nested directory operations.
 pub fn self_test() -> bool {
-    let (mounted, root_entries, hello_ok, write_ok, dir_ops_ok) = status();
+    let (mounted, root_entries, hello_ok, lfn_ok, write_ok, dir_ops_ok) = status();
     if !mounted {
         return true;
     }
-    root_entries >= 3 && hello_ok && write_ok && dir_ops_ok
+    root_entries >= 3 && hello_ok && lfn_ok && write_ok && dir_ops_ok
 }

@@ -1,9 +1,9 @@
 extern crate alloc;
 
 use crate::{
-    acpi, ahci, allocator, cpu_security, ext2, fat, hpet, initrd, ioapic, ipc, keyboard, memory,
-    partition, pci, print, println, process, ramfs, security_log, serial_print, serial_println,
-    vga_buffer, vfs,
+    acpi, ahci, allocator, block_cache, cpu_security, ext2, fat, hpet, initrd, ioapic, ipc,
+    keyboard, memory, partition, pci, print, println, process, ramfs, security_log, serial_print,
+    serial_println, vga_buffer, vfs,
 };
 
 const MAX_LINE: usize = 128;
@@ -111,6 +111,7 @@ fn cmd_help() {
     out_line("  ioapic            - Show I/O APIC and Local APIC info");
     out_line("  power             - Show ACPI power management (PM1a_CNT / reset register)");
     out_line("  shutdown          - Power off via ACPI S5");
+    out_line("  cache             - Show block cache statistics (hits/misses/entries)");
     out_line("  parts             - Show MBR/GPT partitions found on AHCI drives");
     out_line("  ext2ls [path]     - List files on the mounted read-only ext2 volume");
     out_line("  ext2cat <path>    - Print a file from ext2 (e.g. ext2cat SUB/NOTE.TXT)");
@@ -274,7 +275,7 @@ fn cmd_mounts() {
         bytes,
         ramfs::MAX_TOTAL_BYTES
     );
-    let (_mounted, entries, _hello, write_ok, dir_ops) = fat::status();
+    let (_mounted, entries, _hello, _lfn, write_ok, dir_ops) = fat::status();
     match fat::volume() {
         Some(vol) => {
             let label = core::str::from_utf8(&vol.label).unwrap_or("?").trim();
@@ -1081,6 +1082,20 @@ fn cmd_ext2rm(path: &str) {
     }
 }
 
+fn cmd_cache() {
+    let (hits, misses, entries) = block_cache::stats();
+    println!(
+        "Block cache: hits={} misses={} entries={}/64",
+        hits, misses, entries
+    );
+    serial_println!(
+        "Block cache: hits={} misses={} entries={}/64",
+        hits,
+        misses,
+        entries
+    );
+}
+
 fn cmd_mkdir(path: &str) {
     let path = path.trim();
     if path.is_empty() {
@@ -1175,6 +1190,7 @@ pub fn execute_line(line: &str) {
         "ioapic" => cmd_ioapic(),
         "power" => cmd_power(),
         "shutdown" => cmd_shutdown(),
+        "cache" => cmd_cache(),
         "parts" => cmd_parts(),
         "ext2ls" => cmd_ext2ls(arg),
         "ext2cat" => cmd_ext2cat(arg),

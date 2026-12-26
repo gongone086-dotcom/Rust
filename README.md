@@ -1,6 +1,13 @@
-# RustOS Secure Kernel (x86_64) — v2.17.0
+# RustOS Secure Kernel (x86_64) — v2.18.0
 
 نواة `no_std` مكتوبة بلغة Rust لمعمارية `x86_64`، تم التحقق من بنائها دون تحذيرات (`RUSTFLAGS="-D warnings"`) وتشغيلها فعليًا على QEMU وGitHub Actions مع 6 حزم اختبار سريعة عبر `isa-debug-exit`.
+
+## جديد `v2.18.0` — أسماء FAT32 الطويلة (LFN) + Block Cache
+
+1. **دعم LFN في `src/fat.rs`**: تجميع مدخلات LFN (UTF-16LE بأحرف 13 لكل مدخل) والتحقق من checksum مقابل اسم 8.3، واستخدام الاسم الطويل في العرض والبحث (مع الاحتفاظ بالاسم المختصر للعمليات على المدخلات)، والحذف يحدد المدخل عبر الاسم الطويل أو 8.3.
+2. **`src/block_cache.rs`**: كاش قطاعات write-through بسعة 64 سطرًا (إخلاء LRU) مشترك بين FAT32 وext2 فوق AHCI، مع إحصائيات (hits/misses/entries) وأمر `cache` واختبار `cache_ok` (قراءة نفس القطاع مرتين ⇒ إصابة في الكاش).
+3. **صورة FAT للاختبار**: `scripts/make_fat_image.py` بقت تضيف ملفًا باسم طويل `LongFileName.txt` (مدخلات LFN + اسم مختصر `LONGFI~1.TXT`)؛ و`fat::init` يتحقق من قراءته (`lfn_ok=true`).
+4. **قيم QEMU q35**: `[FAT] mounted=true drive=1 label='RUSTOS' clusters=4000 root_entries=5 hello_ok=true lfn_ok=true write_ok=true dir_ops=true`، و`[CACHE] hits=312 misses=28 entries=37` مع `cache_ok=true`.
 
 ## جديد `v2.17.0` — إدارة الطاقة ACPI + توثيق Syscall ABI
 

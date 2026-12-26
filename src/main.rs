@@ -24,6 +24,7 @@ use x86_64::VirtAddr;
 mod acpi;
 mod ahci;
 mod allocator;
+mod block_cache;
 mod context;
 mod cpu_security;
 mod elf;
@@ -97,7 +98,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     vga_buffer::clear_screen();
     vga_buffer::set_color(vga_buffer::Color::LightCyan, vga_buffer::Color::Black);
     println!("========================================");
-    println!("     Welcome to RustOS Kernel v2.17.0    ");
+    println!("     Welcome to RustOS Kernel v2.18.0    ");
     println!("========================================");
     println!();
 
@@ -111,7 +112,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         security_log::Severity::Info,
         security_log::EventKind::Boot,
         5,
-        "Kernel v2.17.0 boot started",
+        "Kernel v2.18.0 boot started",
     );
 
     let phys_mem_offset = VirtAddr::new(boot_info.physical_memory_offset);
@@ -209,6 +210,8 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     let ext2_ok = ext2_init_ok && ext2::self_test();
     // v2.17.0 addition: ACPI power management (FADT PM1a_CNT / reset register).
     let power_ok = power::self_test();
+    // v2.18.0 addition: shared write-through block cache (FAT32/ext2 reads go through it).
+    let cache_ok = block_cache::self_test();
     let hardening_ok = elf_hard_ok
         && vma_ok
         && ipc_safety_ok
@@ -224,7 +227,8 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         && hpet_ok
         && ioapic_ok
         && ext2_ok
-        && power_ok;
+        && power_ok
+        && cache_ok;
 
     match mem_report {
         Ok(r) if r.all_verified() => {
@@ -305,7 +309,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         syscall_msr_ok
     );
     println!(
-        "[{}] Hardening: ELF={} VMA={} IPC_safety={} SpawnCleanup={} Keyboard={} HeapGrow={} Crash={} PCI={} ACPI={} AHCI={} FAT={} VFS={} HPET={} IOAPIC={} EXT2={} POWER={}",
+        "[{}] Hardening: ELF={} VMA={} IPC_safety={} SpawnCleanup={} Keyboard={} HeapGrow={} Crash={} PCI={} ACPI={} AHCI={} FAT={} VFS={} HPET={} IOAPIC={} EXT2={} POWER={} CACHE={}",
         if hardening_ok { "OK" } else { "FAIL" },
         elf_hard_ok,
         vma_ok,
@@ -322,10 +326,11 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         hpet_ok,
         ioapic_ok,
         ext2_ok,
-        power_ok
+        power_ok,
+        cache_ok
     );
     serial_println!(
-        "[{}] Hardening: ELF={} VMA={} IPC_safety={} SpawnCleanup={} Keyboard={} HeapGrow={} Crash={} PCI={} ACPI={} AHCI={} FAT={} VFS={} HPET={} IOAPIC={} EXT2={} POWER={}",
+        "[{}] Hardening: ELF={} VMA={} IPC_safety={} SpawnCleanup={} Keyboard={} HeapGrow={} Crash={} PCI={} ACPI={} AHCI={} FAT={} VFS={} HPET={} IOAPIC={} EXT2={} POWER={} CACHE={}",
         if hardening_ok { "OK" } else { "FAIL" },
         elf_hard_ok,
         vma_ok,
@@ -342,7 +347,8 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         hpet_ok,
         ioapic_ok,
         ext2_ok,
-        power_ok
+        power_ok,
+        cache_ok
     );
     println!(
         "[OK] CPU sec: SMEP={} SMAP={} UMIP={} RDRAND={} SYSCALL={}",
@@ -370,7 +376,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     );
 
     serial_println!(
-        "[RustOS v2.17.0] Boot OK | mem_ok={} | heap_ok={} | ramfs_ok={} | kguard_ok={} | elf_wx_ok={} | ipc_ok={} | sc_ok={} | noncanon={} | ctx_ok={} | hash_ok={} | sha256_ok={} | hmac_ok={} | msr_ok={} | hardening_ok={} | pci_ok={} | acpi_ok={} | ahci_ok={} | fat_ok={} | vfs_ok={} | hpet_ok={} | ioapic_ok={} | ext2_ok={} | power_ok={} | smep={} | smap={} | umip={} | rdrand={}",
+        "[RustOS v2.18.0] Boot OK | mem_ok={} | heap_ok={} | ramfs_ok={} | kguard_ok={} | elf_wx_ok={} | ipc_ok={} | sc_ok={} | noncanon={} | ctx_ok={} | hash_ok={} | sha256_ok={} | hmac_ok={} | msr_ok={} | hardening_ok={} | pci_ok={} | acpi_ok={} | ahci_ok={} | fat_ok={} | vfs_ok={} | hpet_ok={} | ioapic_ok={} | ext2_ok={} | power_ok={} | cache_ok={} | smep={} | smap={} | umip={} | rdrand={}",
         mem_all_ok,
         heap_ok,
         ramfs_ok,
@@ -394,6 +400,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         ioapic_ok,
         ext2_ok,
         power_ok,
+        cache_ok,
         sec_features.smep,
         sec_features.smap,
         sec_features.umip,
@@ -476,6 +483,13 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
             }
         });
         serial_println!("[PCI] devices={} ecam={}", pci_count, pci::using_ecam());
+        let (cache_hits, cache_misses, cache_entries) = block_cache::stats();
+        serial_println!(
+            "[CACHE] hits={} misses={} entries={}",
+            cache_hits,
+            cache_misses,
+            cache_entries
+        );
         let ahci_ports = ahci::port_count();
         for idx in 0..ahci_ports {
             if let Some(dev) = ahci::info_at(idx) {
@@ -525,16 +539,18 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
             ),
             None => serial_println!("[EXT2] mounted=false (no ext2 volume found)"),
         }
-        let (fat_mounted, fat_entries, fat_hello_ok, fat_write_ok, fat_dir_ops) = fat::status();
+        let (fat_mounted, fat_entries, fat_hello_ok, fat_lfn_ok, fat_write_ok, fat_dir_ops) =
+            fat::status();
         match fat::volume() {
             Some(vol) => serial_println!(
-                "[FAT] mounted={} drive={} label='{}' clusters={} root_entries={} hello_ok={} write_ok={} dir_ops={}",
+                "[FAT] mounted={} drive={} label='{}' clusters={} root_entries={} hello_ok={} lfn_ok={} write_ok={} dir_ops={}",
                 fat_mounted,
                 vol.drive_index,
                 core::str::from_utf8(&vol.label).unwrap_or("?").trim(),
                 vol.cluster_count,
                 fat_entries,
                 fat_hello_ok,
+                fat_lfn_ok,
                 fat_write_ok,
                 fat_dir_ops
             ),

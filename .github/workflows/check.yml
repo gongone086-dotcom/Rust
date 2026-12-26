@@ -61,7 +61,7 @@ jobs:
             > ci-artifacts/serial-boot.log 2>&1 || status=$?
           cat ci-artifacts/serial-boot.log
           test "$status" -eq 33
-          grep -Fq "[RustOS v2.17.0] Boot OK" ci-artifacts/serial-boot.log
+          grep -Fq "[RustOS v2.18.0] Boot OK" ci-artifacts/serial-boot.log
           grep -Fq "mem_ok=true" ci-artifacts/serial-boot.log
           grep -Fq "heap_ok=true" ci-artifacts/serial-boot.log
           grep -Fq "ramfs_ok=true" ci-artifacts/serial-boot.log
@@ -81,6 +81,7 @@ jobs:
           grep -Fq "hpet_ok=true" ci-artifacts/serial-boot.log
           grep -Fq "ioapic_ok=true" ci-artifacts/serial-boot.log
           grep -Fq "power_ok=true" ci-artifacts/serial-boot.log
+          grep -Fq "cache_ok=true" ci-artifacts/serial-boot.log
           grep -Fq "[CONTEXT] demo_worker woke from HLT via timer interrupt" ci-artifacts/serial-boot.log
 
       - name: Build & run q35 hardware test (ECAM + ACPI MCFG + AHCI + FAT32, isa-debug-exit)
@@ -102,7 +103,7 @@ jobs:
             > ci-artifacts/serial-q35.log 2>&1 || status=$?
           cat ci-artifacts/serial-q35.log
           test "$status" -eq 33
-          grep -Fq "[RustOS v2.17.0] Boot OK" ci-artifacts/serial-q35.log
+          grep -Fq "[RustOS v2.18.0] Boot OK" ci-artifacts/serial-q35.log
           grep -Fq "ecam=true" ci-artifacts/serial-q35.log
           grep -Fq "mcfg=true" ci-artifacts/serial-q35.log
           grep -Fq "ahci_ok=true" ci-artifacts/serial-q35.log
@@ -111,6 +112,7 @@ jobs:
           grep -Fq "fat_ok=true" ci-artifacts/serial-q35.log
           grep -Fq "[FAT] mounted=true" ci-artifacts/serial-q35.log
           grep -Fq "hello_ok=true" ci-artifacts/serial-q35.log
+          grep -Fq "lfn_ok=true" ci-artifacts/serial-q35.log
           grep -Fq "write_ok=true" ci-artifacts/serial-q35.log
           grep -Fq "vfs_ok=true" ci-artifacts/serial-q35.log
           grep -Fq "dir_ops=true" ci-artifacts/serial-q35.log

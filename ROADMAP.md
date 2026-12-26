@@ -1,8 +1,8 @@
 # RustOS — خريطة التطوير (Roadmap)
 
-> الحالة الحالية: **v2.17.0** — نواة x86_64 أحادية النواة (Uniprocessor) بـ Ring 3 multi-process،
+> الحالة الحالية: **v2.18.0** — نواة x86_64 أحادية النواة (Uniprocessor) بـ Ring 3 multi-process،
 > إدارة ذاكرة افتراضية/فيزيائية، جدولة استباقية، IPC، RamFS، ELF64، وسجل تدقيق HMAC-SHA256،
-> مع توسيع ديناميكي للـKernel Heap وOOM handler وCrashRecord، ودعم ELF PIE (ET_DYN + ASLR)، تعداد PCI، واكتشاف جداول ACPI، وBARs/Capabilities لأجهزة PCI، ووصول ECAM عبر MCFG، وأول درايفر تخزين AHCI (قراءة أقراص SATA)، وFAT32 قراءة/كتابة فوقه، وطبقة VFS موحّدة، ومجلدات فرعية وحذف في FAT32، وتشغيل HPET وقراءة IOAPIC/LAPIC، وPartition Manager + Ext2 قراءة/كتابة، وإدارة طاقة ACPI (shutdown/reboot).
+> مع توسيع ديناميكي للـKernel Heap وOOM handler وCrashRecord، ودعم ELF PIE (ET_DYN + ASLR)، تعداد PCI، واكتشاف جداول ACPI، وBARs/Capabilities لأجهزة PCI، ووصول ECAM عبر MCFG، وأول درايفر تخزين AHCI (قراءة أقراص SATA)، وFAT32 قراءة/كتابة فوقه، وطبقة VFS موحّدة، ومجلدات فرعية وحذف في FAT32، وتشغيل HPET وقراءة IOAPIC/LAPIC، وPartition Manager + Ext2 قراءة/كتابة، وإدارة طاقة ACPI (shutdown/reboot)، ودعم LFN وBlock Cache.
 >
 > الرموز: ✅ منفّذ ومغطّى باختبار — 🟡 جزئي/أساس موجود — ⛔ مخطط (لم يبدأ)
 
@@ -41,7 +41,7 @@
 | البند | الحالة | ملاحظات |
 |---|---|---|
 | VFS (Virtual File System) | 🟡 | طبقة VFS مبسطة: جذر افتراضي + mounts (`/ram`, `/fat`) + مسارات متداخلة على FAT + `list/read/write/remove/mkdir` (v2.13.0)؛ المطلوب inodes/dentries/أذونات/روابط رمزية. |
-| FAT32 | ✅ | قراءة/كتابة/حذف + مجلدات فرعية (`.`,`..`، mkdir/rmdir فارغ) عبر مسارات متداخلة (v2.13.0)؛ LFN/أسماء طويلة لاحقاً. |
+| FAT32 | ✅ | قراءة/كتابة/حذف + مجلدات فرعية (v2.13.0) + قراءة الأسماء الطويلة LFN (v2.18.0)؛ إنشاء أسماء طويلة لاحقاً. |
 | Ext2 | ✅ | قراءة وكتابة عبر VFS على `/ext2`: تخصيص/تحرير كتل وinodes، إنشاء/استبدال/حذف ملفات ومجلدات فارغة، كتل مباشرة + غير مباشرة مفردة (v2.16.0)؛ غير مباشرة مزدوجة للكتابة/journaling لاحقاً. |
 | RamFS محسّن | ✅ | حدود 64 ملف/128 KiB/16 KiB للملف، تحقق أسماء، قراءة zero-copy عبر `with_file`، حماية read-only. |
 | Block Device Driver | 🟡 | قراءة/كتابة قطاعات 512 بايت عبر AHCI polling/DMA (`read_sector_at`/`write_sector_at`)؛ المطلوب تجريد `BlockDevice` + IRQ + VFS. |
@@ -50,7 +50,7 @@
 | Partition Manager | ✅ | قراءة MBR (4 مدخلات) وGPT (protective MBR + EFI PART + مدخلات 128 بايت) + أمر `parts` (v2.15.0). |
 | File Permissions | ⛔ | مرتبط بـ UID/GID وVFS. |
 | Symbolic Links | ⛔ | في VFS. |
-| File Caching | ⛔ | Page cache فوق BlockDevice. |
+| File Caching | 🟡 | كاش قطاعات 512B write-through بسعة 64 سطرًا (LRU) مشترك لـFAT32/ext2 (v2.18.0)؛ المطلوب page cache بكتل أكبر. |
 | Journaling FS | ⛔ | لاحقاً (ext3/ext4-like). |
 
 ## 4. تعريفات الأجهزة (Hardware Drivers)
@@ -134,7 +134,8 @@
 - ✅ إضافات v2.15.0: Partition Manager (MBR/GPT) + Ext2 للقراءة عبر VFS (`/ext2`) + أوامر `parts`/`ext2ls`/`ext2cat`.
 - ✅ إضافات v2.16.0: Ext2 للكتابة — تخصيص كتل/inodes، إنشاء/استبدال/حذف، مجلدات، `ext2write`/`ext2mkdir`/`ext2rm`.
 - ✅ إضافات v2.17.0: إدارة طاقة ACPI (FADT PM1a_CNT shutdown + reset register reboot + أوامر `power`/`shutdown`) + توثيق `docs/SYSCALL-ABI.md`.
-- ⏭️ التالي: تحويل المؤقت/المقاطعات إلى LAPIC timer + IOAPIC، أو Threads/Signals، أو KPTI، أو Page Cache.
+- ✅ إضافات v2.18.0: دعم أسماء FAT32 الطويلة (LFN قراءة) + كاش قطاعات write-through (64 سطر، LRU) + أمر `cache`.
+- ⏭️ التالي: تحويل المؤقت/المقاطعات إلى LAPIC timer + IOAPIC، أو Threads/Signals، أو KPTI، أو إنشاء LFN.
 - **معيار القبول**: كل اختبارات `test-*` خضراء + اختبارات جديدة لـ threads/ELF PIE/OOM.
 
 ### Phase 2 — Hardware Foundation
