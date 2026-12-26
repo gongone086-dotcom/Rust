@@ -113,7 +113,7 @@ fn cmd_help() {
     out_line("  shutdown          - Power off via ACPI S5");
     out_line("  cache             - Show block cache statistics (hits/misses/entries)");
     out_line("  mouse             - Show PS/2 mouse state (position/buttons/packets)");
-    out_line("  net               - Show e1000 NIC + ARP/IPv4/ICMP stack status");
+    out_line("  net               - Show e1000 NIC + DHCP/ARP/IPv4/ICMP/UDP/DNS status");
     out_line("  parts             - Show MBR/GPT partitions found on AHCI drives");
     out_line("  ext2ls [path]     - List files on the mounted read-only ext2 volume");
     out_line("  ext2cat <path>    - Print a file from ext2 (e.g. ext2cat SUB/NOTE.TXT)");
@@ -1136,24 +1136,36 @@ fn cmd_net() {
         return;
     }
     println!(
-        "NET: mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} link_up={} ip={}.{}.{}.{} gw={}.{}.{}.{}",
+        "NET: mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} link_up={} ip={}.{}.{}.{} mask={}.{}.{}.{} gw={}.{}.{}.{} dns={}.{}.{}.{} lease={}s",
         st.mac[0], st.mac[1], st.mac[2], st.mac[3], st.mac[4], st.mac[5], st.link_up,
         (st.ip >> 24) & 0xFF, (st.ip >> 16) & 0xFF, (st.ip >> 8) & 0xFF, st.ip & 0xFF,
-        (st.gateway >> 24) & 0xFF, (st.gateway >> 16) & 0xFF, (st.gateway >> 8) & 0xFF, st.gateway & 0xFF
+        (st.netmask >> 24) & 0xFF, (st.netmask >> 16) & 0xFF, (st.netmask >> 8) & 0xFF, st.netmask & 0xFF,
+        (st.gateway >> 24) & 0xFF, (st.gateway >> 16) & 0xFF, (st.gateway >> 8) & 0xFF, st.gateway & 0xFF,
+        (st.dns >> 24) & 0xFF, (st.dns >> 16) & 0xFF, (st.dns >> 8) & 0xFF, st.dns & 0xFF,
+        st.lease_secs
     );
     serial_println!(
-        "NET: mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} link_up={} ip={}.{}.{}.{} gw={}.{}.{}.{}",
+        "NET: mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} link_up={} ip={}.{}.{}.{} mask={}.{}.{}.{} gw={}.{}.{}.{} dns={}.{}.{}.{} lease={}s",
         st.mac[0], st.mac[1], st.mac[2], st.mac[3], st.mac[4], st.mac[5], st.link_up,
         (st.ip >> 24) & 0xFF, (st.ip >> 16) & 0xFF, (st.ip >> 8) & 0xFF, st.ip & 0xFF,
-        (st.gateway >> 24) & 0xFF, (st.gateway >> 16) & 0xFF, (st.gateway >> 8) & 0xFF, st.gateway & 0xFF
+        (st.netmask >> 24) & 0xFF, (st.netmask >> 16) & 0xFF, (st.netmask >> 8) & 0xFF, st.netmask & 0xFF,
+        (st.gateway >> 24) & 0xFF, (st.gateway >> 16) & 0xFF, (st.gateway >> 8) & 0xFF, st.gateway & 0xFF,
+        (st.dns >> 24) & 0xFF, (st.dns >> 16) & 0xFF, (st.dns >> 8) & 0xFF, st.dns & 0xFF,
+        st.lease_secs
     );
     println!(
-        "NET: arp_ok={} icmp_ok={} arp_req={} arp_rep={} icmp_tx={} icmp_rx={} frames_tx={} frames_rx={} tx_err={} rx_err={}",
-        st.arp_ok, st.icmp_ok, st.arp_requests, st.arp_replies, st.icmp_sent, st.icmp_replies, st.frames_tx, st.frames_rx, tx_err, rx_err
+        "NET: dhcp_ok={} arp_ok={} icmp_ok={} dns_ok={} dns_ip={}.{}.{}.{} arp_req={} arp_rep={} icmp_tx={} icmp_rx={} udp_tx={} udp_rx={} frames_tx={} frames_rx={} tx_err={} rx_err={}",
+        st.dhcp_ok, st.arp_ok, st.icmp_ok, st.dns_ok,
+        (st.dns_ip >> 24) & 0xFF, (st.dns_ip >> 16) & 0xFF, (st.dns_ip >> 8) & 0xFF, st.dns_ip & 0xFF,
+        st.arp_requests, st.arp_replies, st.icmp_sent, st.icmp_replies,
+        st.udp_sent, st.udp_received, st.frames_tx, st.frames_rx, tx_err, rx_err
     );
     serial_println!(
-        "NET: arp_ok={} icmp_ok={} arp_req={} arp_rep={} icmp_tx={} icmp_rx={} frames_tx={} frames_rx={} tx_err={} rx_err={}",
-        st.arp_ok, st.icmp_ok, st.arp_requests, st.arp_replies, st.icmp_sent, st.icmp_replies, st.frames_tx, st.frames_rx, tx_err, rx_err
+        "NET: dhcp_ok={} arp_ok={} icmp_ok={} dns_ok={} dns_ip={}.{}.{}.{} arp_req={} arp_rep={} icmp_tx={} icmp_rx={} udp_tx={} udp_rx={} frames_tx={} frames_rx={} tx_err={} rx_err={}",
+        st.dhcp_ok, st.arp_ok, st.icmp_ok, st.dns_ok,
+        (st.dns_ip >> 24) & 0xFF, (st.dns_ip >> 16) & 0xFF, (st.dns_ip >> 8) & 0xFF, st.dns_ip & 0xFF,
+        st.arp_requests, st.arp_replies, st.icmp_sent, st.icmp_replies,
+        st.udp_sent, st.udp_received, st.frames_tx, st.frames_rx, tx_err, rx_err
     );
 }
 

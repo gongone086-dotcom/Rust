@@ -1,8 +1,8 @@
 # RustOS — خريطة التطوير (Roadmap)
 
-> الحالة الحالية: **v2.28.0** — نواة x86_64 أحادية النواة (Uniprocessor) بـ Ring 3 multi-process،
+> الحالة الحالية: **v2.29.0** — نواة x86_64 أحادية النواة (Uniprocessor) بـ Ring 3 multi-process،
 > إدارة ذاكرة افتراضية/فيزيائية، جدولة استباقية، IPC، RamFS، ELF64، وسجل تدقيق HMAC-SHA256،
-> مع توسيع ديناميكي للـKernel Heap وOOM handler وCrashRecord، ودعم ELF PIE (ET_DYN + ASLR)، تعداد PCI، واكتشاف جداول ACPI، وBARs/Capabilities لأجهزة PCI، ووصول ECAM عبر MCFG، وأول درايفر تخزين AHCI (قراءة أقراص SATA)، وFAT32 قراءة/كتابة فوقه، وطبقة VFS موحّدة، ومجلدات فرعية وحذف في FAT32، وتشغيل HPET وقراءة IOAPIC/LAPIC، وPartition Manager + Ext2 قراءة/كتابة، وإدارة طاقة ACPI (shutdown/reboot)، ودعم LFN وBlock Cache، وThreads أساسية عبر `SYS_CLONE`، وإنشاء أسماء FAT32 الطويلة، وSignals أساسية، وFutex/Waitpid للـThreads، وماوس PS/2 (IRQ12)، وRust SDK للـRing 3، وTLS لكل Thread، ووضع APIC (مؤقت LAPIC بتردد 100Hz + توجيه IOAPIC للكيبورد/COM1/الماوس)، وSignal handlers في user-space عبر `SYS_SIGACTION`/`SYS_SIGRETURN`/`SYS_SIGPROCMASK`، وبداية الشبكات: درايفر e1000 + Ethernet/ARP/IPv4/ICMP echo.
+> مع توسيع ديناميكي للـKernel Heap وOOM handler وCrashRecord، ودعم ELF PIE (ET_DYN + ASLR)، تعداد PCI، واكتشاف جداول ACPI، وBARs/Capabilities لأجهزة PCI، ووصول ECAM عبر MCFG، وأول درايفر تخزين AHCI (قراءة أقراص SATA)، وFAT32 قراءة/كتابة فوقه، وطبقة VFS موحّدة، ومجلدات فرعية وحذف في FAT32، وتشغيل HPET وقراءة IOAPIC/LAPIC، وPartition Manager + Ext2 قراءة/كتابة، وإدارة طاقة ACPI (shutdown/reboot)، ودعم LFN وBlock Cache، وThreads أساسية عبر `SYS_CLONE`، وإنشاء أسماء FAT32 الطويلة، وSignals أساسية، وFutex/Waitpid للـThreads، وماوس PS/2 (IRQ12)، وRust SDK للـRing 3، وTLS لكل Thread، ووضع APIC (مؤقت LAPIC بتردد 100Hz + توجيه IOAPIC للكيبورد/COM1/الماوس)، وSignal handlers في user-space عبر `SYS_SIGACTION`/`SYS_SIGRETURN`/`SYS_SIGPROCMASK`، وبداية الشبكات: درايفر e1000 + Ethernet/ARP/IPv4/ICMP echo + UDP + DHCP client + DNS resolver.
 >
 > الرموز: ✅ منفّذ ومغطّى باختبار — 🟡 جزئي/أساس موجود — ⛔ مخطط (لم يبدأ)
 
@@ -73,11 +73,11 @@
 |---|---|---|
 | Ethernet Stack | 🟡 | درايفر e1000 (polling) + تأطير Ethernet II (v2.28.0)؛ المتبقي: مقاطعات/MSI + virtio-net. |
 | ARP / IPv4 / IPv6 | 🟡 | ARP (request/reply + كاش) + IPv4 + checksum (v2.28.0)؛ المتبقي: IPv6 + خيارات/تجزئة IPv4. |
-| ICMP / UDP / TCP | 🟡 | ICMP echo request/reply (ping) (v2.28.0)؛ المتبقي: UDP + TCP (timers + retransmission). |
-| DNS / DHCP | ⛔ | — |
+| ICMP / UDP / TCP | 🟡 | ICMP echo (v2.28.0) + UDP send/recv مع checksum (v2.29.0)؛ المتبقي: TCP (timers + retransmission). |
+| DNS / DHCP | ✅ | DHCP client كامل (DISCOVER/OFFER/REQUEST/ACK + lease) + DNS A-record resolver (v2.29.0). |
 | Socket API | ⛔ | syscalls جديدة + fd table. |
 | TLS / Firewall | ⛔ | لاحقاً. |
-| Network Configuration Manager | ⛔ | — |
+| Network Configuration Manager | 🟡 | إعداد ديناميكي عبر DHCP (IP/mask/gateway/DNS/lease) (v2.29.0)؛ المتبقي: إعداد ثابت/واجهات متعددة. |
 
 ## 6. واجهة المستخدم GUI
 
@@ -145,7 +145,8 @@
 - ✅ إضافات v2.26.0: وضع APIC — مؤقت LAPIC دوري 100Hz مُعاير عبر HPET + توجيه IOAPIC لـIRQ1/IRQ4/IRQ12 + EOI عبر LAPIC + `apic_ok`.
 - ✅ إضافات v2.27.0: Signal handlers في user-space — `SYS_SIGACTION`/`SYS_SIGRETURN`/`SYS_SIGPROCMASK` + تسليم عند العودة إلى Ring 3 ومن المؤقت + إطار إشارة 48 بايت + `sighandler.elf`.
 - ✅ إضافات v2.28.0: الشبكات — درايفر e1000 (RX/TX rings + DMA) + Ethernet/ARP/IPv4/ICMP echo + أمر `net` + اختبار `net_ok` على QEMU user-mode net.
-- ⏭️ التالي: UDP + DHCP/DNS + Socket API، أو KPTI، أو SMP.
+- ✅ إضافات v2.29.0: UDP + DHCP client (عقد كامل) + DNS A-record resolver + تحديث أمر `net` وسطر `[NET]` + CI `dhcp_ok`/`dns_ok`.
+- ⏭️ التالي: TCP + Socket API (syscalls + Ring 3 UDP/TCP test)، أو KPTI، أو SMP.
 - **معيار القبول**: كل اختبارات `test-*` خضراء + اختبارات جديدة لـ threads/ELF PIE/OOM.
 
 ### Phase 2 — Hardware Foundation

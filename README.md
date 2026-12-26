@@ -1,6 +1,14 @@
-# RustOS Secure Kernel (x86_64) — v2.28.0
+# RustOS Secure Kernel (x86_64) — v2.29.0
 
 نواة `no_std` مكتوبة بلغة Rust لمعمارية `x86_64`، تم التحقق من بنائها دون تحذيرات (`RUSTFLAGS="-D warnings"`) وتشغيلها فعليًا على QEMU وGitHub Actions مع 6 حزم اختبار سريعة عبر `isa-debug-exit`.
+
+## جديد `v2.29.0` — UDP + DHCP Client + DNS Resolver
+
+1. **UDP** (`src/net.rs`): `udp_send`/`udp_recv` مع checksum فوق IPv4 pseudo-header (و0xFFFF عند الصفر)، ودعم مصدر عنوان صريح (0.0.0.0 → 255.255.255.255 لـDHCP).
+2. **DHCP Client**: `dhcp_acquire()` ينفذ DISCOVER → OFFER → REQUEST → ACK عبر UDP 68→67 (علم Broadcast، خيار Client-ID 61، قائمة الطلب 1/3/6، اسم المضيف `rustos`)، ويطبّق العقد: `ip=10.0.2.15 mask=255.255.255.0 gw=10.0.2.2 dns=10.0.2.3 lease=86400s`.
+3. **DNS Resolver**: `dns_resolve(name)` يبني استعلام A-record ويرسله عبر UDP للسيرفر المضبوط، ويحلل الرد (مؤشرات الضغط، تخطي CNAME، فحص RCODE) ويعيد عنوان IPv4 (مثال: `example.com` → `172.66.147.243`).
+4. **الاختبار**: `[NET] self-test dhcp_ok=true arp_ok=true icmp_ok=true dns_ok=true`، وسطر `[NET]` يعرض mask/lease/dhcp_ok/dns_ok/dns_ip/عدّادات UDP.
+5. **Shell**: أمر `net` يعرض عقد DHCP وسيرفر DNS والعنوان المحلول وعدّادات UDP. وCI يتحقق من `dhcp_ok=true` و`dns_ok=true` و`[NET] DHCP lease ip=10.0.2.15`.
 
 ## جديد `v2.28.0` — الشبكات: e1000 + ARP + IPv4/ICMP (ping)
 
