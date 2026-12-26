@@ -1468,6 +1468,37 @@ pub fn map_mmio_region(va_base: u64, phys_base: u64, pages: usize, flags: PageTa
     })
 }
 
+/// Allocates `pages` (1..=8) zeroed frames and maps them contiguously into the kernel at
+/// `va_base` for DMA-coherent device buffers. Returns the virtual base; each page's physical
+/// address can be obtained via [`translate_addr`].
+pub fn alloc_dma_region(va_base: u64, pages: usize) -> Option<u64> {
+    if pages == 0 || pages > 8 || (va_base & (PAGE_SIZE - 1)) != 0 {
+        return None;
+    }
+    interrupts::without_interrupts(|| {
+        let mut mapper_guard = PAGE_MANAGER.try_lock()?;
+        let mapper = mapper_guard.as_mut()?;
+        let mut alloc_guard = FRAME_ALLOCATOR.try_lock()?;
+        let frame_allocator = alloc_guard.as_mut()?;
+        let flags =
+            PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE;
+        for i in 0..pages {
+            let va = va_base.checked_add((i as u64) * PAGE_SIZE)?;
+            let page = Page::<Size4KiB>::containing_address(VirtAddr::new(va));
+            if mapper.translate_addr(VirtAddr::new(va)).is_some() {
+                continue;
+            }
+            let frame = frame_allocator.allocate_frame()?;
+            unsafe { zero_frame(frame, phys_mem_offset()) };
+            match unsafe { mapper.map_to(page, frame, flags, frame_allocator) } {
+                Ok(flush) => flush.flush(),
+                Err(_) => return None,
+            }
+        }
+        Some(va_base)
+    })
+}
+
 /// Dynamically grows the kernel heap by up to `allocator::HEAP_GROW_CHUNK` bytes (capped at
 /// `allocator::HEAP_MAX_SIZE`) by mapping fresh RW+NX zeroed pages right after the current
 /// heap end and adding them to the allocator free list. Returns `true` if the heap grew.

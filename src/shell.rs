@@ -1,6 +1,6 @@
 use crate::{
-    acpi, allocator, cpu_security, initrd, ipc, keyboard, memory, pci, print, println, process,
-    ramfs, security_log, serial_print, serial_println, vga_buffer,
+    acpi, ahci, allocator, cpu_security, initrd, ipc, keyboard, memory, pci, print, println,
+    process, ramfs, security_log, serial_print, serial_println, vga_buffer,
 };
 use x86_64::instructions::port::Port;
 
@@ -108,6 +108,7 @@ fn cmd_help() {
     out_line("  crash             - Show last recorded crash/exception snapshot");
     out_line("  lspci             - Enumerate PCI/PCIe devices (config mechanism #1)");
     out_line("  acpi              - Show ACPI tables (RSDP, FACP, MADT/APIC, HPET, MCFG)");
+    out_line("  ahci              - Show AHCI/SATA device info and test a DMA sector read");
     out_line("  aslr              - Show CPU security flags & ASLR sample");
     out_line("  ipc               - Show IPC channel stats & run ping test");
     out_line("  clear             - Clear VGA screen");
@@ -511,6 +512,57 @@ fn cmd_acpi() {
     }
 }
 
+fn cmd_ahci() {
+    match ahci::info() {
+        Some(dev) => {
+            let model = core::str::from_utf8(&dev.model[..dev.model_len]).unwrap_or("?");
+            let serial = core::str::from_utf8(&dev.serial[..dev.serial_len]).unwrap_or("?");
+            println!(
+                "AHCI port={} sig=0x{:x} atapi={} lba48={} sectors={} model='{}' serial='{}'",
+                dev.port, dev.signature, dev.is_atapi, dev.lba48_supported, dev.sectors_lba48, model, serial
+            );
+            serial_println!(
+                "AHCI port={} sig=0x{:x} atapi={} lba48={} sectors={} model='{}' serial='{}'",
+                dev.port,
+                dev.signature,
+                dev.is_atapi,
+                dev.lba48_supported,
+                dev.sectors_lba48,
+                model,
+                serial
+            );
+            let mut sector = [0u8; 512];
+            match ahci::read_sector(0, &mut sector) {
+                Some(()) => {
+                    println!(
+                        "AHCI sector0 read OK: first bytes {:02x} {:02x} {:02x} {:02x}",
+                        sector[0], sector[1], sector[2], sector[3]
+                    );
+                    serial_println!(
+                        "AHCI sector0 read OK: first bytes {:02x} {:02x} {:02x} {:02x}",
+                        sector[0],
+                        sector[1],
+                        sector[2],
+                        sector[3]
+                    );
+                }
+                None => out_line("AHCI sector0 read FAILED"),
+            }
+            if let Some(lba) = dev.marker_sector {
+                println!("AHCI kernel marker 'RustOS' found at sector {}", lba);
+                serial_println!("AHCI kernel marker 'RustOS' found at sector {}", lba);
+            }
+        }
+        None => {
+            if ahci::controller_seen() {
+                out_line("AHCI: controller present but no drive initialized.");
+            } else {
+                out_line("AHCI: no controller on this platform.");
+            }
+        }
+    }
+}
+
 fn cmd_reboot() -> ! {
     out_line("Rebooting...");
     x86_64::instructions::interrupts::disable();
@@ -548,6 +600,7 @@ pub fn execute_line(line: &str) {
         "crash" => cmd_crash(),
         "lspci" => cmd_lspci(),
         "acpi" => cmd_acpi(),
+        "ahci" => cmd_ahci(),
         "spawn" => cmd_spawn(arg),
         "kill" => cmd_kill(arg),
         "reap" => cmd_reap(),

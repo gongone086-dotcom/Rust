@@ -22,6 +22,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use x86_64::VirtAddr;
 
 mod acpi;
+mod ahci;
 mod allocator;
 mod context;
 mod cpu_security;
@@ -89,7 +90,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     vga_buffer::clear_screen();
     vga_buffer::set_color(vga_buffer::Color::LightCyan, vga_buffer::Color::Black);
     println!("========================================");
-    println!("     Welcome to RustOS Kernel v2.8.0    ");
+    println!("     Welcome to RustOS Kernel v2.9.0    ");
     println!("========================================");
     println!();
 
@@ -103,7 +104,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         security_log::Severity::Info,
         security_log::EventKind::Boot,
         5,
-        "Kernel v2.8.0 boot started",
+        "Kernel v2.9.0 boot started",
     );
 
     let phys_mem_offset = VirtAddr::new(boot_info.physical_memory_offset);
@@ -123,6 +124,8 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
             let _ = pci::configure_ecam(info.ecam_base, info.ecam_start_bus, info.ecam_end_bus);
         }
     }
+    // Initialize the AHCI (SATA) controller if present (no-op on platforms without AHCI).
+    let ahci_init_ok = ahci::init();
 
     let mem_report = memory::setup_memory_policies();
     let mem_all_ok = matches!(mem_report, Ok(ref r) if r.all_verified());
@@ -176,6 +179,8 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     let pci_ok = pci::self_test();
     // v2.6.0 addition: ACPI table discovery (FADT + MADT with LAPIC/IOAPIC).
     let acpi_ok = acpi_found && acpi::self_test();
+    // v2.9.0 addition: AHCI driver (IDENTIFY + DMA sector read + kernel marker scan).
+    let ahci_ok = ahci_init_ok && ahci::self_test();
     let hardening_ok = elf_hard_ok
         && vma_ok
         && ipc_safety_ok
@@ -184,7 +189,8 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         && heap_grow_ok
         && crash_record_ok
         && pci_ok
-        && acpi_ok;
+        && acpi_ok
+        && ahci_ok;
 
     match mem_report {
         Ok(r) if r.all_verified() => {
@@ -265,7 +271,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         syscall_msr_ok
     );
     println!(
-        "[{}] Hardening: ELF={} VMA={} IPC_safety={} SpawnCleanup={} Keyboard={} HeapGrow={} Crash={} PCI={} ACPI={}",
+        "[{}] Hardening: ELF={} VMA={} IPC_safety={} SpawnCleanup={} Keyboard={} HeapGrow={} Crash={} PCI={} ACPI={} AHCI={}",
         if hardening_ok { "OK" } else { "FAIL" },
         elf_hard_ok,
         vma_ok,
@@ -275,10 +281,11 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         heap_grow_ok,
         crash_record_ok,
         pci_ok,
-        acpi_ok
+        acpi_ok,
+        ahci_ok
     );
     serial_println!(
-        "[{}] Hardening: ELF={} VMA={} IPC_safety={} SpawnCleanup={} Keyboard={} HeapGrow={} Crash={} PCI={} ACPI={}",
+        "[{}] Hardening: ELF={} VMA={} IPC_safety={} SpawnCleanup={} Keyboard={} HeapGrow={} Crash={} PCI={} ACPI={} AHCI={}",
         if hardening_ok { "OK" } else { "FAIL" },
         elf_hard_ok,
         vma_ok,
@@ -288,7 +295,8 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         heap_grow_ok,
         crash_record_ok,
         pci_ok,
-        acpi_ok
+        acpi_ok,
+        ahci_ok
     );
     println!(
         "[OK] CPU sec: SMEP={} SMAP={} UMIP={} RDRAND={} SYSCALL={}",
@@ -316,7 +324,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     );
 
     serial_println!(
-        "[RustOS v2.8.0] Boot OK | mem_ok={} | heap_ok={} | ramfs_ok={} | kguard_ok={} | elf_wx_ok={} | ipc_ok={} | sc_ok={} | noncanon={} | ctx_ok={} | hash_ok={} | sha256_ok={} | hmac_ok={} | msr_ok={} | hardening_ok={} | pci_ok={} | acpi_ok={} | smep={} | smap={} | umip={} | rdrand={}",
+        "[RustOS v2.9.0] Boot OK | mem_ok={} | heap_ok={} | ramfs_ok={} | kguard_ok={} | elf_wx_ok={} | ipc_ok={} | sc_ok={} | noncanon={} | ctx_ok={} | hash_ok={} | sha256_ok={} | hmac_ok={} | msr_ok={} | hardening_ok={} | pci_ok={} | acpi_ok={} | ahci_ok={} | smep={} | smap={} | umip={} | rdrand={}",
         mem_all_ok,
         heap_ok,
         ramfs_ok,
@@ -333,6 +341,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         hardening_ok,
         pci_ok,
         acpi_ok,
+        ahci_ok,
         sec_features.smep,
         sec_features.smap,
         sec_features.umip,
@@ -415,6 +424,23 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
             }
         });
         serial_println!("[PCI] devices={} ecam={}", pci_count, pci::using_ecam());
+        match ahci::info() {
+            Some(dev) => serial_println!(
+                "[AHCI] port={} sig=0x{:x} atapi={} lba48={} sectors={} model='{}' serial='{}' marker_sector={:?}",
+                dev.port,
+                dev.signature,
+                dev.is_atapi,
+                dev.lba48_supported,
+                dev.sectors_lba48,
+                core::str::from_utf8(&dev.model[..dev.model_len]).unwrap_or("?"),
+                core::str::from_utf8(&dev.serial[..dev.serial_len]).unwrap_or("?"),
+                dev.marker_sector
+            ),
+            None => serial_println!(
+                "[AHCI] controller_seen={} (no AHCI device initialized)",
+                ahci::controller_seen()
+            ),
+        }
         if let Some(info) = acpi::info() {
             serial_println!(
                 "[ACPI] rsdp=0x{:x} rev={} tables={} fadt={} madt={} hpet={} mcfg={} cpus={} ioapics={} lapic=0x{:x} ioapic=0x{:x}",

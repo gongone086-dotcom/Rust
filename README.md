@@ -1,6 +1,15 @@
-# RustOS Secure Kernel (x86_64) — v2.8.0
+# RustOS Secure Kernel (x86_64) — v2.9.0
 
 نواة `no_std` مكتوبة بلغة Rust لمعمارية `x86_64`، تم التحقق من بنائها بدون تحذيرات (`RUSTFLAGS="-D warnings"`) وتشغيلها فعليًا على QEMU وGitHub Actions مع 6 حزم اختبار سريعة عبر `isa-debug-exit`.
+
+## جديد `v2.9.0` — أول درايفر حقيقي: AHCI (قراءة SATA عبر DMA)
+
+1. **`src/ahci.rs`**: يكتشف متحكم AHCI عبر PCI (`class=01:06 prog_if=01`)، يفعّل memory space + bus master، ويخطّط BAR5 (ABAR) كـMMIO غير مخزّن.
+2. **ذاكرة DMA**: `memory::alloc_dma_region` تخصّص صفحتين مصفّرتين (Command List + FIS + Command Table + Data Buffer) وتعيد عناوينها الفيزيائية.
+3. **تشغيل المنفذ**: إيقاف/بدء محرك الأوامر (`ST`/`FRE`)، ضبط `CLB/FB`، اختيار أول منفذ عليه جهاز SATA (`SSTS.DET=3`، `SIG=0x101`).
+4. **أوامر ATA**: `IDENTIFY DEVICE (0xEC)` لاستخراج الموديل (`QEMU HARDDISK`) والسيريال (`QM00001`) ودعم LBA48 وعدد القطاعات (2033)، و`READ DMA EXT (0x25)` لقراءة أي قطاع 512 بايت.
+5. **تحقق فعلي**: مسح أول 512 قطاع والبحث عن علامة `RustOS` — لقاها في القطاع 105 على QEMU q35؛ واختبار `ahci::self_test` يتأكد من قراءتين متطابقتين لقطاع 0 + العلامة. على المنصات بدون AHCI (i440fx) الاختبار يُتخطى بنجاح (`controller_seen=false`).
+6. **أمر `ahci`** في الـShell يعرض معلومات القرص ويختبر قراءة القطاع 0، وخطوة CI جديدة على `-machine q35` تتحقق من `ecam=true` و`mcfg=true` و`ahci_ok=true` و`model='QEMU HARDDISK'`.
 
 ## جديد `v2.8.0` — PCIe ECAM (MMIO Configuration)
 

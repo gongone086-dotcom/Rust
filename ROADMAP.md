@@ -1,8 +1,8 @@
 # RustOS — خريطة التطوير (Roadmap)
 
-> الحالة الحالية: **v2.8.0** — نواة x86_64 أحادية النواة (Uniprocessor) بـ Ring 3 multi-process،
+> الحالة الحالية: **v2.9.0** — نواة x86_64 أحادية النواة (Uniprocessor) بـ Ring 3 multi-process،
 > إدارة ذاكرة افتراضية/فيزيائية، جدولة استباقية، IPC، RamFS، ELF64، وسجل تدقيق HMAC-SHA256،
-> مع توسيع ديناميكي للـKernel Heap وOOM handler وCrashRecord، ودعم ELF PIE (ET_DYN + ASLR)، تعداد PCI، واكتشاف جداول ACPI، وBARs/Capabilities لأجهزة PCI، ووصول ECAM عبر MCFG.
+> مع توسيع ديناميكي للـKernel Heap وOOM handler وCrashRecord، ودعم ELF PIE (ET_DYN + ASLR)، تعداد PCI، واكتشاف جداول ACPI، وBARs/Capabilities لأجهزة PCI، ووصول ECAM عبر MCFG، وأول درايفر تخزين AHCI (قراءة أقراص SATA).
 >
 > الرموز: ✅ منفّذ ومغطّى باختبار — 🟡 جزئي/أساس موجود — ⛔ مخطط (لم يبدأ)
 
@@ -44,8 +44,8 @@
 | FAT32 | ⛔ | بعد VFS + Block Device. |
 | Ext2 | ⛔ | بعد VFS + Block Device. |
 | RamFS محسّن | ✅ | حدود 64 ملف/128 KiB/16 KiB للملف، تحقق أسماء، قراءة zero-copy عبر `with_file`، حماية read-only. |
-| Block Device Driver | ⛔ | واجهة `BlockDevice` (read/write sectors, flush) + IRQ. |
-| SATA/AHCI | ⛔ | PCIe enumeration ثم AHCI. |
+| Block Device Driver | 🟡 | قراءة قطاعات 512 بايت عبر AHCI polling/DMA (`ahci::read_sector`)؛ المطلوب تجريد `BlockDevice` + كتابة + IRQ + VFS. |
+| SATA/AHCI | ✅ | اكتشاف المتحكم، تهيئة المنفذ، IDENTIFY، وقراءة قطاعات DMA (v2.9.0)؛ الكتابة/queued commands لاحقاً. |
 | NVMe Driver | ⛔ | بعد PCIe + queues. |
 | Partition Manager | ⛔ | MBR/GPT parser فوق BlockDevice. |
 | File Permissions | ⛔ | مرتبط بـ UID/GID وVFS. |
@@ -125,7 +125,8 @@
 - ✅ إضافات v2.6.0: اكتشاف وتحليل جداول ACPI (RSDP/RSDT/XSDT، MADT، HPET، MCFG) + أمر `acpi`.
 - ✅ إضافات v2.7.0: BARs (mem32/mem64/io) + capabilities + command register + `lspci` موسّع.
 - ✅ إضافات v2.8.0: PCIe ECAM عبر MCFG (MMIO config) + fallback لآلية #1 + اختبار اتساق.
-- ⏭️ التالي: تشغيل IOAPIC/HPET (بدل PIC/PIT) + أول درايفر تخزين (AHCI) + KPTI + Threads/Signals.
+- ✅ إضافات v2.9.0: درايفر AHCI — IDENTIFY + READ DMA EXT + فحص علامة النواة على القرص + أمر `ahci` + خطوة CI على q35.
+- ⏭️ التالي: VFS + FAT32 فوق AHCI، أو IOAPIC/HPET بدل PIC/PIT، أو Threads/Signals، أو KPTI.
 - **معيار القبول**: كل اختبارات `test-*` خضراء + اختبارات جديدة لـ threads/ELF PIE/OOM.
 
 ### Phase 2 — Hardware Foundation
