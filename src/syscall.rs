@@ -539,7 +539,8 @@ pub fn dispatch(
             }
             let mut kbuf = alloc::vec![0u8; max_len];
             let pid = process::current_pid().map(|p| p.0).unwrap_or(0);
-            match tcp::recv(pid, handle, &mut kbuf[..max_len], 100) {
+            // Allow enough time for at least one RTO retransmission (120 ms) plus the reply.
+            match tcp::recv(pid, handle, &mut kbuf[..max_len], 500) {
                 Ok(0) => Ok(0),
                 Ok(n) => {
                     if memory::copy_to_user(arg2, &kbuf[..n]).is_err() {

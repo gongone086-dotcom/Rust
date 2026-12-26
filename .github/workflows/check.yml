@@ -63,7 +63,7 @@ jobs:
             > ci-artifacts/serial-boot.log 2>&1 || status=$?
           cat ci-artifacts/serial-boot.log
           test "$status" -eq 33
-          grep -Fq "[RustOS v2.40.0] Boot OK" ci-artifacts/serial-boot.log
+          grep -Fq "[RustOS v2.41.0] Boot OK" ci-artifacts/serial-boot.log
           grep -Fq "mem_ok=true" ci-artifacts/serial-boot.log
           grep -Fq "heap_ok=true" ci-artifacts/serial-boot.log
           grep -Fq "ramfs_ok=true" ci-artifacts/serial-boot.log
@@ -93,6 +93,8 @@ jobs:
           grep -Fq "blk_ok=true" ci-artifacts/serial-boot.log
           grep -Fq "smp_ok=true" ci-artifacts/serial-boot.log
           grep -Fq "spawn_ok=true" ci-artifacts/serial-boot.log
+          grep -Fq "[TCP] segments_tx=" ci-artifacts/serial-boot.log
+          grep -Fq "retransmits=1" ci-artifacts/serial-boot.log
           grep -Fq "[SMP] cpus=2 online=2" ci-artifacts/serial-boot.log
           grep -Fq "ipi_acks=1 shootdown_acks=1" ci-artifacts/serial-boot.log
           grep -Fq "[NET] present=true" ci-artifacts/serial-boot.log
@@ -128,7 +130,7 @@ jobs:
             > ci-artifacts/serial-q35.log 2>&1 || status=$?
           cat ci-artifacts/serial-q35.log
           test "$status" -eq 33
-          grep -Fq "[RustOS v2.40.0] Boot OK" ci-artifacts/serial-q35.log
+          grep -Fq "[RustOS v2.41.0] Boot OK" ci-artifacts/serial-q35.log
           grep -Fq "ecam=true" ci-artifacts/serial-q35.log
           grep -Fq "[APIC] mode=true timer_hz=100" ci-artifacts/serial-q35.log
           grep -Fq "[NET] present=true" ci-artifacts/serial-q35.log
@@ -221,7 +223,10 @@ jobs:
           grep -Fq "SPAWN_DAEMON_OK" ci-artifacts/serial-ring3.log
           grep -Fq "KSTACK_JOIN_OK" ci-artifacts/serial-ring3.log
           grep -Fq "DETACH_OK" ci-artifacts/serial-ring3.log
-          grep -Fq "total_reaped=31" ci-artifacts/serial-ring3.log
+          grep -Fq "TCPRETRANS_START" ci-artifacts/serial-ring3.log
+          grep -Fq "TCP_RETRANS_OK" ci-artifacts/serial-ring3.log
+          grep -Fq "TCP_RETRANS_CLOSE_OK" ci-artifacts/serial-ring3.log
+          grep -Fq "total_reaped=32" ci-artifacts/serial-ring3.log
 
       - name: Build & run read-only page fault test (isa-debug-exit)
         shell: bash

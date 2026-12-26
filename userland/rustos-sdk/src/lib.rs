@@ -489,7 +489,7 @@ pub fn tcp_send(handle: usize, data: &[u8]) -> Result<usize, i64> {
 }
 
 /// Receives up to `buf.len()` bytes from a TCP connection (returns 0 when the peer closed;
-/// `ERR_AGAIN` when nothing arrived within ~100 ms).
+/// `ERR_AGAIN` when nothing arrived within ~500 ms, which also covers one RTO retransmit).
 pub fn tcp_recv(handle: usize, buf: &mut [u8]) -> Result<usize, i64> {
     if buf.is_empty() || buf.len() > 1024 {
         return Err(ERR_INVALID_LENGTH);

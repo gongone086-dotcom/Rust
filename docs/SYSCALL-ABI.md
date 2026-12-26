@@ -1,4 +1,4 @@
-# RustOS Syscall ABI (v2.40.0)
+# RustOS Syscall ABI (v2.41.0)
 
 ## Calling convention
 Two entry points share the same dispatcher (`src/syscall.rs`):
@@ -141,10 +141,15 @@ The kernel shell (PID 0) runs with `CAPS_ALL`. Denied calls are recorded in the 
 - **`SYS_TCP_CONNECT` / `SYS_TCP_SEND` / `SYS_TCP_RECV` / `SYS_TCP_CLOSE`:** minimal TCP
   connections (4 slots per table, owned by PID, released on close or process reap). Active
   open performs SYN → SYN-ACK → ACK; `SEND` transmits a PSH|ACK segment (up to 1400 bytes) and
-  advances `snd_nxt`; `RECV` returns buffered stream data (up to 1024 bytes, `-7 Again` on
-  timeout, 0 once the peer closed); `CLOSE` exchanges FIN|ACK. The current transport is the
-  in-kernel loopback: `127.0.0.1:8080` runs a TCP echo service; non-loopback destinations use
-  the IPv4 transmit path (NIC RX demux for TCP is future work).
+  advances `snd_nxt`; `RECV` returns buffered stream data (up to 1024 bytes, `-7 Again` after a
+  ~500 ms poll, 0 once the peer closed); `CLOSE` exchanges FIN|ACK. The current transport is the
+  in-kernel loopback: `127.0.0.1:8080` runs a TCP echo service and `127.0.0.1:8081` a lossy
+  echo service that drops the first data segment once (retransmission test); non-loopback
+  destinations use the IPv4 transmit path and incoming TCP segments from the NIC are
+  demultiplexed by `net::poll_tcp_rx` into the TCP stack (v2.41.0). Unacknowledged data is
+  retransmitted by the RTO timer (120 ms base, exponential backoff up to 2 s); three duplicate
+  ACKs trigger a fast retransmit; `SEND` is bounded by the peer's advertised window and
+  rejects a second segment while one is still in flight (`IoError`).
 - **Credentials:** every process has a UID/GID (default 0 = root). `SYS_SETUID` lets root
   switch to any UID; non-root processes may only set their current UID. `SYS_SETGID` is
   allowed for root or when the target GID equals the current one.
