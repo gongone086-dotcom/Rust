@@ -1,8 +1,9 @@
 extern crate alloc;
 
 use crate::{
-    acpi, ahci, allocator, cpu_security, fat, hpet, initrd, ioapic, ipc, keyboard, memory, pci,
-    print, println, process, ramfs, security_log, serial_print, serial_println, vga_buffer, vfs,
+    acpi, ahci, allocator, cpu_security, ext2, fat, hpet, initrd, ioapic, ipc, keyboard, memory,
+    partition, pci, print, println, process, ramfs, security_log, serial_print, serial_println,
+    vga_buffer, vfs,
 };
 use x86_64::instructions::port::Port;
 
@@ -109,6 +110,9 @@ fn cmd_help() {
     out_line("  mounts            - Show VFS mount points (/ram, /fat)");
     out_line("  hpet              - Show HPET clock info and uptime (ns/ms)");
     out_line("  ioapic            - Show I/O APIC and Local APIC info");
+    out_line("  parts             - Show MBR/GPT partitions found on AHCI drives");
+    out_line("  ext2ls [path]     - List files on the mounted read-only ext2 volume");
+    out_line("  ext2cat <path>    - Print a file from ext2 (e.g. ext2cat SUB/NOTE.TXT)");
     out_line("  layout [us|ar]    - Show or switch keyboard layout (Right Alt toggles too)");
     out_line("  crash             - Show last recorded crash/exception snapshot");
     out_line("  lspci             - Enumerate PCI/PCIe devices (config mechanism #1)");
@@ -287,6 +291,30 @@ fn cmd_mounts() {
         None => {
             println!("/fat   fat32  not mounted");
             serial_println!("/fat   fat32  not mounted");
+        }
+    }
+    match ext2::volume() {
+        Some(vol) => {
+            let label = core::str::from_utf8(&vol.label)
+                .unwrap_or("?")
+                .trim_end_matches('\0');
+            println!(
+                "/ext2  ext2   mounted drive={} part_lba={} block_size={} blocks={} inodes={} label='{}' (ro)",
+                vol.drive, vol.part_start_lba, vol.block_size, vol.blocks_count, vol.inodes_count, label
+            );
+            serial_println!(
+                "/ext2  ext2   mounted drive={} part_lba={} block_size={} blocks={} inodes={} label='{}' (ro)",
+                vol.drive,
+                vol.part_start_lba,
+                vol.block_size,
+                vol.blocks_count,
+                vol.inodes_count,
+                label
+            );
+        }
+        None => {
+            println!("/ext2  ext2   not mounted");
+            serial_println!("/ext2  ext2   not mounted");
         }
     }
 }
@@ -867,6 +895,120 @@ fn cmd_ioapic() {
     }
 }
 
+fn cmd_parts() {
+    let mut total = 0usize;
+    for drive in 0..ahci::port_count() {
+        for p in partition::scan_drive(drive) {
+            total += 1;
+            println!(
+                "drive {} part {}: scheme={} start_lba={} sectors={} type=0x{:02x} label='{}'",
+                p.drive, p.index, p.scheme, p.start_lba, p.sector_count, p.type_id, p.label
+            );
+            serial_println!(
+                "drive {} part {}: scheme={} start_lba={} sectors={} type=0x{:02x} label='{}'",
+                p.drive,
+                p.index,
+                p.scheme,
+                p.start_lba,
+                p.sector_count,
+                p.type_id,
+                p.label
+            );
+        }
+    }
+    if total == 0 {
+        out_line("No MBR/GPT partitions found on AHCI drives.");
+    }
+}
+
+fn cmd_ext2ls(arg: &str) {
+    let Some(vol) = ext2::volume() else {
+        out_line("ext2: no volume mounted.");
+        return;
+    };
+    let path = arg.trim().trim_matches('/');
+    let Some(entries) = ext2::list_path(&vol, path) else {
+        out_line("ext2: path not found.");
+        return;
+    };
+    let label = core::str::from_utf8(&vol.label)
+        .unwrap_or("?")
+        .trim_end_matches('\0');
+    if path.is_empty() {
+        println!(
+            "ext2 volume '{}' (drive={} part_lba={} block_size={} blocks={})",
+            label, vol.drive, vol.part_start_lba, vol.block_size, vol.blocks_count
+        );
+        serial_println!(
+            "ext2 volume '{}' (drive={} part_lba={} block_size={} blocks={})",
+            label,
+            vol.drive,
+            vol.part_start_lba,
+            vol.block_size,
+            vol.blocks_count
+        );
+    } else {
+        println!("ext2 /{}:", path);
+        serial_println!("ext2 /{}:", path);
+    }
+    for entry in entries {
+        let mut sized = entry.clone();
+        let full_path = if path.is_empty() {
+            entry.name.clone()
+        } else {
+            alloc::format!("{}/{}", path, entry.name)
+        };
+        if let Some(full) = ext2::find_path(&vol, &full_path) {
+            sized.size = full.size;
+        }
+        let kind = if entry.is_dir { "dir " } else { "file" };
+        println!("  {} {:>8}  {}", kind, sized.size, entry.name);
+        serial_println!("  {} {:>8}  {}", kind, sized.size, entry.name);
+    }
+}
+
+fn cmd_ext2cat(path: &str) {
+    let path = path.trim().trim_matches('/');
+    if path.is_empty() {
+        out_line("Usage: ext2cat <path> (e.g. ext2cat HELLO.TXT, ext2cat SUB/NOTE.TXT)");
+        return;
+    }
+    let Some(vol) = ext2::volume() else {
+        out_line("ext2: no volume mounted.");
+        return;
+    };
+    let Some(entry) = ext2::find_path(&vol, path) else {
+        out_line("ext2: file not found.");
+        return;
+    };
+    if entry.is_dir {
+        out_line("ext2: entry is a directory.");
+        return;
+    }
+    if entry.size as usize > 64 * 1024 {
+        out_line("ext2: file too large to print (max 64 KiB).");
+        return;
+    }
+    let mut buf = alloc::vec![0u8; entry.size as usize];
+    match ext2::read_file(&vol, entry.inode, &mut buf) {
+        Some(n) => match core::str::from_utf8(&buf[..n]) {
+            Ok(text) => {
+                print!("{}", text);
+                serial_print!("{}", text);
+                if !text.ends_with('\n') {
+                    println!();
+                    serial_println!();
+                }
+            }
+            Err(_) => {
+                println!("<binary {} bytes>", n);
+                serial_println!("<binary {} bytes>", n);
+            }
+        },
+        None => out_line("ext2: read failed."),
+    }
+}
+
 fn cmd_mkdir(path: &str) {
     let path = path.trim();
     if path.is_empty() {
@@ -933,6 +1075,9 @@ pub fn execute_line(line: &str) {
         "mkdir" => cmd_mkdir(arg),
         "hpet" => cmd_hpet(),
         "ioapic" => cmd_ioapic(),
+        "parts" => cmd_parts(),
+        "ext2ls" => cmd_ext2ls(arg),
+        "ext2cat" => cmd_ext2cat(arg),
         "spawn" => cmd_spawn(arg),
         "kill" => cmd_kill(arg),
         "reap" => cmd_reap(),

@@ -27,6 +27,7 @@ mod allocator;
 mod context;
 mod cpu_security;
 mod elf;
+mod ext2;
 mod fat;
 mod gdt;
 mod hpet;
@@ -36,6 +37,7 @@ mod ioapic;
 mod ipc;
 mod keyboard;
 mod memory;
+mod partition;
 mod pci;
 mod process;
 #[cfg(any(
@@ -94,7 +96,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     vga_buffer::clear_screen();
     vga_buffer::set_color(vga_buffer::Color::LightCyan, vga_buffer::Color::Black);
     println!("========================================");
-    println!("     Welcome to RustOS Kernel v2.14.0    ");
+    println!("     Welcome to RustOS Kernel v2.15.0    ");
     println!("========================================");
     println!();
 
@@ -108,7 +110,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         security_log::Severity::Info,
         security_log::EventKind::Boot,
         5,
-        "Kernel v2.14.0 boot started",
+        "Kernel v2.15.0 boot started",
     );
 
     let phys_mem_offset = VirtAddr::new(boot_info.physical_memory_offset);
@@ -156,6 +158,8 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     // (Runs after the kernel heap is ready because FAT directory listing uses `Vec`.)
     let ahci_init_ok = ahci::init();
     let fat_init_ok = fat::init();
+    // Probe MBR/GPT partitions and mount a read-only ext2 volume if one is present.
+    let ext2_init_ok = ext2::init();
 
     // Initialize fast SYSCALL/SYSRET MSR path and IPC channels.
     let syscall_msr_ok = syscall_msr::init();
@@ -200,6 +204,8 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     // v2.14.0 additions: HPET monotonic clock and IOAPIC/LAPIC readback.
     let hpet_ok = hpet_init_ok && hpet::self_test();
     let ioapic_ok = ioapic_init_ok && ioapic::self_test();
+    // v2.15.0 additions: partition tables (MBR/GPT) and read-only ext2 volume.
+    let ext2_ok = ext2_init_ok && ext2::self_test();
     let hardening_ok = elf_hard_ok
         && vma_ok
         && ipc_safety_ok
@@ -213,7 +219,8 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         && fat_ok
         && vfs_ok
         && hpet_ok
-        && ioapic_ok;
+        && ioapic_ok
+        && ext2_ok;
 
     match mem_report {
         Ok(r) if r.all_verified() => {
@@ -294,7 +301,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         syscall_msr_ok
     );
     println!(
-        "[{}] Hardening: ELF={} VMA={} IPC_safety={} SpawnCleanup={} Keyboard={} HeapGrow={} Crash={} PCI={} ACPI={} AHCI={} FAT={} VFS={} HPET={} IOAPIC={}",
+        "[{}] Hardening: ELF={} VMA={} IPC_safety={} SpawnCleanup={} Keyboard={} HeapGrow={} Crash={} PCI={} ACPI={} AHCI={} FAT={} VFS={} HPET={} IOAPIC={} EXT2={}",
         if hardening_ok { "OK" } else { "FAIL" },
         elf_hard_ok,
         vma_ok,
@@ -309,10 +316,11 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         fat_ok,
         vfs_ok,
         hpet_ok,
-        ioapic_ok
+        ioapic_ok,
+        ext2_ok
     );
     serial_println!(
-        "[{}] Hardening: ELF={} VMA={} IPC_safety={} SpawnCleanup={} Keyboard={} HeapGrow={} Crash={} PCI={} ACPI={} AHCI={} FAT={} VFS={} HPET={} IOAPIC={}",
+        "[{}] Hardening: ELF={} VMA={} IPC_safety={} SpawnCleanup={} Keyboard={} HeapGrow={} Crash={} PCI={} ACPI={} AHCI={} FAT={} VFS={} HPET={} IOAPIC={} EXT2={}",
         if hardening_ok { "OK" } else { "FAIL" },
         elf_hard_ok,
         vma_ok,
@@ -327,7 +335,8 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         fat_ok,
         vfs_ok,
         hpet_ok,
-        ioapic_ok
+        ioapic_ok,
+        ext2_ok
     );
     println!(
         "[OK] CPU sec: SMEP={} SMAP={} UMIP={} RDRAND={} SYSCALL={}",
@@ -355,7 +364,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     );
 
     serial_println!(
-        "[RustOS v2.14.0] Boot OK | mem_ok={} | heap_ok={} | ramfs_ok={} | kguard_ok={} | elf_wx_ok={} | ipc_ok={} | sc_ok={} | noncanon={} | ctx_ok={} | hash_ok={} | sha256_ok={} | hmac_ok={} | msr_ok={} | hardening_ok={} | pci_ok={} | acpi_ok={} | ahci_ok={} | fat_ok={} | vfs_ok={} | hpet_ok={} | ioapic_ok={} | smep={} | smap={} | umip={} | rdrand={}",
+        "[RustOS v2.15.0] Boot OK | mem_ok={} | heap_ok={} | ramfs_ok={} | kguard_ok={} | elf_wx_ok={} | ipc_ok={} | sc_ok={} | noncanon={} | ctx_ok={} | hash_ok={} | sha256_ok={} | hmac_ok={} | msr_ok={} | hardening_ok={} | pci_ok={} | acpi_ok={} | ahci_ok={} | fat_ok={} | vfs_ok={} | hpet_ok={} | ioapic_ok={} | ext2_ok={} | smep={} | smap={} | umip={} | rdrand={}",
         mem_all_ok,
         heap_ok,
         ramfs_ok,
@@ -377,6 +386,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         vfs_ok,
         hpet_ok,
         ioapic_ok,
+        ext2_ok,
         sec_features.smep,
         sec_features.smap,
         sec_features.umip,
@@ -480,6 +490,30 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
                 "[AHCI] controller_seen={} (no AHCI device initialized)",
                 ahci::controller_seen()
             );
+        }
+        for drive in 0..ahci::port_count() {
+            for p in partition::scan_drive(drive) {
+                serial_println!(
+                    "[PART] drive={} idx={} scheme={} start_lba={} sectors={} type=0x{:02x} label='{}'",
+                    p.drive, p.index, p.scheme, p.start_lba, p.sector_count, p.type_id, p.label
+                );
+            }
+        }
+        let (ext2_mounted, ext2_entries, ext2_hello, ext2_nested) = ext2::status();
+        match ext2::volume() {
+            Some(vol) => serial_println!(
+                "[EXT2] mounted={} drive={} part_lba={} block_size={} blocks={} inodes={} root_entries={} hello_ok={} nested_ok={}",
+                ext2_mounted,
+                vol.drive,
+                vol.part_start_lba,
+                vol.block_size,
+                vol.blocks_count,
+                vol.inodes_count,
+                ext2_entries,
+                ext2_hello,
+                ext2_nested
+            ),
+            None => serial_println!("[EXT2] mounted=false (no ext2 volume found)"),
         }
         let (fat_mounted, fat_entries, fat_hello_ok, fat_write_ok, fat_dir_ops) = fat::status();
         match fat::volume() {

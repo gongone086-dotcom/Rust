@@ -10,7 +10,7 @@
 //! Only single-component file names below a mount are supported for now; nested directories
 //! and per-inode permissions are future work.
 
-use crate::{fat, ramfs};
+use crate::{ext2, fat, ramfs};
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -55,6 +55,7 @@ pub struct VfsEntry {
 enum Mount {
     Ram,
     Fat,
+    Ext2,
 }
 
 enum Target {
@@ -78,12 +79,13 @@ fn resolve(path: &str) -> Result<Target, VfsError> {
     let (mount, rest) = match segments[0] {
         "ram" => (Mount::Ram, &segments[1..]),
         "fat" => (Mount::Fat, &segments[1..]),
+        "ext2" => (Mount::Ext2, &segments[1..]),
         _ => (Mount::Ram, &segments[..]), // bare name defaults to RamFS (legacy shell usage)
     };
     if rest.is_empty() {
         return Ok(Target::MountRoot(mount));
     }
-    // FAT32 supports nested directories; RamFS is flat.
+    // FAT32 and ext2 support nested directories; RamFS is flat.
     if rest.len() > 1 && mount == Mount::Ram {
         return Err(VfsError::InvalidPath);
     }
@@ -137,7 +139,14 @@ pub fn list(path: &str) -> Result<Vec<VfsEntry>, VfsError> {
                 name: String::from("fat"),
                 size: 0,
                 is_dir: true,
-                read_only: fat::volume().is_none(),
+                read_only: false,
+                fs: "vfs",
+            },
+            VfsEntry {
+                name: String::from("ext2"),
+                size: 0,
+                is_dir: true,
+                read_only: true,
                 fs: "vfs",
             },
         ]),
@@ -153,8 +162,25 @@ pub fn list(path: &str) -> Result<Vec<VfsEntry>, VfsError> {
             .collect()),
         Target::MountRoot(Mount::Fat) => list_fat(&String::new()),
         Target::File(Mount::Fat, path) => list_fat(&path),
+        Target::MountRoot(Mount::Ext2) => list_ext2(""),
+        Target::File(Mount::Ext2, path) => list_ext2(&path),
         Target::File(Mount::Ram, _) => Err(VfsError::InvalidPath),
     }
+}
+
+fn list_ext2(path: &str) -> Result<Vec<VfsEntry>, VfsError> {
+    let vol = ext2::volume().ok_or(VfsError::NotFound)?;
+    let entries = ext2::list_path(&vol, path).ok_or(VfsError::NotFound)?;
+    Ok(entries
+        .into_iter()
+        .map(|e| VfsEntry {
+            name: e.name,
+            size: e.size as usize,
+            is_dir: e.is_dir,
+            read_only: true,
+            fs: "ext2",
+        })
+        .collect())
 }
 
 fn list_fat(path: &str) -> Result<Vec<VfsEntry>, VfsError> {
@@ -197,6 +223,21 @@ pub fn read(path: &str) -> Result<Vec<u8>, VfsError> {
                 None => Err(VfsError::Io),
             }
         }
+        Target::File(Mount::Ext2, name) => {
+            let vol = ext2::volume().ok_or(VfsError::NotFound)?;
+            let entry = ext2::find_path(&vol, &name).ok_or(VfsError::NotFound)?;
+            if entry.is_dir {
+                return Err(VfsError::InvalidPath);
+            }
+            let mut buf = vec![0u8; entry.size as usize];
+            match ext2::read_file(&vol, entry.inode, &mut buf) {
+                Some(n) => {
+                    buf.truncate(n);
+                    Ok(buf)
+                }
+                None => Err(VfsError::Io),
+            }
+        }
         _ => Err(VfsError::InvalidPath),
     }
 }
@@ -211,6 +252,7 @@ pub fn write(path: &str, data: &[u8]) -> Result<usize, VfsError> {
             let vol = fat::volume().ok_or(VfsError::NotFound)?;
             fat::write_file_path(&vol, &name, data).map_err(|e| map_fat_error(e))
         }
+        Target::File(Mount::Ext2, _) => Err(VfsError::ReadOnly),
         _ => Err(VfsError::InvalidPath),
     }
 }
@@ -223,6 +265,7 @@ pub fn remove(path: &str) -> Result<(), VfsError> {
             let vol = fat::volume().ok_or(VfsError::NotFound)?;
             fat::delete_path(&vol, &name).map_err(|e| map_fat_error(e))
         }
+        Target::File(Mount::Ext2, _) => Err(VfsError::ReadOnly),
         _ => Err(VfsError::InvalidPath),
     }
 }
@@ -235,6 +278,7 @@ pub fn mkdir(path: &str) -> Result<(), VfsError> {
             fat::mkdir_path(&vol, &name).map_err(|e| map_fat_error(e))
         }
         Target::File(Mount::Ram, _) => Err(VfsError::Unsupported),
+        Target::File(Mount::Ext2, _) => Err(VfsError::ReadOnly),
         _ => Err(VfsError::InvalidPath),
     }
 }
@@ -245,9 +289,10 @@ pub fn self_test() -> bool {
     // 1. Virtual root exposes the two mounts.
     let root_ok = match list("/") {
         Ok(entries) => {
-            entries.len() == 2
+            entries.len() == 3
                 && entries.iter().any(|e| e.name == "ram" && e.is_dir)
                 && entries.iter().any(|e| e.name == "fat" && e.is_dir)
+                && entries.iter().any(|e| e.name == "ext2" && e.is_dir)
         }
         Err(_) => false,
     };
@@ -294,5 +339,22 @@ pub fn self_test() -> bool {
         true
     };
 
-    root_ok && ram_read_ok && ram_rw_ok && bad_paths_ok && fat_ok
+    // 5. ext2 mount (when present, read-only): root listing + nested reads + write rejected.
+    let ext2_ok = if ext2::volume().is_some() {
+        let hello_ok = read("/ext2/HELLO.TXT")
+            .map(|d| d.starts_with(b"Hello from ext2!"))
+            .unwrap_or(false);
+        let nested_ok = read("/ext2/SUB/NOTE.TXT")
+            .map(|d| d.starts_with(b"Nested ext2 note"))
+            .unwrap_or(false);
+        let list_ok = list("/ext2")
+            .map(|es| es.iter().any(|e| e.name == "HELLO.TXT"))
+            .unwrap_or(false);
+        let ro_ok = matches!(write("/ext2/NOPE.TXT", b"x"), Err(VfsError::ReadOnly));
+        hello_ok && nested_ok && list_ok && ro_ok
+    } else {
+        true
+    };
+
+    root_ok && ram_read_ok && ram_rw_ok && bad_paths_ok && fat_ok && ext2_ok
 }

@@ -1,8 +1,8 @@
 # RustOS — خريطة التطوير (Roadmap)
 
-> الحالة الحالية: **v2.14.0** — نواة x86_64 أحادية النواة (Uniprocessor) بـ Ring 3 multi-process،
+> الحالة الحالية: **v2.15.0** — نواة x86_64 أحادية النواة (Uniprocessor) بـ Ring 3 multi-process،
 > إدارة ذاكرة افتراضية/فيزيائية، جدولة استباقية، IPC، RamFS، ELF64، وسجل تدقيق HMAC-SHA256،
-> مع توسيع ديناميكي للـKernel Heap وOOM handler وCrashRecord، ودعم ELF PIE (ET_DYN + ASLR)، تعداد PCI، واكتشاف جداول ACPI، وBARs/Capabilities لأجهزة PCI، ووصول ECAM عبر MCFG، وأول درايفر تخزين AHCI (قراءة أقراص SATA)، وFAT32 قراءة/كتابة فوقه، وطبقة VFS موحّدة، ومجلدات فرعية وحذف في FAT32، وتشغيل HPET وقراءة IOAPIC/LAPIC.
+> مع توسيع ديناميكي للـKernel Heap وOOM handler وCrashRecord، ودعم ELF PIE (ET_DYN + ASLR)، تعداد PCI، واكتشاف جداول ACPI، وBARs/Capabilities لأجهزة PCI، ووصول ECAM عبر MCFG، وأول درايفر تخزين AHCI (قراءة أقراص SATA)، وFAT32 قراءة/كتابة فوقه، وطبقة VFS موحّدة، ومجلدات فرعية وحذف في FAT32، وتشغيل HPET وقراءة IOAPIC/LAPIC، وPartition Manager + Ext2 للقراءة.
 >
 > الرموز: ✅ منفّذ ومغطّى باختبار — 🟡 جزئي/أساس موجود — ⛔ مخطط (لم يبدأ)
 
@@ -42,12 +42,12 @@
 |---|---|---|
 | VFS (Virtual File System) | 🟡 | طبقة VFS مبسطة: جذر افتراضي + mounts (`/ram`, `/fat`) + مسارات متداخلة على FAT + `list/read/write/remove/mkdir` (v2.13.0)؛ المطلوب inodes/dentries/أذونات/روابط رمزية. |
 | FAT32 | ✅ | قراءة/كتابة/حذف + مجلدات فرعية (`.`,`..`، mkdir/rmdir فارغ) عبر مسارات متداخلة (v2.13.0)؛ LFN/أسماء طويلة لاحقاً. |
-| Ext2 | ⛔ | بعد VFS + Block Device. |
+| Ext2 | 🟡 | قراءة فقط عبر VFS على `/ext2`: سوبربلوك، inodes، كتل مباشرة/غير مباشرة، مجلدات متداخلة (v2.15.0)؛ الكتابة/التخصيص لاحقاً. |
 | RamFS محسّن | ✅ | حدود 64 ملف/128 KiB/16 KiB للملف، تحقق أسماء، قراءة zero-copy عبر `with_file`، حماية read-only. |
 | Block Device Driver | 🟡 | قراءة/كتابة قطاعات 512 بايت عبر AHCI polling/DMA (`read_sector_at`/`write_sector_at`)؛ المطلوب تجريد `BlockDevice` + IRQ + VFS. |
 | SATA/AHCI | ✅ | اكتشاف المتحكم، تهيئة المنفذ، IDENTIFY، وقراءة قطاعات DMA (v2.9.0)؛ الكتابة/queued commands لاحقاً. |
 | NVMe Driver | ⛔ | بعد PCIe + queues. |
-| Partition Manager | ⛔ | MBR/GPT parser فوق BlockDevice. |
+| Partition Manager | ✅ | قراءة MBR (4 مدخلات) وGPT (protective MBR + EFI PART + مدخلات 128 بايت) + أمر `parts` (v2.15.0). |
 | File Permissions | ⛔ | مرتبط بـ UID/GID وVFS. |
 | Symbolic Links | ⛔ | في VFS. |
 | File Caching | ⛔ | Page cache فوق BlockDevice. |
@@ -131,7 +131,8 @@
 - ✅ إضافات v2.12.0: طبقة VFS موحّدة (`/`, `/ram`, `/fat`) + أوامر `ls/cat/write/rm/mounts` + اختبار `vfs_ok`.
 - ✅ إضافات v2.13.0: مجلدات فرعية + mkdir/rmdir (فارغ) + حذف ملفات في FAT32 + مسارات VFS متداخلة.
 - ✅ إضافات v2.14.0: HPET (ساعة نانوثانية أحادية الاتجاه) + قراءة IOAPIC/LAPIC + أوامر `hpet`/`ioapic`.
-- ⏭️ التالي: تحويل المؤقت/المقاطعات إلى LAPIC timer + IOAPIC، أو Threads/Signals، أو KPTI، أو Partition Manager + Ext2.
+- ✅ إضافات v2.15.0: Partition Manager (MBR/GPT) + Ext2 للقراءة عبر VFS (`/ext2`) + أوامر `parts`/`ext2ls`/`ext2cat`.
+- ⏭️ التالي: تحويل المؤقت/المقاطعات إلى LAPIC timer + IOAPIC، أو Threads/Signals، أو KPTI، أو Ext2 للكتابة.
 - **معيار القبول**: كل اختبارات `test-*` خضراء + اختبارات جديدة لـ threads/ELF PIE/OOM.
 
 ### Phase 2 — Hardware Foundation

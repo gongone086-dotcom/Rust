@@ -1,6 +1,15 @@
-# RustOS Secure Kernel (x86_64) — v2.14.0
+# RustOS Secure Kernel (x86_64) — v2.15.0
 
 نواة `no_std` مكتوبة بلغة Rust لمعمارية `x86_64`، تم التحقق من بنائها بدون تحذيرات (`RUSTFLAGS="-D warnings"`) وتشغيلها فعليًا على QEMU وGitHub Actions مع 6 حزم اختبار سريعة عبر `isa-debug-exit`.
+
+## جديد `v2.15.0` — Partition Manager (MBR/GPT) + Ext2 للقراءة
+
+1. **`src/partition.rs`**: قراءة MBR (4 مدخلات أساسية: type/start_lba/sectors)، واكتشاف GPT عند وجود Protective MBR (`0xEE`) عبر توقيع `EFI PART` وجدول المدخلات (first/last LBA + الاسم UTF-16). أمر `parts` يعرض الأقسام على كل أقراص AHCI.
+2. **`src/ext2.rs`**: درايفر ext2 للقراءة فقط فوق قسم MBR/GPT — تحقق من السوبربلوك (`0xEF53`)، دعم أحجام كتل 1/2/4 KiB، قراءة inodes وجدول المجموعات، خرائط الكتل (مباشر + غير مباشر مفرد ومزدوج)، وتعداد المجلدات وقراءة الملفات مع مسارات متداخلة.
+3. **تركيب تلقائي + VFS**: `ext2::init` يفحص أقسام كل أقراص AHCI ويركّب أول قسم ext2 صالح على `/ext2` (للقراءة فقط: الكتابة/الحذف تُرجع `ReadOnly`)، وتعمل مسارات VFS مثل `ls /ext2`, `cat /ext2/HELLO.TXT`, `cat /ext2/SUB/NOTE.TXT`.
+4. **أوامر Shell**: `parts`, `ext2ls [path]`, `ext2cat <path>`, وتحديث `mounts`.
+5. **صورة اختبار**: `scripts/make_ext2_image.py` تبني قرصًا 2 MiB فيه MBR (قسم Linux `0x83` عند LBA 2048) وقسم ext2 (1 KiB blocks) يحتوي `HELLO.TXT` و`SUB/NOTE.TXT`.
+6. **تحقق على QEMU q35 بثلاثة أقراص**: `[PART] drive=2 idx=0 scheme=mbr start_lba=2048 sectors=2048 type=0x83` ثم `[EXT2] mounted=true drive=2 part_lba=2048 block_size=1024 blocks=1024 inodes=32 root_entries=2 hello_ok=true nested_ok=true` مع `ext2_ok=true`.
 
 ## جديد `v2.14.0` — HPET (ساعة عالية الدقة) + IOAPIC/LAPIC
 
