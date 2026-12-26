@@ -113,6 +113,9 @@ fn cmd_help() {
     out_line("  parts             - Show MBR/GPT partitions found on AHCI drives");
     out_line("  ext2ls [path]     - List files on the mounted read-only ext2 volume");
     out_line("  ext2cat <path>    - Print a file from ext2 (e.g. ext2cat SUB/NOTE.TXT)");
+    out_line("  ext2write <p> <t> - Create/overwrite an ext2 file (e.g. ext2write NOTE.TXT hi)");
+    out_line("  ext2mkdir <path>  - Create an ext2 directory");
+    out_line("  ext2rm <path>     - Delete an ext2 file or empty directory");
     out_line("  layout [us|ar]    - Show or switch keyboard layout (Right Alt toggles too)");
     out_line("  crash             - Show last recorded crash/exception snapshot");
     out_line("  lspci             - Enumerate PCI/PCIe devices (config mechanism #1)");
@@ -1009,6 +1012,74 @@ fn cmd_ext2cat(path: &str) {
     }
 }
 
+fn cmd_ext2write(arg: &str) {
+    let mut parts = arg.splitn(2, ' ');
+    let name = parts.next().unwrap_or("").trim();
+    let content = parts.next().unwrap_or("");
+    if name.is_empty() || content.is_empty() {
+        out_line("Usage: ext2write <path> <text>");
+        return;
+    }
+    let Some(vol) = ext2::volume() else {
+        out_line("ext2: no volume mounted.");
+        return;
+    };
+    match ext2::write_file_path(&vol, name, content.as_bytes()) {
+        Ok(n) => {
+            println!("ext2: wrote {} bytes to '{}'", n, name);
+            serial_println!("ext2: wrote {} bytes to '{}'", n, name);
+        }
+        Err(e) => {
+            println!("ext2 write failed: {}", e);
+            serial_println!("ext2 write failed: {}", e);
+        }
+    }
+}
+
+fn cmd_ext2mkdir(path: &str) {
+    let path = path.trim().trim_matches('/');
+    if path.is_empty() {
+        out_line("Usage: ext2mkdir <path>");
+        return;
+    }
+    let Some(vol) = ext2::volume() else {
+        out_line("ext2: no volume mounted.");
+        return;
+    };
+    match ext2::mkdir_path(&vol, path) {
+        Ok(()) => {
+            println!("ext2: created directory '{}'", path);
+            serial_println!("ext2: created directory '{}'", path);
+        }
+        Err(e) => {
+            println!("ext2 mkdir failed: {}", e);
+            serial_println!("ext2 mkdir failed: {}", e);
+        }
+    }
+}
+
+fn cmd_ext2rm(path: &str) {
+    let path = path.trim().trim_matches('/');
+    if path.is_empty() {
+        out_line("Usage: ext2rm <path>");
+        return;
+    }
+    let Some(vol) = ext2::volume() else {
+        out_line("ext2: no volume mounted.");
+        return;
+    };
+    match ext2::delete_path(&vol, path) {
+        Ok(()) => {
+            println!("ext2: removed '{}'", path);
+            serial_println!("ext2: removed '{}'", path);
+        }
+        Err(e) => {
+            println!("ext2 rm failed: {}", e);
+            serial_println!("ext2 rm failed: {}", e);
+        }
+    }
+}
+
 fn cmd_mkdir(path: &str) {
     let path = path.trim();
     if path.is_empty() {
@@ -1078,6 +1149,9 @@ pub fn execute_line(line: &str) {
         "parts" => cmd_parts(),
         "ext2ls" => cmd_ext2ls(arg),
         "ext2cat" => cmd_ext2cat(arg),
+        "ext2write" => cmd_ext2write(arg),
+        "ext2mkdir" => cmd_ext2mkdir(arg),
+        "ext2rm" => cmd_ext2rm(arg),
         "spawn" => cmd_spawn(arg),
         "kill" => cmd_kill(arg),
         "reap" => cmd_reap(),

@@ -89,10 +89,12 @@ def build_partition() -> bytes:
     struct.pack_into("<H", gd, 16, 2)          # bg_used_dirs_count
     part[2 * BLOCK : 3 * BLOCK] = gd
 
-    # Block bitmap (block 3): bits 0..12 set
+    # Block bitmap (block 3): with 1 KiB blocks, bit i maps to block (1 + i);
+    # blocks 1..12 are used (block 0 is the boot block outside any block group).
     bb = bytearray(BLOCK)
-    for b in range(used_blocks):
-        bb[b // 8] |= 1 << (b % 8)
+    for b in range(1, used_blocks):
+        bit = b - 1
+        bb[bit // 8] |= 1 << (bit % 8)
     part[3 * BLOCK : 4 * BLOCK] = bb
 
     # Inode bitmap (block 4): inodes 1..5 set

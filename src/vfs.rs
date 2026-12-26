@@ -252,12 +252,15 @@ pub fn write(path: &str, data: &[u8]) -> Result<usize, VfsError> {
             let vol = fat::volume().ok_or(VfsError::NotFound)?;
             fat::write_file_path(&vol, &name, data).map_err(|e| map_fat_error(e))
         }
-        Target::File(Mount::Ext2, _) => Err(VfsError::ReadOnly),
+        Target::File(Mount::Ext2, name) => {
+            let vol = ext2::volume().ok_or(VfsError::NotFound)?;
+            ext2::write_file_path(&vol, &name, data).map_err(|e| map_ext2_error(e))
+        }
         _ => Err(VfsError::InvalidPath),
     }
 }
 
-/// Removes a file (RamFS) or a file/empty directory (FAT32).
+/// Removes a file (RamFS) or a file/empty directory (FAT32 / ext2).
 pub fn remove(path: &str) -> Result<(), VfsError> {
     match resolve(path)? {
         Target::File(Mount::Ram, name) => ramfs::remove(&name).map_err(|e| map_ramfs_error(e)),
@@ -265,12 +268,15 @@ pub fn remove(path: &str) -> Result<(), VfsError> {
             let vol = fat::volume().ok_or(VfsError::NotFound)?;
             fat::delete_path(&vol, &name).map_err(|e| map_fat_error(e))
         }
-        Target::File(Mount::Ext2, _) => Err(VfsError::ReadOnly),
+        Target::File(Mount::Ext2, name) => {
+            let vol = ext2::volume().ok_or(VfsError::NotFound)?;
+            ext2::delete_path(&vol, &name).map_err(|e| map_ext2_error(e))
+        }
         _ => Err(VfsError::InvalidPath),
     }
 }
 
-/// Creates a directory (FAT32 only; RamFS is flat).
+/// Creates a directory (FAT32 / ext2; RamFS is flat).
 pub fn mkdir(path: &str) -> Result<(), VfsError> {
     match resolve(path)? {
         Target::File(Mount::Fat, name) => {
@@ -278,8 +284,29 @@ pub fn mkdir(path: &str) -> Result<(), VfsError> {
             fat::mkdir_path(&vol, &name).map_err(|e| map_fat_error(e))
         }
         Target::File(Mount::Ram, _) => Err(VfsError::Unsupported),
-        Target::File(Mount::Ext2, _) => Err(VfsError::ReadOnly),
+        Target::File(Mount::Ext2, name) => {
+            let vol = ext2::volume().ok_or(VfsError::NotFound)?;
+            ext2::mkdir_path(&vol, &name).map_err(|e| map_ext2_error(e))
+        }
         _ => Err(VfsError::InvalidPath),
+    }
+}
+
+fn map_ext2_error(err: &'static str) -> VfsError {
+    if err.contains("not found") {
+        VfsError::NotFound
+    } else if err.contains("exists") {
+        VfsError::Unsupported
+    } else if err.contains("not empty") {
+        VfsError::DirectoryFull
+    } else if err.contains("name") || err.contains("path") {
+        VfsError::InvalidName
+    } else if err.contains("no free") || err.contains("too large") {
+        VfsError::NoSpace
+    } else if err.contains("directory") {
+        VfsError::InvalidPath
+    } else {
+        VfsError::Io
     }
 }
 
@@ -350,8 +377,12 @@ pub fn self_test() -> bool {
         let list_ok = list("/ext2")
             .map(|es| es.iter().any(|e| e.name == "HELLO.TXT"))
             .unwrap_or(false);
-        let ro_ok = matches!(write("/ext2/NOPE.TXT", b"x"), Err(VfsError::ReadOnly));
-        hello_ok && nested_ok && list_ok && ro_ok
+        let probe = b"VFS wrote this through /ext2\n";
+        let rw_ok = write("/ext2/VFS.TXT", probe).is_ok()
+            && read("/ext2/VFS.TXT").map(|d| d == probe).unwrap_or(false)
+            && remove("/ext2/VFS.TXT").is_ok()
+            && matches!(read("/ext2/VFS.TXT"), Err(VfsError::NotFound));
+        hello_ok && nested_ok && list_ok && rw_ok
     } else {
         true
     };

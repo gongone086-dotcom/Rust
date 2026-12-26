@@ -1,6 +1,15 @@
-# RustOS Secure Kernel (x86_64) — v2.15.0
+# RustOS Secure Kernel (x86_64) — v2.16.0
 
-نواة `no_std` مكتوبة بلغة Rust لمعمارية `x86_64`، تم التحقق من بنائها بدون تحذيرات (`RUSTFLAGS="-D warnings"`) وتشغيلها فعليًا على QEMU وGitHub Actions مع 6 حزم اختبار سريعة عبر `isa-debug-exit`.
+نواة `no_std` مكتوبة بلغة Rust لمعمارية `x86_64`، تم التحقق من بنائها دون تحذيرات (`RUSTFLAGS="-D warnings"`) وتشغيلها فعليًا على QEMU وGitHub Actions مع 6 حزم اختبار سريعة عبر `isa-debug-exit`.
+
+## جديد `v2.16.0` — Ext2 للكتابة (إنشاء/استبدال/حذف + مجلدات)
+
+1. **إدارة كتل وinodes في `src/ext2.rs`**: قراءة/تحديث bitmaps الكتل والـinodes، تخصيص/تحرير الكتل والـinodes مع تحديث عدّادات السوبربلوك ومجموعة الوصف (free blocks/inodes)، وكتابة الـinodes والكتل عبر AHCI.
+2. **عمليات ملفات**: `write_file_path` (إنشاء/استبدال مع دعم حتى 12 كتلة مباشرة + كتلة غير مباشرة مفردة، وتحرير الكتل القديمة عند الاستبدال)، `mkdir_path` (مدخلات `.`/`..`)، و`delete_path` (حذف ملف أو مجلد فارغ فقط، مع دمج مدخل الحذف في الدليل).
+3. **VFS**: الكتابة/الحذف/الإنشاء على `/ext2` مفعّلة الآن (مثل `write /ext2/N.TXT hi`, `mkdir /ext2/DOCS`, `rm /ext2/N.TXT`)، مع تحديث اختبار `vfs_ok` ليشمل round-trip على `/ext2`.
+4. **أوامر Shell جديدة**: `ext2write <path> <text>`, `ext2mkdir <path>`, `ext2rm <path>`.
+5. **اختبار تلقائي عند الإقلاع**: كتابة/قراءة `KWRITE.TXT`، ثم `mkdir KDIR` → كتابة `KDIR/A.TXT` → قراءة → حذف الملف → حذف المجلد؛ النتائج `write_ok=true dir_ops=true` ضمن `ext2_ok`.
+6. **تحقق من الجهاز المضيف**: بعد QEMU q35، صورة `ext2.img` احتوت `KWRITE.TXT` (inode 11، الكتلة 13، الحجم 24، المحتوى `Written by RustOS ext2!\n`)، وعدّادات السوبربلوك/الوصف تطابق الـbitmaps (1010 كتلة حرة، 26 inode حر).
 
 ## جديد `v2.15.0` — Partition Manager (MBR/GPT) + Ext2 للقراءة
 
