@@ -14,6 +14,8 @@ pub const SYS_IPC_CREATE: u64 = 10;
 pub const SYS_MUNMAP: u64 = 11;
 pub const SYS_CLONE: u64 = 12;
 pub const SYS_KILL: u64 = 13;
+pub const SYS_FUTEX: u64 = 14;
+pub const SYS_WAITPID: u64 = 15;
 
 pub const MAX_WRITE_LEN: usize = 256;
 pub const MAX_READ_LEN: usize = 256;
@@ -27,6 +29,7 @@ pub enum SyscallError {
     PermissionDenied = -4,
     IoError = -5,
     OutOfMemory = -6,
+    Again = -7,
 }
 
 /// C ABI entry point invoked by both `int 0x80` (`interrupts.rs`) and fast `syscall` (`syscall_msr.rs`).
@@ -62,6 +65,8 @@ pub fn dispatch(number: u64, arg1: u64, arg2: u64, arg3: u64) -> Result<u64, Sys
             | SYS_MUNMAP
             | SYS_CLONE
             | SYS_KILL
+            | SYS_FUTEX
+            | SYS_WAITPID
     ) {
         security_log::record(
             security_log::Severity::Warning,
@@ -186,6 +191,44 @@ pub fn dispatch(number: u64, arg1: u64, arg2: u64, arg3: u64) -> Result<u64, Sys
                 Err(_) => Err(SyscallError::OutOfMemory),
             }
         }
+        SYS_FUTEX => {
+            // SYS_FUTEX(addr, op, val): op 0 = WAIT(addr, expected), op 1 = WAKE(addr, count)
+            let addr = arg1;
+            let op = arg2;
+            let val = arg3;
+            let mut word = [0u8; 4];
+            if memory::copy_from_user(addr, &mut word).is_err() {
+                return Err(SyscallError::InvalidAddress);
+            }
+            let current = u32::from_le_bytes(word);
+            match op {
+                0 => {
+                    if current != val as u32 {
+                        return Err(SyscallError::Again);
+                    }
+                    if !process::futex_block(addr) {
+                        return Err(SyscallError::PermissionDenied);
+                    }
+                    process::yield_now();
+                    Ok(0)
+                }
+                1 => {
+                    let count = (val as usize).min(1024) as u32;
+                    Ok(process::futex_wake(addr, count) as u64)
+                }
+                _ => Err(SyscallError::InvalidLength),
+            }
+        }
+        SYS_WAITPID => {
+            let pid = arg1 as u32;
+            if pid == 0 {
+                return Err(SyscallError::InvalidLength);
+            }
+            match process::wait_pid(process::ProcessId(pid)) {
+                Ok(code) => Ok(code as u64),
+                Err(_) => Err(SyscallError::IoError),
+            }
+        }
         SYS_KILL => {
             // SYS_KILL(pid, sig): send signal `sig` (1..=31) to process `pid`.
             let target = arg1 as u32;
@@ -221,9 +264,13 @@ pub fn dispatch(number: u64, arg1: u64, arg2: u64, arg3: u64) -> Result<u64, Sys
             if memory::translate_addr(VirtAddr::new(entry & !0xFFF)).is_none() {
                 return Err(SyscallError::InvalidAddress);
             }
-            process::spawn_thread(entry, stack_top)
-                .map(|pid| pid.0 as u64)
-                .map_err(|_| SyscallError::OutOfMemory)
+            match process::spawn_thread(entry, stack_top) {
+                Ok(pid) => Ok(pid.0 as u64),
+                Err(e) => {
+                    serial::_print_panic(format_args!("[CLONE] spawn_thread failed: {}\n", e));
+                    Err(SyscallError::OutOfMemory)
+                }
+            }
         }
         SYS_MUNMAP => process::current_munmap(arg1, arg2 as usize)
             .map(|n| n as u64)

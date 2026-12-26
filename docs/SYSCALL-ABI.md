@@ -1,4 +1,4 @@
-# RustOS Syscall ABI (v2.21.0)
+# RustOS Syscall ABI (v2.22.0)
 
 ## Calling convention
 Two entry points share the same dispatcher (`src/syscall.rs`):
@@ -23,6 +23,7 @@ Two entry points share the same dispatcher (`src/syscall.rs`):
 | -4 | `PermissionDenied` | Capability allowlist denial, W^X violation, or IPC channel ownership violation |
 | -5 | `IoError` | IPC channel inactive/full/invalid |
 | -6 | `OutOfMemory` | Frame/heap/arena exhaustion |
+| -7 | `Again` | `SYS_FUTEX` WAIT value mismatch (retry) |
 
 ## Per-process capabilities (`SyscallCaps` bitmask, bit = syscall number)
 `CAPS_STANDARD_USER` = all syscalls below. `CAPS_SANDBOX_USER` = `WRITE | GETPID | EXIT` only.
@@ -44,6 +45,8 @@ The kernel shell (PID 0) runs with `CAPS_ALL`. Denied calls are recorded in the 
 | 11 | `SYS_MUNMAP` | addr, len, – | pages unmapped | `CAP_MUNMAP` |
 | 12 | `SYS_CLONE` | entry, stack_top, – | new thread PID | `CAP_CLONE` |
 | 13 | `SYS_KILL` | pid, sig, – | 0 (or terminates caller) | `CAP_KILL` |
+| 14 | `SYS_FUTEX` | addr, op, val | 0 / woken count / -7 Again | `CAP_FUTEX` |
+| 15 | `SYS_WAITPID` | pid, –, – | exit code of terminated target | `CAP_WAITPID` |
 
 ### Semantics
 - **Pointer validation:** every user buffer is validated page-by-page (`PRESENT|USER_ACCESSIBLE`,
@@ -70,6 +73,11 @@ The kernel shell (PID 0) runs with `CAPS_ALL`. Denied calls are recorded in the 
   default actions: terminate the target with exit code `128 + sig` (SIGCHLD=17 is ignored);
   self-signals with a terminating action switch away immediately. The signal bit is also
   latched in `pending_signals` for future custom-handler delivery.
+- **`SYS_FUTEX`:** `op=0` WAIT compares the user `u32` at `addr` with `val`; mismatch returns
+  `-7 (Again)`, otherwise the calling thread becomes `Blocked` on the futex word and yields.
+  `op=1` WAKE marks up to `val` blocked waiters on `addr` as `Ready` and returns the count.
+- **`SYS_WAITPID`:** yields until process/thread `pid` is `Terminated`, then returns its exit
+  code (used for thread join before the target is reaped).
 - **PIE/ELF:** `ET_EXEC` loads at link addresses; `ET_DYN` loads at a randomized page-aligned
   base in `0x4110_0000..0x41C0_0000` (ChaCha20 DRBG). Entry must be inside a file-backed
   executable `PT_LOAD`; overlapping segments sharing a page are merged with strict W^X.

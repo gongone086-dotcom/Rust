@@ -1,6 +1,14 @@
-# RustOS Secure Kernel (x86_64) — v2.21.0
+# RustOS Secure Kernel (x86_64) — v2.22.0
 
 نواة `no_std` مكتوبة بلغة Rust لمعمارية `x86_64`، تم التحقق من بنائها دون تحذيرات (`RUSTFLAGS="-D warnings"`) وتشغيلها فعليًا على QEMU وGitHub Actions مع 6 حزم اختبار سريعة عبر `isa-debug-exit`.
+
+## جديد `v2.22.0` — Futex (حجب/إيقاظ) + Waitpid (Thread Join)
+
+1. **`SYS_FUTEX` (14)**: `op=0` WAIT يتحقق من قيمة `u32` في ذاكرة المستخدم (عدم تطابق ⇒ `-7 Again`)، وإلا يحوّل الـThread إلى `Blocked` ويسجّله في جدول منتظِرين (16 خانة) ثم `yield`؛ `op=1` WAKE يوقظ حتى `val` منتظِر على نفس العنوان ويعيد العدد. `CAP_FUTEX` ضمن `CAPS_STANDARD_USER`.
+2. **`SYS_WAITPID` (15)**: ينتظر (بـ`yield` متكرر) حتى يصبح الهدف `Terminated` ثم يعيد كود خروجه — يُستخدم لـThread Join قبل الـreap. `CAP_WAITPID` ضمن `CAPS_STANDARD_USER`.
+3. **إصلاح إعادة التدوير**: `reap_terminated` بقى يستعيد عمليات النواة (بدون `address_space`) رغم مشاركتها لنفس `CR3`، و`MAX_PROCESSES` ارتفع إلى 20 لدعم المزيد من العمليات/الـThreads المتزامنة.
+4. **`futex.elf`**: الـleader يعمل `SYS_CLONE` ثم ينتظر على كلمة futex حتى يوقظه الـThread، يطبع `FUTEX_OK`، ثم `SYS_WAITPID` للـjoin ويطبع `JOIN_OK`؛ النتيجة في `test-ring3`: `spawned=14 reaped_now=16 total_reaped=17` مع `THREAD_OK`, `SIGNAL_SELF`, `FUTEX_OK`, `JOIN_OK`.
+5. **CI**: خطوة Ring 3 تتحقق من `FUTEX_OK` و`JOIN_OK` و`total_reaped=17`؛ و`scripts/build_initrd.py` بقى يولّد `futex.elf`.
 
 ## جديد `v2.21.0` — Signals أساسية (SYS_KILL)
 

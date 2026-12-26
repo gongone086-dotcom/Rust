@@ -6,7 +6,7 @@ use x86_64::instructions::interrupts;
 use x86_64::VirtAddr;
 
 /// Maximum concurrent processes in the scheduler table.
-pub const MAX_PROCESSES: usize = 16;
+pub const MAX_PROCESSES: usize = 20;
 
 /// Timer ticks per round-robin preemptive quantum.
 pub const TIME_SLICE_TICKS: u64 = 5;
@@ -25,6 +25,8 @@ pub const CAP_IPC_CREATE: u64 = 1 << 10;
 pub const CAP_MUNMAP: u64 = 1 << 11;
 pub const CAP_CLONE: u64 = 1 << 12;
 pub const CAP_KILL: u64 = 1 << 13;
+pub const CAP_FUTEX: u64 = 1 << 14;
+pub const CAP_WAITPID: u64 = 1 << 15;
 
 pub const CAPS_ALL: u64 = u64::MAX;
 pub const CAPS_STANDARD_USER: u64 = CAP_WRITE
@@ -39,12 +41,22 @@ pub const CAPS_STANDARD_USER: u64 = CAP_WRITE
     | CAP_IPC_CREATE
     | CAP_MUNMAP
     | CAP_CLONE
-    | CAP_KILL;
+    | CAP_KILL
+    | CAP_FUTEX
+    | CAP_WAITPID;
 /// Restricted sandbox profile (deliberately denies mmap/brk/ipc/read).
 pub const CAPS_SANDBOX_USER: u64 = CAP_WRITE | CAP_GETPID | CAP_EXIT;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProcessId(pub u32);
+
+#[derive(Clone, Copy)]
+struct FutexWaiter {
+    addr: u64,
+    pid: ProcessId,
+}
+
+static FUTEX_WAITERS: Mutex<[Option<FutexWaiter>; 16]> = Mutex::new([None; 16]);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(dead_code)]
@@ -336,6 +348,87 @@ impl Scheduler {
         Ok(pid)
     }
 
+    /// Blocks the current thread on futex word at `addr` (state -> Blocked) and registers
+    /// it in the waiter table. Returns false for the kernel bootstrap context (PID 0).
+    pub fn block_current_futex(&mut self, addr: u64) -> bool {
+        let Some(idx) = self.current_index else {
+            return false;
+        };
+        let (pid, is_bootstrap) = match self.processes[idx].as_ref() {
+            Some(p) => (p.pid, p.pid.0 == 0),
+            None => return false,
+        };
+        if is_bootstrap {
+            return false;
+        }
+        let mut table = FUTEX_WAITERS.lock();
+        let mut slot = None;
+        for (i, entry) in table.iter().enumerate() {
+            if entry.is_none() {
+                slot = Some(i);
+                break;
+            }
+        }
+        let Some(i) = slot else {
+            return false;
+        };
+        table[i] = Some(FutexWaiter { addr, pid });
+        drop(table);
+        if let Some(pcb) = self.processes[idx].as_mut() {
+            pcb.state = ProcessState::Blocked;
+        }
+        self.need_reschedule = true;
+        true
+    }
+
+    /// Wakes up to `count` blocked threads waiting on futex word `addr`.
+    pub fn wake_futex(&mut self, addr: u64, count: u32) -> usize {
+        let mut woken = 0usize;
+        let mut table = FUTEX_WAITERS.lock();
+        for entry in table.iter_mut() {
+            if woken >= count as usize {
+                break;
+            }
+            let Some(w) = *entry else {
+                continue;
+            };
+            if w.addr != addr {
+                continue;
+            }
+            for pcb_entry in self.processes.iter_mut() {
+                if let Some(pcb) = pcb_entry {
+                    if pcb.pid == w.pid && pcb.state == ProcessState::Blocked {
+                        pcb.state = ProcessState::Ready;
+                        woken += 1;
+                        break;
+                    }
+                }
+            }
+            *entry = None;
+        }
+        if woken > 0 {
+            self.need_reschedule = true;
+        }
+        woken
+    }
+
+    /// Returns `Some(Some(exit_code))` when `pid` is terminated, `Some(None)` while alive,
+    /// or `None` when no such process exists.
+    pub fn process_exit_status(&self, pid: ProcessId) -> Option<Option<i64>> {
+        for entry in self.processes.iter() {
+            if let Some(pcb) = entry {
+                if pcb.pid == pid {
+                    return Some(if pcb.state == ProcessState::Terminated {
+                        Some(pcb.exit_code)
+                    } else {
+                        None
+                    });
+                }
+            }
+        }
+        None
+    }
+
     /// Delivers signal `sig` (1..=31) to process `pid`. Default actions: terminate with exit
     /// code `128 + sig` (SIGCHLD=17 is ignored). Returns `Ok(true)` if the target was
     /// terminated, `Ok(false)` if the signal was queued without immediate termination.
@@ -429,7 +522,10 @@ impl Scheduler {
                 continue;
             }
             let can_reap = match self.processes[idx].as_ref() {
-                Some(p) if p.state == ProcessState::Terminated && p.cr3_phys != active_cr3 => {
+                Some(p)
+                    if p.state == ProcessState::Terminated
+                        && (p.cr3_phys != active_cr3 || p.address_space.is_none()) =>
+                {
                     if p.address_space.is_some() {
                         // Defer reaping an address-space owner while any thread sharing it is
                         // still runnable.
@@ -639,6 +735,27 @@ pub fn spawn_user_elf(
 
 pub fn spawn_thread(entry: u64, stack_top: u64) -> Result<ProcessId, &'static str> {
     interrupts::without_interrupts(|| SCHEDULER.lock().spawn_thread(entry, stack_top))
+}
+
+pub fn futex_block(addr: u64) -> bool {
+    interrupts::without_interrupts(|| SCHEDULER.lock().block_current_futex(addr))
+}
+
+pub fn futex_wake(addr: u64, count: u32) -> usize {
+    interrupts::without_interrupts(|| SCHEDULER.lock().wake_futex(addr, count))
+}
+
+/// Waits until process/thread `pid` terminates and returns its exit code (yields while the
+/// target is still alive). Used by `SYS_WAITPID` for thread join.
+pub fn wait_pid(pid: ProcessId) -> Result<i64, &'static str> {
+    loop {
+        let status = interrupts::without_interrupts(|| SCHEDULER.lock().process_exit_status(pid));
+        match status {
+            Some(Some(code)) => return Ok(code),
+            Some(None) => yield_now(),
+            None => return Err("process not found"),
+        }
+    }
 }
 
 pub fn send_signal(pid: ProcessId, sig: u64) -> Result<bool, &'static str> {

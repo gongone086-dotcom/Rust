@@ -1,8 +1,8 @@
 # RustOS — خريطة التطوير (Roadmap)
 
-> الحالة الحالية: **v2.21.0** — نواة x86_64 أحادية النواة (Uniprocessor) بـ Ring 3 multi-process،
+> الحالة الحالية: **v2.22.0** — نواة x86_64 أحادية النواة (Uniprocessor) بـ Ring 3 multi-process،
 > إدارة ذاكرة افتراضية/فيزيائية، جدولة استباقية، IPC، RamFS، ELF64، وسجل تدقيق HMAC-SHA256،
-> مع توسيع ديناميكي للـKernel Heap وOOM handler وCrashRecord، ودعم ELF PIE (ET_DYN + ASLR)، تعداد PCI، واكتشاف جداول ACPI، وBARs/Capabilities لأجهزة PCI، ووصول ECAM عبر MCFG، وأول درايفر تخزين AHCI (قراءة أقراص SATA)، وFAT32 قراءة/كتابة فوقه، وطبقة VFS موحّدة، ومجلدات فرعية وحذف في FAT32، وتشغيل HPET وقراءة IOAPIC/LAPIC، وPartition Manager + Ext2 قراءة/كتابة، وإدارة طاقة ACPI (shutdown/reboot)، ودعم LFN وBlock Cache، وThreads أساسية عبر `SYS_CLONE`، وإنشاء أسماء FAT32 الطويلة، وSignals أساسية.
+> مع توسيع ديناميكي للـKernel Heap وOOM handler وCrashRecord، ودعم ELF PIE (ET_DYN + ASLR)، تعداد PCI، واكتشاف جداول ACPI، وBARs/Capabilities لأجهزة PCI، ووصول ECAM عبر MCFG، وأول درايفر تخزين AHCI (قراءة أقراص SATA)، وFAT32 قراءة/كتابة فوقه، وطبقة VFS موحّدة، ومجلدات فرعية وحذف في FAT32، وتشغيل HPET وقراءة IOAPIC/LAPIC، وPartition Manager + Ext2 قراءة/كتابة، وإدارة طاقة ACPI (shutdown/reboot)، ودعم LFN وBlock Cache، وThreads أساسية عبر `SYS_CLONE`، وإنشاء أسماء FAT32 الطويلة، وSignals أساسية، وFutex/Waitpid للـThreads.
 >
 > الرموز: ✅ منفّذ ومغطّى باختبار — 🟡 جزئي/أساس موجود — ⛔ مخطط (لم يبدأ)
 
@@ -14,7 +14,7 @@
 |---|---|---|
 | SMP Support | ⛔ | النواة أحادية المعالج حالياً (PIC 8259 + PIT). المطلوب: APIC/IOAPIC + SIPI + per-CPU GS/`swapgs` + spinlocks مع تعطيل المقاطعات + TLB shootdown. |
 | Preemptive Scheduler | ✅ | جدولة Round-Robin استباقية عبر مؤقت PIT (`TIME_SLICE_TICKS = 5`) مع تبديل CR3/TSS.RSP0/SYSCALL stack. |
-| Thread Management | 🟡 | Threads أساسية (v2.19.0): `SYS_CLONE(entry, stack_top)` تشترك في `UserAddressSpace`/CR3 مع owner_slot ومكدس خاص، وإنهاء/إعادة تدوير آمنة؛ المطلوب futex/join/TLS. |
+| Thread Management | 🟡 | Threads (v2.19.0) + futex wait/wake + join عبر `SYS_WAITPID` (v2.22.0)؛ المطلوب TLS وdetach/إدارة مكدسات ديناميكية. |
 | Virtual Memory Manager | ✅ | Page tables لكل عملية (`CR3` خاص + `PDPT[1]` معزول)، VMA registry لـ `mmap/munmap`، W^X، guard pages، SMEP/SMAP/UMIP، NX. |
 | Physical Memory Manager | ✅ | Bitmap frames (حتى 512 MiB) مع حماية double-free، إحصاءات دقيقة، وإعادة كل الإطارات عند `reap`. |
 | Kernel Heap Expansion | ✅ | Heap ابتدائي 2 MiB ينمو تلقائياً بكتل 256 KiB حتى 16 MiB عند OOM (`grow_kernel_heap` + `extend_region`) مع rollback ودمج كتل، ومُختبر بـ`self_test_heap_growth`. |
@@ -27,7 +27,7 @@
 |---|---|---|
 | Process Lifecycle كامل | ✅ | `spawn_kernel/spawn_user_elf → Ready/Running → Terminated → reap` مع استرجاع كل الإطارات (بما فيها Kernel Stack). |
 | إنشاء وحذف العمليات | ✅ | `SYS_EXIT` + `kill` + `reap_terminated`. |
-| Threads وSynchronization | 🟡 | Threads مشتركة في الذاكرة + تزامن عبر atomics/yield (v2.19.0)؛ المطلوب futex/join/TLS وspinlocks للنواة. |
+| Threads وSynchronization | 🟡 | Threads + futex blocking wait/wake + waitpid join (v2.19.0–v2.22.0)؛ المطلوب TLS وspinlocks للنواة (SMP). |
 | User/Kernel Mode Isolation | ✅ | GDT/TSS/Ring 3 + `iretq` trampoline + CR3 منفصل + اختبارات `iso_a/iso_b` وعزل الأخطاء. |
 | Signals | 🟡 | `SYS_KILL` + pending bitmask + إجراءات افتراضية (terminate 128+sig، تجاهل SIGCHLD) (v2.21.0)؛ المطلوب signal handlers في user-space + signal mask + sigreturn. |
 | System Calls ABI مستقر | ✅ | 11 syscall عبر `int 0x80` و`SYSCALL/SYSRET` مع capability allowlist وأكواد أخطاء موحدة، موثّقة بالكامل في `docs/SYSCALL-ABI.md` (v2.17.0). |
@@ -138,7 +138,8 @@
 - ✅ إضافات v2.19.0: Threads عبر `SYS_CLONE` (ذاكرة مشتركة + مكدس خاص + جدولة/إعادة تدوير آمنة) + `thread.elf`.
 - ✅ إضافات v2.20.0: إنشاء أسماء FAT32 الطويلة (LFN write + short alias فريد + استبدال) + `lfn_write_ok`.
 - ✅ إضافات v2.21.0: Signals أساسية — `SYS_KILL` + إجراءات افتراضية + `signal.elf` + `CAP_KILL`.
-- ⏭️ التالي: تحويل المؤقت/المقاطعات إلى LAPIC timer + IOAPIC، أو KPTI، أو futex/join، أو signal handlers.
+- ✅ إضافات v2.22.0: Futex (WAIT/Wake مع جدول منتظِرين) + `SYS_WAITPID` (join) + `futex.elf` + إعادة تدوير عمليات النواة + `MAX_PROCESSES=20`.
+- ⏭️ التالي: تحويل المؤقت/المقاطعات إلى LAPIC timer + IOAPIC، أو KPTI، أو signal handlers، أو TLS.
 - **معيار القبول**: كل اختبارات `test-*` خضراء + اختبارات جديدة لـ threads/ELF PIE/OOM.
 
 ### Phase 2 — Hardware Foundation
