@@ -61,7 +61,7 @@ jobs:
             > ci-artifacts/serial-boot.log 2>&1 || status=$?
           cat ci-artifacts/serial-boot.log
           test "$status" -eq 33
-          grep -Fq "[RustOS v2.4.0] Boot OK" ci-artifacts/serial-boot.log
+          grep -Fq "[RustOS v2.5.0] Boot OK" ci-artifacts/serial-boot.log
           grep -Fq "mem_ok=true" ci-artifacts/serial-boot.log
           grep -Fq "heap_ok=true" ci-artifacts/serial-boot.log
           grep -Fq "ramfs_ok=true" ci-artifacts/serial-boot.log
@@ -76,6 +76,7 @@ jobs:
           grep -Fq "hmac_ok=true" ci-artifacts/serial-boot.log
           grep -Fq "msr_ok=true" ci-artifacts/serial-boot.log
           grep -Fq "hardening_ok=true" ci-artifacts/serial-boot.log
+          grep -Fq "pci_ok=true" ci-artifacts/serial-boot.log
           grep -Fq "[CONTEXT] demo_worker woke from HLT via timer interrupt" ci-artifacts/serial-boot.log
 
       - name: Build & run Ring 3 multi-process ELF64 suite (isa-debug-exit)
@@ -103,7 +104,8 @@ jobs:
           grep -Fq "IPC_PING_FROM_RING3" ci-artifacts/serial-ring3.log
           grep -Fq "SANDBOX CAP_DENY OK" ci-artifacts/serial-ring3.log
           grep -Fq "kernel alive" ci-artifacts/serial-ring3.log
-          grep -Fq "total_reaped=10" ci-artifacts/serial-ring3.log
+          grep -Fq "PIE_OK" ci-artifacts/serial-ring3.log
+          grep -Fq "total_reaped=11" ci-artifacts/serial-ring3.log
 
       - name: Build & run read-only page fault test (isa-debug-exit)
         shell: bash

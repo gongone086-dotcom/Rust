@@ -1,8 +1,8 @@
 # RustOS — خريطة التطوير (Roadmap)
 
-> الحالة الحالية: **v2.4.0** — نواة x86_64 أحادية النواة (Uniprocessor) بـ Ring 3 multi-process،
+> الحالة الحالية: **v2.5.0** — نواة x86_64 أحادية النواة (Uniprocessor) بـ Ring 3 multi-process،
 > إدارة ذاكرة افتراضية/فيزيائية، جدولة استباقية، IPC، RamFS، ELF64، وسجل تدقيق HMAC-SHA256،
-> مع توسيع ديناميكي للـKernel Heap وOOM handler وCrashRecord.
+> مع توسيع ديناميكي للـKernel Heap وOOM handler وCrashRecord، ودعم ELF PIE (ET_DYN + ASLR) وبداية تعداد PCI.
 >
 > الرموز: ✅ منفّذ ومغطّى باختبار — 🟡 جزئي/أساس موجود — ⛔ مخطط (لم يبدأ)
 
@@ -31,7 +31,7 @@
 | User/Kernel Mode Isolation | ✅ | GDT/TSS/Ring 3 + `iretq` trampoline + CR3 منفصل + اختبارات `iso_a/iso_b` وعزل الأخطاء. |
 | Signals | ⛔ | المطلوب: `SYS_KILL`/signal mask + تسليم عند العودة لـ Ring 3. |
 | System Calls ABI مستقر | 🟡 | 11 syscall عبر `int 0x80` و`SYSCALL/SYSRET` مع capability allowlist؛ المطلوب توثيق ABI + إرجاع `errno` موحد. |
-| Dynamic Linking | ⛔ | حالياً `ET_EXEC` ثابت فقط؛ المطلوب `ET_DYN` (PIE) + loader لـ `.so`. |
+| Dynamic Linking | 🟡 | `ET_DYN` (PIE) مدعوم الآن مع قاعدة تحميل عشوائية (v2.5.0)؛ المطلوب `.so` + PLT/GOT + dynamic loader. |
 | ELF64 Loader متكامل | ✅ | تحقق كامل من الترويسة، نقطة الدخول داخل مقطع تنفيذي، `p_align`، دمج صلاحيات الصفحات المشتركة مع رفض `W+X`. |
 | Process Permissions | 🟡 | `SyscallCaps` bitmask لكل عملية + ملكية قنوات IPC؛ المطلوب UID/GID وصلاحيات ملفات. |
 | Background Processes | 🟡 | العمليات تُجدول في الخلفية مع الـShell؛ المطلوب daemons + جلسات/مجموعات. |
@@ -57,7 +57,7 @@
 
 | التعريف | الحالة | ملاحظات |
 |---|---|---|
-| PCIe | ⛔ | أولوية أولى في Phase 2: مسح ECAM + BARs + MSI/MSI-X. |
+| PCIe | 🟡 | تعداد PCI عبر آلية #1 (`0xCF8/0xCFC`) + أمر `lspci` (v2.5.0)؛ المطلوب ECAM (MCFG من ACPI) + BARs + MSI/MSI-X. |
 | ACPI | ⛔ | جداول RSDP/RMADT/MADT، إدارة الطاقة والإطفاء. |
 | USB / xHCI | ⛔ | يحتاج PCIe + مؤقت عالي الدقة. |
 | USB HID | ⛔ | ماوس/كيبورد فوق xHCI. |
@@ -121,7 +121,8 @@
 ### Phase 1 — Kernel Stabilization (الأولوية الحالية)
 - ✅ إصلاحات المراجعة الأمنية في v2.3.0: MMAP/VMA، ELF، IPC، Kernel Heap، RamFS، CSPRNG، Kernel Stack leaks، Keyboard/Shell.
 - ✅ إضافات v2.4.0: Kernel Heap Expansion (ديناميكي) + OOM/`alloc_error_handler` + `CrashRecord`.
-- ⏭️ التالي: KPTI + Threads + Signals + ABI موثق + `ET_DYN`/PIE.
+- ✅ إضافات v2.5.0: ELF PIE (`ET_DYN` + ASLR base) + تعداد PCI وأمر `lspci`.
+- ⏭️ التالي: KPTI + Threads + Signals + ABI موثق + `.so` dynamic linker.
 - **معيار القبول**: كل اختبارات `test-*` خضراء + اختبارات جديدة لـ threads/ELF PIE/OOM.
 
 ### Phase 2 — Hardware Foundation
@@ -151,5 +152,5 @@
 1. ~~**Kernel Heap Expansion**~~ ✅ (v2.4.0): `allocator::extend_region()` + `memory::grow_kernel_heap()` تلقائياً عند OOM حتى 16 MiB.
 2. ~~**CrashRecord**~~ ✅ (v2.4.0): `CrashInfo` عند `#PF/#GP/panic/OOM` و`crash` shell command.
 3. **Threads (أساس)**: `ProcessControlBlock` يدعم `is_thread` + refcount لـ `UserAddressSpace` + `SYS_CLONE` مبسط.
-4. **ELF PIE (ET_DYN)**: تحميل بقاعدة عشوائية من DRBG + اختبار `pie.elf`.
-5. **PCIe enumeration**: مسح ECAM على QEMU وطباعة الأجهزة في `lspci` shell command.
+4. ~~**ELF PIE (ET_DYN)**~~ ✅ (v2.5.0): تحميل بقاعدة عشوائية من DRBG + برنامج `pie.elf` يعمل فعلياً.
+5. ~~**PCIe enumeration**~~ 🟡 (v2.5.0): تعداد PCI عبر mechanism #1 + `lspci` (ECAM لاحقاً).

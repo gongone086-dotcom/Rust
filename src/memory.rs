@@ -50,6 +50,9 @@ pub const USER_HEAP_BASE: u64 = 0x0000_4020_0000;
 pub const USER_HEAP_LIMIT: u64 = 0x0000_4040_0000;
 pub const USER_MMAP_BASE: u64 = 0x0000_4050_0000;
 pub const USER_MMAP_LIMIT: u64 = 0x0000_4100_0000;
+/// Arena used for position-independent executables (`ET_DYN`) with a randomized load base.
+pub const USER_PIE_BASE: u64 = 0x0000_4110_0000;
+pub const USER_PIE_LIMIT: u64 = 0x0000_41C0_0000;
 pub const USER_PROC_STACK_TOP_BASE: u64 = 0x0000_41FF_0000;
 pub const USER_PROC_STACK_PAGES: usize = 4; // 16 KiB user stack per process
 

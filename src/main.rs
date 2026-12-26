@@ -31,6 +31,7 @@ mod interrupts;
 mod ipc;
 mod keyboard;
 mod memory;
+mod pci;
 mod process;
 #[cfg(any(
     feature = "test-boot",
@@ -87,7 +88,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     vga_buffer::clear_screen();
     vga_buffer::set_color(vga_buffer::Color::LightCyan, vga_buffer::Color::Black);
     println!("========================================");
-    println!("     Welcome to RustOS Kernel v2.4.0    ");
+    println!("     Welcome to RustOS Kernel v2.5.0    ");
     println!("========================================");
     println!();
 
@@ -101,7 +102,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         security_log::Severity::Info,
         security_log::EventKind::Boot,
         5,
-        "Kernel v2.4.0 boot started",
+        "Kernel v2.5.0 boot started",
     );
 
     let phys_mem_offset = VirtAddr::new(boot_info.physical_memory_offset);
@@ -160,13 +161,16 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     // v2.4.0 additions: on-demand kernel heap growth and crash-record slot.
     let heap_grow_ok = allocator::self_test_heap_growth();
     let crash_record_ok = security_log::self_test_crash_record();
+    // v2.5.0 additions: ET_DYN (PIE) ASLR self-test and PCI enumeration.
+    let pci_ok = pci::self_test();
     let hardening_ok = elf_hard_ok
         && vma_ok
         && ipc_safety_ok
         && spawn_cleanup_ok
         && keyboard_ok
         && heap_grow_ok
-        && crash_record_ok;
+        && crash_record_ok
+        && pci_ok;
 
     match mem_report {
         Ok(r) if r.all_verified() => {
@@ -247,7 +251,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         syscall_msr_ok
     );
     println!(
-        "[{}] Hardening: ELF={} VMA={} IPC_safety={} SpawnCleanup={} Keyboard={} HeapGrow={} Crash={}",
+        "[{}] Hardening: ELF={} VMA={} IPC_safety={} SpawnCleanup={} Keyboard={} HeapGrow={} Crash={} PCI={}",
         if hardening_ok { "OK" } else { "FAIL" },
         elf_hard_ok,
         vma_ok,
@@ -255,7 +259,20 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         spawn_cleanup_ok,
         keyboard_ok,
         heap_grow_ok,
-        crash_record_ok
+        crash_record_ok,
+        pci_ok
+    );
+    serial_println!(
+        "[{}] Hardening: ELF={} VMA={} IPC_safety={} SpawnCleanup={} Keyboard={} HeapGrow={} Crash={} PCI={}",
+        if hardening_ok { "OK" } else { "FAIL" },
+        elf_hard_ok,
+        vma_ok,
+        ipc_safety_ok,
+        spawn_cleanup_ok,
+        keyboard_ok,
+        heap_grow_ok,
+        crash_record_ok,
+        pci_ok
     );
     println!(
         "[OK] CPU sec: SMEP={} SMAP={} UMIP={} RDRAND={} SYSCALL={}",
@@ -283,7 +300,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     );
 
     serial_println!(
-        "[RustOS v2.4.0] Boot OK | mem_ok={} | heap_ok={} | ramfs_ok={} | kguard_ok={} | elf_wx_ok={} | ipc_ok={} | sc_ok={} | noncanon={} | ctx_ok={} | hash_ok={} | sha256_ok={} | hmac_ok={} | msr_ok={} | hardening_ok={} | smep={} | smap={} | umip={} | rdrand={}",
+        "[RustOS v2.5.0] Boot OK | mem_ok={} | heap_ok={} | ramfs_ok={} | kguard_ok={} | elf_wx_ok={} | ipc_ok={} | sc_ok={} | noncanon={} | ctx_ok={} | hash_ok={} | sha256_ok={} | hmac_ok={} | msr_ok={} | hardening_ok={} | pci_ok={} | smep={} | smap={} | umip={} | rdrand={}",
         mem_all_ok,
         heap_ok,
         ramfs_ok,
@@ -298,6 +315,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         hmac_ok,
         syscall_msr_ok,
         hardening_ok,
+        pci_ok,
         sec_features.smep,
         sec_features.smap,
         sec_features.umip,
@@ -388,7 +406,7 @@ fn run_ring3_test_suite() -> ! {
     let _ = process::terminate(process::ProcessId(1), 0);
     let _ = process::reap_terminated();
 
-    let spawn_list: [(&str, u64); 10] = [
+    let spawn_list: [(&str, u64); 11] = [
         ("hello", process::CAPS_STANDARD_USER),
         ("fast", process::CAPS_STANDARD_USER),
         ("rust_app", process::CAPS_STANDARD_USER),
@@ -399,6 +417,7 @@ fn run_ring3_test_suite() -> ! {
         ("sandbox", process::CAPS_SANDBOX_USER),
         ("fault_pf", process::CAPS_STANDARD_USER),
         ("fault_gp", process::CAPS_STANDARD_USER),
+        ("pie", process::CAPS_STANDARD_USER),
     ];
 
     let mut spawned = 0usize;

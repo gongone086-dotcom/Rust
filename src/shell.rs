@@ -1,5 +1,5 @@
 use crate::{
-    allocator, cpu_security, initrd, ipc, keyboard, memory, print, println, process, ramfs,
+    allocator, cpu_security, initrd, ipc, keyboard, memory, pci, print, println, process, ramfs,
     security_log, serial_print, serial_println, vga_buffer,
 };
 use x86_64::instructions::port::Port;
@@ -97,7 +97,7 @@ fn cmd_help() {
     out_line("  mem               - Show bitmap frame allocator & kernel heap usage");
     out_line("  log               - Dump HMAC-SHA256 audit log to serial");
     out_line("  verify            - Verify HMAC-SHA256 audit chain + NIST/RFC4231 vectors");
-    out_line("  spawn <name>      - Spawn Ring 3 ELF64 (hello, fast, rust_app, iso_a, iso_b, ipc_tx, ipc_rx, fault_pf, fault_gp, sandbox)");
+    out_line("  spawn <name>      - Spawn Ring 3 ELF64 (hello, fast, rust_app, iso_a, iso_b, ipc_tx, ipc_rx, fault_pf, fault_gp, sandbox, pie)");
     out_line("  kill <pid>        - Terminate process by PID");
     out_line("  reap              - Reap terminated processes & reclaim physical frames");
     out_line("  ls                - List files in RamFS");
@@ -106,6 +106,7 @@ fn cmd_help() {
     out_line("  rm <file>         - Remove writable file from RamFS");
     out_line("  layout [us|ar]    - Show or switch keyboard layout (Right Alt toggles too)");
     out_line("  crash             - Show last recorded crash/exception snapshot");
+    out_line("  lspci             - Enumerate PCI/PCIe devices (config mechanism #1)");
     out_line("  aslr              - Show CPU security flags & ASLR sample");
     out_line("  ipc               - Show IPC channel stats & run ping test");
     out_line("  clear             - Clear VGA screen");
@@ -395,6 +396,37 @@ fn cmd_crash() {
     }
 }
 
+fn cmd_lspci() {
+    let count = pci::scan(|dev| {
+        println!(
+            "{:02x}:{:02x}.{} {:04x}:{:04x} class={:02x}:{:02x} prog_if={:02x} ({})",
+            dev.bus,
+            dev.device,
+            dev.function,
+            dev.vendor_id,
+            dev.device_id,
+            dev.class,
+            dev.subclass,
+            dev.prog_if,
+            dev.class_name()
+        );
+        serial_println!(
+            "{:02x}:{:02x}.{} {:04x}:{:04x} class={:02x}:{:02x} prog_if={:02x} ({})",
+            dev.bus,
+            dev.device,
+            dev.function,
+            dev.vendor_id,
+            dev.device_id,
+            dev.class,
+            dev.subclass,
+            dev.prog_if,
+            dev.class_name()
+        );
+    });
+    println!("PCI devices: {}", count);
+    serial_println!("PCI devices: {}", count);
+}
+
 fn cmd_reboot() -> ! {
     out_line("Rebooting...");
     x86_64::instructions::interrupts::disable();
@@ -430,6 +462,7 @@ pub fn execute_line(line: &str) {
         "rm" => cmd_rm(arg),
         "layout" => cmd_layout(arg),
         "crash" => cmd_crash(),
+        "lspci" => cmd_lspci(),
         "spawn" => cmd_spawn(arg),
         "kill" => cmd_kill(arg),
         "reap" => cmd_reap(),

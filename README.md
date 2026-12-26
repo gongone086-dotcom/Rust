@@ -1,6 +1,12 @@
-# RustOS Secure Kernel (x86_64) — v2.4.0
+# RustOS Secure Kernel (x86_64) — v2.5.0
 
 نواة `no_std` مكتوبة بلغة Rust لمعمارية `x86_64`، تم التحقق من بنائها بدون تحذيرات (`RUSTFLAGS="-D warnings"`) وتشغيلها فعليًا على QEMU وGitHub Actions مع 6 حزم اختبار سريعة عبر `isa-debug-exit`.
+
+## جديد `v2.5.0` — PIE/ASLR وبداية دعم PCI
+
+1. **دعم ELF PIE (`ET_DYN`)**: المحمّل يقبل الآن الملفات الموضعية المستقلة (`ET_DYN`) ويحمّلها على قاعدة عشوائية page-aligned داخل ساحة PIE (`USER_PIE_BASE..USER_PIE_LIMIT`) من ChaCha20 DRBG، مع دعم `load_elf64_at(data, space, Some(base))` لتحديد قاعدة صريحة (للاختبارات)، ورفض القواعد غير المحاذية أو الخارجة عن الساحة. اختبارات `elf::self_test_pie` تغطي عشوائية القاعدة، القاعدة الصريحة، رفض تداخل `W+X`، شرط الدخول، والصورة الأكبر من الساحة.
+2. **برنامج Ring 3 حقيقي PIE**: `pie.elf` (ET_DYN، كود بـRIP-relative addressing) يعمل على قاعدة عشوائية (مثال: `entry=0x413ec000`) ويطبع `PIE_OK` ضمن `test-ring3` (المجموع الآن 11 عملية).
+3. **PCI enumeration**: `src/pci.rs` يمسح ناقل PCI عبر آلية التهيئة #1 (`0xCF8/0xCFC`) لكل الـbuses/devices/functions مع دعم multifunction، وأمر `lspci` في الـShell يعرض `bus:dev.fn vendor:device class prog_if (اسم الفئة)`، واختبار `pci::self_test` يتحقق من وجود Host/ISA bridge (QEMU) ضمن `hardening_ok`.
 
 ## جديد `v2.4.0` — إضافات Phase 1
 

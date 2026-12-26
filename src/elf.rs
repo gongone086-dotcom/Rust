@@ -8,6 +8,7 @@ const ELF_VERSION: u8 = 1;
 const EHDR_SIZE: usize = 64;
 const PHDR_SIZE: usize = 56;
 const ET_EXEC: u16 = 2;
+const ET_DYN: u16 = 3;
 const EM_X86_64: u16 = 62;
 const PT_LOAD: u32 = 1;
 /// Maximum program headers accepted (and maximum `PT_LOAD` segments tracked).
@@ -81,9 +82,14 @@ impl LoadSegment {
 
 #[derive(Debug, Clone, Copy)]
 pub struct LoadedElf {
+    /// Absolute entry point (for PIE this already includes `load_base`).
     pub entry_point: u64,
     #[allow(dead_code)]
     pub segments_loaded: usize,
+    /// Load bias added to every segment/page (0 for `ET_EXEC`, randomized for `ET_DYN`).
+    pub load_base: u64,
+    /// True when the image was a position-independent `ET_DYN` executable.
+    pub is_pie: bool,
 }
 
 fn read_struct<T: Copy>(data: &[u8], offset: usize) -> Result<T, &'static str> {
@@ -112,8 +118,8 @@ fn parse_header(data: &[u8]) -> Result<Elf64Ehdr, &'static str> {
     if ehdr.e_ident[6] != ELF_VERSION || ehdr.e_version != 1 {
         return Err("unsupported ELF version");
     }
-    if ehdr.e_type != ET_EXEC || ehdr.e_machine != EM_X86_64 {
-        return Err("unsupported ELF type/machine (require ET_EXEC x86_64)");
+    if (ehdr.e_type != ET_EXEC && ehdr.e_type != ET_DYN) || ehdr.e_machine != EM_X86_64 {
+        return Err("unsupported ELF type/machine (require ET_EXEC/ET_DYN x86_64)");
     }
     if ehdr.e_ehsize as usize != EHDR_SIZE {
         return Err("invalid ELF header size");
@@ -132,7 +138,12 @@ fn parse_header(data: &[u8]) -> Result<Elf64Ehdr, &'static str> {
     if ph_end > data.len() {
         return Err("ELF program header table out of bounds");
     }
-    if ehdr.e_entry < memory::USER_SPACE_START || ehdr.e_entry >= memory::USER_SPACE_END {
+    // For ET_DYN (PIE) the entry point is relative to the randomized load base and is
+    // validated against its executable segment in `collect_segments`; only ET_EXEC entries
+    // must already lie inside the absolute user address range.
+    if ehdr.e_type != ET_DYN
+        && (ehdr.e_entry < memory::USER_SPACE_START || ehdr.e_entry >= memory::USER_SPACE_END)
+    {
         return Err("ELF entry point outside user space");
     }
     Ok(ehdr)
@@ -155,6 +166,7 @@ fn collect_segments(
     let mut segments = [empty; MAX_PHDRS];
     let mut count = 0usize;
     let mut total_pages = 0u64;
+    let is_pie = ehdr.e_type == ET_DYN;
 
     for i in 0..ehdr.e_phnum as usize {
         let ph_off = (ehdr.e_phoff as usize)
@@ -192,7 +204,13 @@ fn collect_segments(
             .p_vaddr
             .checked_add(ph.p_memsz)
             .ok_or("ELF segment VA overflow")?;
-        if ph.p_vaddr < memory::USER_SPACE_START || seg_end > memory::USER_SPACE_END {
+        if is_pie {
+            // ET_DYN segment addresses are relative to the randomized load base.
+            let max_span = memory::USER_SPACE_END - memory::USER_SPACE_START;
+            if seg_end > max_span {
+                return Err("ELF PIE segment outside loadable range");
+            }
+        } else if ph.p_vaddr < memory::USER_SPACE_START || seg_end > memory::USER_SPACE_END {
             return Err("ELF segment outside user address space");
         }
         let file_end = ph
@@ -258,11 +276,61 @@ fn collect_segments(
     Ok((segments, count))
 }
 
-/// Parses and loads a static x86_64 ELF64 binary into `space` with strict `W^X` enforcement
-/// on every `PT_LOAD` segment, validating headers, entry point, alignment, and shared pages.
+/// Parses and loads an x86_64 ELF64 binary into `space` with strict `W^X` enforcement on
+/// every `PT_LOAD` segment, validating headers, entry point, alignment, and shared pages.
+///
+/// `ET_EXEC` images load at their absolute link addresses; `ET_DYN` (PIE) images receive a
+/// randomized page-aligned load base inside `[USER_PIE_BASE, USER_PIE_LIMIT)` drawn from the
+/// kernel ChaCha20 DRBG.
 pub fn load_elf64(data: &[u8], space: &mut UserAddressSpace) -> Result<LoadedElf, &'static str> {
+    load_elf64_at(data, space, None)
+}
+
+/// Like [`load_elf64`], but allows forcing the load base for `ET_DYN` images (`Some(base)`).
+/// Passing a base for an `ET_EXEC` image, or an unaligned/out-of-arena base, is rejected.
+pub fn load_elf64_at(
+    data: &[u8],
+    space: &mut UserAddressSpace,
+    base_hint: Option<u64>,
+) -> Result<LoadedElf, &'static str> {
     let ehdr = parse_header(data)?;
     let (segments, count) = collect_segments(data, &ehdr)?;
+    let is_pie = ehdr.e_type == ET_DYN;
+
+    let load_base = if is_pie {
+        let mut image_end = 0u64;
+        for seg in segments[..count].iter() {
+            image_end = image_end.max(seg.vaddr + seg.memsz);
+        }
+        let span = image_end
+            .checked_add(PAGE_SIZE - 1)
+            .ok_or("ELF PIE size overflow")?
+            & !(PAGE_SIZE - 1);
+        if span == 0 || span > memory::USER_PIE_LIMIT - memory::USER_PIE_BASE {
+            return Err("ELF PIE image too large for PIE arena");
+        }
+        match base_hint {
+            Some(base) => {
+                if (base & (PAGE_SIZE - 1)) != 0 || base < memory::USER_PIE_BASE {
+                    return Err("invalid PIE load base (unaligned or below arena)");
+                }
+                let end = base.checked_add(span).ok_or("PIE load base overflow")?;
+                if end > memory::USER_PIE_LIMIT {
+                    return Err("PIE load base outside PIE arena");
+                }
+                base
+            }
+            None => {
+                let pages = (memory::USER_PIE_LIMIT - memory::USER_PIE_BASE - span) / PAGE_SIZE;
+                memory::USER_PIE_BASE + crate::cpu_security::aslr_page_slide(pages + 1)
+            }
+        }
+    } else {
+        if base_hint.is_some() {
+            return Err("load base override is only supported for ET_DYN (PIE) images");
+        }
+        0
+    };
 
     for seg in segments[..count].iter() {
         let file_slice = &data[seg.offset as usize..(seg.offset + seg.filesz) as usize];
@@ -304,11 +372,17 @@ pub fn load_elf64(data: &[u8], space: &mut UserAddressSpace) -> Result<LoadedElf
 
             match init_slice_and_off {
                 Some((slice, off)) => {
-                    memory::map_elf_page_in_space(space, page_va, flags, Some(slice), off)?;
+                    memory::map_elf_page_in_space(
+                        space,
+                        load_base + page_va,
+                        flags,
+                        Some(slice),
+                        off,
+                    )?;
                 }
                 None => {
                     // BSS zero-filled page
-                    memory::map_elf_page_in_space(space, page_va, flags, None, 0)?;
+                    memory::map_elf_page_in_space(space, load_base + page_va, flags, None, 0)?;
                 }
             }
 
@@ -320,8 +394,10 @@ pub fn load_elf64(data: &[u8], space: &mut UserAddressSpace) -> Result<LoadedElf
     }
 
     Ok(LoadedElf {
-        entry_point: ehdr.e_entry,
+        entry_point: load_base + ehdr.e_entry,
         segments_loaded: count,
+        load_base,
+        is_pie,
     })
 }
 
@@ -492,7 +568,10 @@ pub fn self_test_hardening() -> bool {
     );
     let outside_space_rejected = try_load_temp(&buf[..len]).is_err();
 
+    let pie_ok = self_test_pie();
+
     ok && valid_ok
+        && pie_ok
         && entry_outside_rejected
         && entry_nonexec_rejected
         && entry_bss_rejected
@@ -504,4 +583,96 @@ pub fn self_test_hardening() -> bool {
         && truncated_rejected
         && filesz_gt_memsz_rejected
         && outside_space_rejected
+}
+
+/// Overrides `e_type` in a synthetic ELF image built by [`build_test_elf`].
+fn patch_elf_type(buf: &mut [u8; 512], e_type: u16) {
+    buf[16..18].copy_from_slice(&e_type.to_le_bytes());
+}
+
+fn try_load_pie(data: &[u8]) -> Result<LoadedElf, &'static str> {
+    let mut space = memory::create_user_address_space()?;
+    let result = load_elf64(data, &mut space);
+    unsafe {
+        let _ = memory::destroy_user_address_space(space);
+    }
+    result
+}
+
+/// Self-test for ET_DYN (PIE) loading: randomized base inside the PIE arena, explicit base
+/// override, W^X overlap rejection, entry containment, and oversized-image rejection.
+pub fn self_test_pie() -> bool {
+    const RX: u32 = PF_R | PF_X;
+    const RO: u32 = PF_R;
+    const RW: u32 = PF_R | PF_W;
+    let mut buf = [0u8; 512];
+
+    // Valid PIE image: RX code at relative 0x0, RO data at relative 0x1000, entry 0x40.
+    let len = build_test_elf(
+        &mut buf,
+        0x40,
+        &[(RX, 0, 0x80, 0x100, 1), (RO, 0x1000, 0x20, 0x20, 1)],
+    );
+    patch_elf_type(&mut buf, ET_DYN);
+    let first = try_load_pie(&buf[..len]);
+    let ok_valid = match first {
+        Ok(info) => {
+            info.is_pie
+                && info.entry_point == info.load_base + 0x40
+                && info.load_base >= memory::USER_PIE_BASE
+                && info.load_base < memory::USER_PIE_LIMIT
+                && (info.load_base & (PAGE_SIZE - 1)) == 0
+        }
+        Err(_) => false,
+    };
+
+    // Loading again should pick a different random base (ASLR).
+    let second = try_load_pie(&buf[..len]);
+    let third = try_load_pie(&buf[..len]);
+    let ok_aslr = match (first, second, third) {
+        (Ok(a), Ok(b), Ok(c)) => a.load_base != b.load_base || a.load_base != c.load_base,
+        _ => false,
+    };
+
+    // Explicit base override is honoured; an unaligned override is rejected.
+    let fixed_base = memory::USER_PIE_BASE + 0x10_0000;
+    let ok_override = match memory::create_user_address_space() {
+        Ok(mut space) => {
+            let ok = match load_elf64_at(&buf[..len], &mut space, Some(fixed_base)) {
+                Ok(info) => info.entry_point == fixed_base + 0x40 && info.load_base == fixed_base,
+                Err(_) => false,
+            };
+            let bad = load_elf64_at(&buf[..len], &mut space, Some(fixed_base + 0x800)).is_err();
+            unsafe {
+                let _ = memory::destroy_user_address_space(space);
+            }
+            ok && bad
+        }
+        Err(_) => false,
+    };
+
+    // W^X overlap across PIE segments sharing a page must be rejected.
+    let len = build_test_elf(
+        &mut buf,
+        0x40,
+        &[(RX, 0, 0x80, 0x80, 1), (RW, 0x200, 0x80, 0x80, 1)],
+    );
+    patch_elf_type(&mut buf, ET_DYN);
+    let ok_overlap_wx = try_load_pie(&buf[..len]).is_err();
+
+    // Entry point outside the executable segment must be rejected.
+    let len = build_test_elf(&mut buf, 0x2000, &[(RX, 0, 0x80, 0x100, 1)]);
+    patch_elf_type(&mut buf, ET_DYN);
+    let ok_entry = try_load_pie(&buf[..len]).is_err();
+
+    // Oversized PIE span (larger than the PIE arena) must be rejected.
+    let len = build_test_elf(
+        &mut buf,
+        0x40,
+        &[(RX, 0, 0x80, 0x100, 1), (RO, 0x200_0000, 0x20, 0x20, 1)],
+    );
+    patch_elf_type(&mut buf, ET_DYN);
+    let ok_oversized = try_load_pie(&buf[..len]).is_err();
+
+    ok_valid && ok_aslr && ok_override && ok_overlap_wx && ok_entry && ok_oversized
 }

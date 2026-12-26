@@ -108,6 +108,40 @@ def build_elf64(code: bytes, rodata: bytes, with_rw_data: bool = False) -> bytes
     return ehdr + bytes(ph_bytes) + bytes(payload)
 
 
+def build_pie_elf() -> bytes:
+    """Builds pie.elf: an ET_DYN (PIE) test program without needing an assembler.
+
+    The code uses RIP-relative addressing so it runs correctly at any load base chosen by
+    the kernel's PIE loader (prints PIE_OK then exits via int 0x80).
+    """
+    msg = b"PIE_OK\n"
+    code = bytes([
+        0xb8, 0x01, 0x00, 0x00, 0x00,              # mov eax, 1 (SYS_WRITE)
+        0x48, 0x8d, 0x3d, 0xf4, 0x0f, 0x00, 0x00,  # lea rdi, [rip+0xff4] -> rodata at +0x1000
+        0x48, 0xc7, 0xc6, 0x07, 0x00, 0x00, 0x00,  # mov rsi, 7
+        0xcd, 0x80,                                # int 0x80
+        0xb8, 0x04, 0x00, 0x00, 0x00,              # mov eax, 4 (SYS_EXIT)
+        0x31, 0xff,                                # xor edi, edi
+        0xcd, 0x80,                                # int 0x80
+        0xeb, 0xfe,                                # jmp $
+    ])
+    phnum = 2
+    data_offset = 64 + 56 * phnum
+    phdrs = [
+        (1, PF_R | PF_X, data_offset, 0x0, len(code), len(code), 1),
+        (1, PF_R, data_offset + len(code), 0x1000, len(msg), len(msg), 1),
+    ]
+    e_ident = ELF_MAGIC + bytes([ELFCLASS64, ELFDATA2LSB, 1, 0]) + b"\x00" * 8
+    ehdr = struct.pack(
+        "<16sHHIQQQIHHHHHH", e_ident, 3, EM_X86_64, 1, 0, 64, 0, 0, 64, 56, phnum, 0, 0, 0
+    )
+    ph = b"".join(
+        struct.pack("<IIQQQQQQ", t, f, off, va, va, fsz, msz, al)
+        for (t, f, off, va, fsz, msz, al) in phdrs
+    )
+    return ehdr + ph + code + msg
+
+
 def fmt_rust_array(name: str, data: bytes, comment: str) -> str:
     lines = [f"/// {comment}", f"pub const {name}: &[u8] = &["]
     for i in range(0, len(data), 16):
@@ -330,6 +364,9 @@ def main():
     """)
     sandbox_elf = build_elf64(sb_code, msg_sb_ok)
 
+    # 10. pie.elf (ET_DYN position-independent executable; kernel picks a random load base)
+    pie_elf = build_pie_elf()
+
     # 8. iso_a.elf (writes secret to 0x4000_2000, yields repeatedly, verifies it stayed intact)
     msg_iso_a_ok = b"ISO_A_INTACT\n"
     iso_a_code = assemble_flat(f"""
@@ -409,6 +446,7 @@ def main():
         fmt_rust_array("ELF_FAULT_PF", fault_pf_elf, "fault_pf.elf: Intentional Ring 3 #PF isolation test"),
         fmt_rust_array("ELF_FAULT_GP", fault_gp_elf, "fault_gp.elf: Intentional Ring 3 #GP isolation test"),
         fmt_rust_array("ELF_SANDBOX", sandbox_elf, "sandbox.elf: Restricted capability allowlist test"),
+        fmt_rust_array("ELF_PIE", pie_elf, "pie.elf: ET_DYN position-independent Ring 3 ELF64 (randomized load base)"),
         """/// Looks up an embedded ELF64 image by name in the ramdisk table.
 pub fn lookup(name: &str) -> Option<(&'static str, &'static [u8])> {
     match name {
@@ -422,6 +460,7 @@ pub fn lookup(name: &str) -> Option<(&'static str, &'static [u8])> {
         "fault_pf" => Some(("fault_pf.elf", ELF_FAULT_PF)),
         "fault_gp" => Some(("fault_gp.elf", ELF_FAULT_GP)),
         "sandbox" => Some(("sandbox.elf", ELF_SANDBOX)),
+        "pie" => Some(("pie.elf", ELF_PIE)),
         _ => None,
     }
 }
@@ -438,6 +477,7 @@ pub const PROGRAM_NAMES: &[&str] = &[
     "fault_pf",
     "fault_gp",
     "sandbox",
+    "pie",
 ];
 """,
     ]
