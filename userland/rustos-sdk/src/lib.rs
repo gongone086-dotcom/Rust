@@ -333,6 +333,8 @@ pub const LOOPBACK_IP: u32 = 0x7F00_0001;
 pub const LOOPBACK_ECHO_PORT: u16 = 7777;
 /// TCP echo service port on the loopback address (v2.33.0).
 pub const LOOPBACK_TCP_PORT: u16 = 8080;
+/// Loopback TCP echo service that drops the first data segment once (lossy link test).
+pub const LOOPBACK_TCP_LOSSY_PORT: u16 = 8081;
 
 /// Sends a UDP datagram from the per-process source port `50000 + PID` to
 /// `dst_ip:dst_port` (IPv4 address in network byte order as `u32`).

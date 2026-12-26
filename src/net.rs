@@ -23,6 +23,7 @@ const LOOPBACK_SLOTS: usize = 4;
 const ETH_TYPE_ARP: u16 = 0x0806;
 const ETH_TYPE_IPV4: u16 = 0x0800;
 const IP_PROTO_ICMP: u8 = 1;
+const IP_PROTO_TCP: u8 = 6;
 const IP_PROTO_UDP: u8 = 17;
 const ARP_CACHE_LEN: usize = 8;
 const MAX_FRAME_BUF: usize = 1600;
@@ -402,6 +403,40 @@ fn udp_checksum(src_ip: u32, dst_ip: u32, segment: &[u8]) -> u16 {
         0xFFFF
     } else {
         ck
+    }
+}
+
+/// Drains the NIC RX ring and forwards every IPv4/TCP segment to the TCP stack (`v2.41.0`).
+/// Called from the TCP polling loops so connections can receive segments from the network.
+pub fn poll_tcp_rx() {
+    let mut frame = [0u8; MAX_FRAME_BUF];
+    while let Some(len) = e1000::poll_frame(&mut frame) {
+        bump(|st| st.frames_rx += 1);
+        let f = &frame[..len];
+        handle_frame(f);
+        if f.len() < 14 + 20 || be16(&f[12..14]) != ETH_TYPE_IPV4 {
+            continue;
+        }
+        let ip = &f[14..];
+        if (ip[0] >> 4) != 4 {
+            continue;
+        }
+        let ihl = ((ip[0] & 0x0F) as usize) * 4;
+        if ihl < 20 || ip.len() < ihl + 20 || ip[9] != IP_PROTO_TCP {
+            continue;
+        }
+        if (be16(&ip[6..8]) & 0x3FFF) != 0 {
+            continue;
+        }
+        let total_len = be16(&ip[2..4]) as usize;
+        if total_len < ihl + 20 || total_len > ip.len() {
+            continue;
+        }
+        crate::tcp::input_segment(
+            be32(&ip[12..16]),
+            be32(&ip[16..20]),
+            &ip[ihl..total_len],
+        );
     }
 }
 
