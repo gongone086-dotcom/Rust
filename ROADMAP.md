@@ -1,8 +1,8 @@
 # RustOS — خريطة التطوير (Roadmap)
 
-> الحالة الحالية: **v2.13.0** — نواة x86_64 أحادية النواة (Uniprocessor) بـ Ring 3 multi-process،
+> الحالة الحالية: **v2.14.0** — نواة x86_64 أحادية النواة (Uniprocessor) بـ Ring 3 multi-process،
 > إدارة ذاكرة افتراضية/فيزيائية، جدولة استباقية، IPC، RamFS، ELF64، وسجل تدقيق HMAC-SHA256،
-> مع توسيع ديناميكي للـKernel Heap وOOM handler وCrashRecord، ودعم ELF PIE (ET_DYN + ASLR)، تعداد PCI، واكتشاف جداول ACPI، وBARs/Capabilities لأجهزة PCI، ووصول ECAM عبر MCFG، وأول درايفر تخزين AHCI (قراءة أقراص SATA)، وFAT32 قراءة/كتابة فوقه، وطبقة VFS موحّدة، ومجلدات فرعية وحذف في FAT32.
+> مع توسيع ديناميكي للـKernel Heap وOOM handler وCrashRecord، ودعم ELF PIE (ET_DYN + ASLR)، تعداد PCI، واكتشاف جداول ACPI، وBARs/Capabilities لأجهزة PCI، ووصول ECAM عبر MCFG، وأول درايفر تخزين AHCI (قراءة أقراص SATA)، وFAT32 قراءة/كتابة فوقه، وطبقة VFS موحّدة، ومجلدات فرعية وحذف في FAT32، وتشغيل HPET وقراءة IOAPIC/LAPIC.
 >
 > الرموز: ✅ منفّذ ومغطّى باختبار — 🟡 جزئي/أساس موجود — ⛔ مخطط (لم يبدأ)
 
@@ -58,7 +58,7 @@
 | التعريف | الحالة | ملاحظات |
 |---|---|---|
 | PCIe | 🟡 | تعداد PCI + `lspci` (v2.5.0)، BARs/capabilities/command (v2.7.0)، وECAM من MCFG مع fallback لآلية #1 (v2.8.0)؛ المطلوب MSI/MSI-X + تشغيل درايفرات (AHCI/NVMe/xHCI). |
-| ACPI | 🟡 | اكتشاف RSDP/RSDT/XSDT وتحليل FACP/MADT/HPET/MCFG + أمر `acpi` (v2.6.0)؛ المطلوب تشغيل IOAPIC/HPET وإدارة الطاقة والإطفاء. |
+| ACPI | 🟡 | اكتشاف RSDP/RSDT/XSDT وتحليل FACP/MADT/HPET/MCFG + أمر `acpi` (v2.6.0)، وتشغيل عدّاد HPET وقراءة IOAPIC/LAPIC (v2.14.0)؛ المطلوب تحويل المقاطعات لـIOAPIC/APIC timer وإدارة الطاقة والإطفاء. |
 | USB / xHCI | ⛔ | يحتاج PCIe + مؤقت عالي الدقة. |
 | USB HID | ⛔ | ماوس/كيبورد فوق xHCI. |
 | AHCI / NVMe | ⛔ | تخزين (انظر القسم 3). |
@@ -130,7 +130,8 @@
 - ✅ إضافات v2.11.0: FAT32 للكتابة — `WRITE DMA EXT`، إنشاء/استبدال ملفات، `fatwrite`، تحقق على القرص الفعلي.
 - ✅ إضافات v2.12.0: طبقة VFS موحّدة (`/`, `/ram`, `/fat`) + أوامر `ls/cat/write/rm/mounts` + اختبار `vfs_ok`.
 - ✅ إضافات v2.13.0: مجلدات فرعية + mkdir/rmdir (فارغ) + حذف ملفات في FAT32 + مسارات VFS متداخلة.
-- ⏭️ التالي: IOAPIC/HPET بدل PIC/PIT، أو Threads/Signals، أو KPTI، أو Partition Manager + Ext2، أو LFN.
+- ✅ إضافات v2.14.0: HPET (ساعة نانوثانية أحادية الاتجاه) + قراءة IOAPIC/LAPIC + أوامر `hpet`/`ioapic`.
+- ⏭️ التالي: تحويل المؤقت/المقاطعات إلى LAPIC timer + IOAPIC، أو Threads/Signals، أو KPTI، أو Partition Manager + Ext2.
 - **معيار القبول**: كل اختبارات `test-*` خضراء + اختبارات جديدة لـ threads/ELF PIE/OOM.
 
 ### Phase 2 — Hardware Foundation

@@ -1,6 +1,14 @@
-# RustOS Secure Kernel (x86_64) — v2.13.0
+# RustOS Secure Kernel (x86_64) — v2.14.0
 
 نواة `no_std` مكتوبة بلغة Rust لمعمارية `x86_64`، تم التحقق من بنائها بدون تحذيرات (`RUSTFLAGS="-D warnings"`) وتشغيلها فعليًا على QEMU وGitHub Actions مع 6 حزم اختبار سريعة عبر `isa-debug-exit`.
+
+## جديد `v2.14.0` — HPET (ساعة عالية الدقة) + IOAPIC/LAPIC
+
+1. **`src/hpet.rs`**: يخطّط بلوك HPET من عنوان ACPI كـMMIO غير مخزّن، يقرأ `GCAP_ID` (فترة العد بالفيمتوثانية، عدد المؤقتات، دعم 64-bit، vendor/rev)، يفعّل العدّاد الرئيسي، ويوفّر `counter()` / `frequency_hz()` / `uptime_ns()` (ساعة أحادية الاتجاه بدقة نانوثانية).
+2. **`src/ioapic.rs`**: يخطّط IOAPIC وLAPIC من عناوين MADT ويقرأ: IOAPIC id/version/max redirection، حالة القناع لكل مدخل من الـ24 مدخل، وLAPIC id/version/max LVT (بدون إعادة توجيه المقاطعات بعد — PIC/PIT ما زالا يعملان).
+3. **أوامر Shell**: `hpet` (الفترة، التردد بالميجاهرتز، العدّاد، uptime بالنانوثانية/الملي ثانية) و`ioapic` (تفاصيل IOAPIC/LAPIC).
+4. **اختبارات `hpet_ok` و`ioapic_ok`** ضمن `hardening_ok` وCI، مع أسطر `[HPET]` و`[IOAPIC]` على Serial في `test-boot`.
+5. **قيم فعلية على QEMU**: HPET `period_fs=10000000` (100 MHz)، 3 مؤقتات، 64-bit؛ IOAPIC `version=0x20 max_redir=0x17 redir=24 masked=24` وLAPIC `version=0x14`.
 
 ## جديد `v2.13.0` — مجلدات فرعية وحذف في FAT32 + مسارات VFS متداخلة
 

@@ -29,8 +29,10 @@ mod cpu_security;
 mod elf;
 mod fat;
 mod gdt;
+mod hpet;
 mod initrd;
 mod interrupts;
+mod ioapic;
 mod ipc;
 mod keyboard;
 mod memory;
@@ -92,7 +94,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     vga_buffer::clear_screen();
     vga_buffer::set_color(vga_buffer::Color::LightCyan, vga_buffer::Color::Black);
     println!("========================================");
-    println!("     Welcome to RustOS Kernel v2.13.0    ");
+    println!("     Welcome to RustOS Kernel v2.14.0    ");
     println!("========================================");
     println!();
 
@@ -106,7 +108,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         security_log::Severity::Info,
         security_log::EventKind::Boot,
         5,
-        "Kernel v2.13.0 boot started",
+        "Kernel v2.14.0 boot started",
     );
 
     let phys_mem_offset = VirtAddr::new(boot_info.physical_memory_offset);
@@ -144,6 +146,10 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     } else {
         (false, false)
     };
+
+    // Map and initialize HPET (high-resolution clock) and I/O APIC + Local APIC info.
+    let hpet_init_ok = hpet::init();
+    let ioapic_init_ok = ioapic::init();
 
     // Initialize the AHCI (SATA) controller if present (no-op on platforms without AHCI),
     // then mount a read-only FAT32 volume from the first AHCI drive that contains one.
@@ -191,6 +197,9 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     let fat_ok = fat_init_ok && fat::self_test();
     // v2.12.0 addition: unified VFS paths over RamFS (/ram) and FAT32 (/fat).
     let vfs_ok = vfs::self_test();
+    // v2.14.0 additions: HPET monotonic clock and IOAPIC/LAPIC readback.
+    let hpet_ok = hpet_init_ok && hpet::self_test();
+    let ioapic_ok = ioapic_init_ok && ioapic::self_test();
     let hardening_ok = elf_hard_ok
         && vma_ok
         && ipc_safety_ok
@@ -202,7 +211,9 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         && acpi_ok
         && ahci_ok
         && fat_ok
-        && vfs_ok;
+        && vfs_ok
+        && hpet_ok
+        && ioapic_ok;
 
     match mem_report {
         Ok(r) if r.all_verified() => {
@@ -283,7 +294,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         syscall_msr_ok
     );
     println!(
-        "[{}] Hardening: ELF={} VMA={} IPC_safety={} SpawnCleanup={} Keyboard={} HeapGrow={} Crash={} PCI={} ACPI={} AHCI={} FAT={} VFS={}",
+        "[{}] Hardening: ELF={} VMA={} IPC_safety={} SpawnCleanup={} Keyboard={} HeapGrow={} Crash={} PCI={} ACPI={} AHCI={} FAT={} VFS={} HPET={} IOAPIC={}",
         if hardening_ok { "OK" } else { "FAIL" },
         elf_hard_ok,
         vma_ok,
@@ -296,10 +307,12 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         acpi_ok,
         ahci_ok,
         fat_ok,
-        vfs_ok
+        vfs_ok,
+        hpet_ok,
+        ioapic_ok
     );
     serial_println!(
-        "[{}] Hardening: ELF={} VMA={} IPC_safety={} SpawnCleanup={} Keyboard={} HeapGrow={} Crash={} PCI={} ACPI={} AHCI={} FAT={} VFS={}",
+        "[{}] Hardening: ELF={} VMA={} IPC_safety={} SpawnCleanup={} Keyboard={} HeapGrow={} Crash={} PCI={} ACPI={} AHCI={} FAT={} VFS={} HPET={} IOAPIC={}",
         if hardening_ok { "OK" } else { "FAIL" },
         elf_hard_ok,
         vma_ok,
@@ -312,7 +325,9 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         acpi_ok,
         ahci_ok,
         fat_ok,
-        vfs_ok
+        vfs_ok,
+        hpet_ok,
+        ioapic_ok
     );
     println!(
         "[OK] CPU sec: SMEP={} SMAP={} UMIP={} RDRAND={} SYSCALL={}",
@@ -340,7 +355,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     );
 
     serial_println!(
-        "[RustOS v2.13.0] Boot OK | mem_ok={} | heap_ok={} | ramfs_ok={} | kguard_ok={} | elf_wx_ok={} | ipc_ok={} | sc_ok={} | noncanon={} | ctx_ok={} | hash_ok={} | sha256_ok={} | hmac_ok={} | msr_ok={} | hardening_ok={} | pci_ok={} | acpi_ok={} | ahci_ok={} | fat_ok={} | vfs_ok={} | smep={} | smap={} | umip={} | rdrand={}",
+        "[RustOS v2.14.0] Boot OK | mem_ok={} | heap_ok={} | ramfs_ok={} | kguard_ok={} | elf_wx_ok={} | ipc_ok={} | sc_ok={} | noncanon={} | ctx_ok={} | hash_ok={} | sha256_ok={} | hmac_ok={} | msr_ok={} | hardening_ok={} | pci_ok={} | acpi_ok={} | ahci_ok={} | fat_ok={} | vfs_ok={} | hpet_ok={} | ioapic_ok={} | smep={} | smap={} | umip={} | rdrand={}",
         mem_all_ok,
         heap_ok,
         ramfs_ok,
@@ -360,6 +375,8 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         ahci_ok,
         fat_ok,
         vfs_ok,
+        hpet_ok,
+        ioapic_ok,
         sec_features.smep,
         sec_features.smap,
         sec_features.umip,
@@ -478,6 +495,33 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
                 fat_dir_ops
             ),
             None => serial_println!("[FAT] mounted=false (no FAT32 volume found)"),
+        }
+        if let Some(info) = hpet::info() {
+            serial_println!(
+                "[HPET] period_fs={} freq_hz={} timers={} capable_64={} legacy={} vendor=0x{:04x} rev={} counter={} uptime_ns={}",
+                info.period_fs,
+                hpet::frequency_hz(),
+                info.timers,
+                info.capable_64,
+                info.legacy_capable,
+                info.vendor,
+                info.revision,
+                hpet::counter(),
+                hpet::uptime_ns()
+            );
+        }
+        if let Some(info) = ioapic::info() {
+            serial_println!(
+                "[IOAPIC] id={} version=0x{:02x} max_redir=0x{:02x} redir={} masked={} lapic_id={} lapic_version=0x{:02x} lapic_max_lvt={}",
+                info.id,
+                info.version,
+                info.max_redirection,
+                info.redir_total,
+                info.redir_masked,
+                info.lapic_id,
+                info.lapic_version,
+                info.lapic_max_lvt
+            );
         }
         if let Some(info) = acpi::info() {
             serial_println!(

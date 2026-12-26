@@ -1,8 +1,8 @@
 extern crate alloc;
 
 use crate::{
-    acpi, ahci, allocator, cpu_security, fat, initrd, ipc, keyboard, memory, pci, print, println,
-    process, ramfs, security_log, serial_print, serial_println, vga_buffer, vfs,
+    acpi, ahci, allocator, cpu_security, fat, hpet, initrd, ioapic, ipc, keyboard, memory, pci,
+    print, println, process, ramfs, security_log, serial_print, serial_println, vga_buffer, vfs,
 };
 use x86_64::instructions::port::Port;
 
@@ -107,6 +107,8 @@ fn cmd_help() {
     out_line("  write <p> <text>  - Write text file (default RamFS, or /fat/NAME.TXT)");
     out_line("  rm <path>         - Remove writable file (RamFS)");
     out_line("  mounts            - Show VFS mount points (/ram, /fat)");
+    out_line("  hpet              - Show HPET clock info and uptime (ns/ms)");
+    out_line("  ioapic            - Show I/O APIC and Local APIC info");
     out_line("  layout [us|ar]    - Show or switch keyboard layout (Right Alt toggles too)");
     out_line("  crash             - Show last recorded crash/exception snapshot");
     out_line("  lspci             - Enumerate PCI/PCIe devices (config mechanism #1)");
@@ -788,6 +790,83 @@ fn cmd_fatrm(path: &str) {
     }
 }
 
+fn cmd_hpet() {
+    match hpet::info() {
+        Some(i) => {
+            let freq = hpet::frequency_hz();
+            let uptime_ns = hpet::uptime_ns();
+            let counter = hpet::counter();
+            println!(
+                "HPET: period_fs={} freq_hz={} ({}.{:03} MHz) timers={} capable_64={} legacy={} vendor=0x{:04x} rev={}",
+                i.period_fs,
+                freq,
+                freq / 1_000_000,
+                (freq % 1_000_000) / 1_000,
+                i.timers,
+                i.capable_64,
+                i.legacy_capable,
+                i.vendor,
+                i.revision
+            );
+            serial_println!(
+                "HPET: period_fs={} freq_hz={} ({}.{:03} MHz) timers={} capable_64={} legacy={} vendor=0x{:04x} rev={}",
+                i.period_fs,
+                freq,
+                freq / 1_000_000,
+                (freq % 1_000_000) / 1_000,
+                i.timers,
+                i.capable_64,
+                i.legacy_capable,
+                i.vendor,
+                i.revision
+            );
+            println!(
+                "HPET: counter={} uptime_ns={} uptime_ms={}",
+                counter,
+                uptime_ns,
+                uptime_ns / 1_000_000
+            );
+            serial_println!(
+                "HPET: counter={} uptime_ns={} uptime_ms={}",
+                counter,
+                uptime_ns,
+                uptime_ns / 1_000_000
+            );
+        }
+        None => out_line("HPET: not initialized."),
+    }
+}
+
+fn cmd_ioapic() {
+    match ioapic::info() {
+        Some(i) => {
+            println!(
+                "IOAPIC: id={} version=0x{:02x} max_redir=0x{:02x} entries={} masked={}",
+                i.id, i.version, i.max_redirection, i.redir_total, i.redir_masked
+            );
+            serial_println!(
+                "IOAPIC: id={} version=0x{:02x} max_redir=0x{:02x} entries={} masked={}",
+                i.id,
+                i.version,
+                i.max_redirection,
+                i.redir_total,
+                i.redir_masked
+            );
+            println!(
+                "LAPIC: id={} version=0x{:02x} max_lvt={}",
+                i.lapic_id, i.lapic_version, i.lapic_max_lvt
+            );
+            serial_println!(
+                "LAPIC: id={} version=0x{:02x} max_lvt={}",
+                i.lapic_id,
+                i.lapic_version,
+                i.lapic_max_lvt
+            );
+        }
+        None => out_line("IOAPIC/LAPIC: not initialized."),
+    }
+}
+
 fn cmd_mkdir(path: &str) {
     let path = path.trim();
     if path.is_empty() {
@@ -852,6 +931,8 @@ pub fn execute_line(line: &str) {
         "fatmkdir" => cmd_fatmkdir(arg),
         "fatrm" => cmd_fatrm(arg),
         "mkdir" => cmd_mkdir(arg),
+        "hpet" => cmd_hpet(),
+        "ioapic" => cmd_ioapic(),
         "spawn" => cmd_spawn(arg),
         "kill" => cmd_kill(arg),
         "reap" => cmd_reap(),
