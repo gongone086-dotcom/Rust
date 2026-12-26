@@ -1,6 +1,13 @@
-# RustOS Secure Kernel (x86_64) — v2.38.0
+# RustOS Secure Kernel (x86_64) — v2.39.0
 
 نواة `no_std` مكتوبة بلغة Rust لمعمارية `x86_64`، تم التحقق من بنائها دون تحذيرات (`RUSTFLAGS="-D warnings"`) وتشغيلها فعليًا على QEMU وGitHub Actions مع 6 حزم اختبار سريعة عبر `isa-debug-exit`.
+
+## جديد `v2.39.0` — SMP: IPIs + TLB Shootdown + مقاطعات لكل CPU
+
+1. **تمكين المقاطعات على APs**: الترامبولين يحمّل GDTR النواة (0x8f60) ويعيد تحميل CS بـ`retfq` إلى 0x08، ثم يحمّل IDTR (0x8f50)، و`smp_ap_main` يفعّل `sti` قبل حلقة `hlt`.
+2. **متجهات IPI**: `0xF1` (reschedule/ping) و`0xF2` (TLB shootdown) في IDT → `smp::handle_ipi` يحدّث عدّاد per-CPU (offset 40/48 في `PerCpuArea`)، يفلش TLB المحلي لـ0xF2، ويرسل LAPIC EOI.
+3. **`ping_all()` و`tlb_shootdown()`**: بث IPI بنمط Fixed Delivery لكل CPU عبر LAPIC ICR وانتظار الإقرارات (200ms)، مع `memory::flush_tlb_local()`.
+4. **الاختبار**: `[SMP] cpus=2 online=2 ... ipi_acks=1 shootdown_acks=1` و`smp_ok=true` (مع `-smp 4`: `ipi_acks=3 shootdown_acks=3`).
 
 ## جديد `v2.38.0` — SMP: تشغيل المعالجات الإضافية (SIPI + per-CPU GS + LAPIC/IPI)
 

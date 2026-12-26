@@ -1,8 +1,8 @@
 # RustOS — خريطة التطوير (Roadmap)
 
-> الحالة الحالية: **v2.38.0** — نواة x86_64 أحادية النواة (Uniprocessor) بـ Ring 3 multi-process،
+> الحالة الحالية: **v2.39.0** — نواة x86_64 أحادية النواة (Uniprocessor) بـ Ring 3 multi-process،
 > إدارة ذاكرة افتراضية/فيزيائية، جدولة استباقية، IPC، RamFS، ELF64، وسجل تدقيق HMAC-SHA256،
-> مع توسيع ديناميكي للـKernel Heap وOOM handler وCrashRecord، ودعم ELF PIE (ET_DYN + ASLR)، تعداد PCI، واكتشاف جداول ACPI، وBARs/Capabilities لأجهزة PCI، ووصول ECAM عبر MCFG، وأول درايفر تخزين AHCI (قراءة أقراص SATA)، وFAT32 قراءة/كتابة فوقه، وطبقة VFS موحّدة، ومجلدات فرعية وحذف في FAT32، وتشغيل HPET وقراءة IOAPIC/LAPIC، وPartition Manager + Ext2 قراءة/كتابة، وإدارة طاقة ACPI (shutdown/reboot)، ودعم LFN وBlock Cache، وThreads أساسية عبر `SYS_CLONE`، وإنشاء أسماء FAT32 الطويلة، وSignals أساسية، وFutex/Waitpid للـThreads، وماوس PS/2 (IRQ12)، وRust SDK للـRing 3، وTLS لكل Thread، ووضع APIC (مؤقت LAPIC بتردد 100Hz + توجيه IOAPIC للكيبورد/COM1/الماوس)، وSignal handlers في user-space عبر `SYS_SIGACTION`/`SYS_SIGRETURN`/`SYS_SIGPROCMASK`، وبداية الشبكات: درايفر e1000 + Ethernet/ARP/IPv4/ICMP echo + UDP + DHCP client + DNS resolver + Socket API أولية (UDP/DNS/NET_INFO) وتطبيق Ring 3 شبكي، ودرايفر NVMe (طوابير Admin + I/O وقراءة/كتابة كتل)، وVFS file descriptors للمستخدم (open/read/write/close/size)، وTCP مصغّر (اتصال/بيانات/إغلاق عبر loopback + syscalls)، وKPTI-lite (CR3 مقيّد لـRing 3 + تبديل CR3 عند الدخول/الخروج)، وصلاحيات ملفات + UID/GID + روابط رمزية، وحسابات مستخدمين + تسجيل دخول، وطبقة Block Device موحّدة (AHCI+NVMe) وPage Cache 128KiB، وبداية SMP (تشغيل APs عبر SIPI + per-CPU GS + LAPIC).
+> مع توسيع ديناميكي للـKernel Heap وOOM handler وCrashRecord، ودعم ELF PIE (ET_DYN + ASLR)، تعداد PCI، واكتشاف جداول ACPI، وBARs/Capabilities لأجهزة PCI، ووصول ECAM عبر MCFG، وأول درايفر تخزين AHCI (قراءة أقراص SATA)، وFAT32 قراءة/كتابة فوقه، وطبقة VFS موحّدة، ومجلدات فرعية وحذف في FAT32، وتشغيل HPET وقراءة IOAPIC/LAPIC، وPartition Manager + Ext2 قراءة/كتابة، وإدارة طاقة ACPI (shutdown/reboot)، ودعم LFN وBlock Cache، وThreads أساسية عبر `SYS_CLONE`، وإنشاء أسماء FAT32 الطويلة، وSignals أساسية، وFutex/Waitpid للـThreads، وماوس PS/2 (IRQ12)، وRust SDK للـRing 3، وTLS لكل Thread، ووضع APIC (مؤقت LAPIC بتردد 100Hz + توجيه IOAPIC للكيبورد/COM1/الماوس)، وSignal handlers في user-space عبر `SYS_SIGACTION`/`SYS_SIGRETURN`/`SYS_SIGPROCMASK`، وبداية الشبكات: درايفر e1000 + Ethernet/ARP/IPv4/ICMP echo + UDP + DHCP client + DNS resolver + Socket API أولية (UDP/DNS/NET_INFO) وتطبيق Ring 3 شبكي، ودرايفر NVMe (طوابير Admin + I/O وقراءة/كتابة كتل)، وVFS file descriptors للمستخدم (open/read/write/close/size)، وTCP مصغّر (اتصال/بيانات/إغلاق عبر loopback + syscalls)، وKPTI-lite (CR3 مقيّد لـRing 3 + تبديل CR3 عند الدخول/الخروج)، وصلاحيات ملفات + UID/GID + روابط رمزية، وحسابات مستخدمين + تسجيل دخول، وطبقة Block Device موحّدة (AHCI+NVMe) وPage Cache 128KiB، وبداية SMP (تشغيل APs عبر SIPI + per-CPU GS + LAPIC + IPIs + TLB shootdown).
 >
 > الرموز: ✅ منفّذ ومغطّى باختبار — 🟡 جزئي/أساس موجود — ⛔ مخطط (لم يبدأ)
 
@@ -12,7 +12,7 @@
 
 | الإضافة | الحالة | الوضع الحالي / المطلوب |
 |---|---|---|
-| SMP Support | 🟡 | تشغيل APs عبر INIT/SIPI/SIPI + ترامبولين 16→64-bit + per-CPU GS (`IA32_GS_BASE`) + LAPIC لكل AP + تتبّع online (v2.38.0، حتى 4 CPUs)؛ المتبقي: جدولة على APs، IPIs/reschedule، TLB shootdown، تدقيق spinlocks. |
+| SMP Support | 🟡 | APs online عبر INIT/SIPI + ترامبولين + per-CPU GS + LAPIC + **IPI ping وTLB shootdown عبر LAPIC ICR** ومقاطعات IDT 0xF1/0xF2 (v2.38.0–v2.39.0، حتى 4 CPUs)؛ المتبقي: جدولة/run queues على APs، IPI reschedule للجدولة، تدقيق spinlocks، swapgs. |
 | Preemptive Scheduler | ✅ | جدولة Round-Robin استباقية عبر مؤقت LAPIC الدوري 100Hz (أو PIT كرجوع) مع `TIME_SLICE_TICKS = 5` وتبديل CR3/TSS.RSP0/SYSCALL stack. |
 | Thread Management | 🟡 | Threads (v2.19.0) + futex + join (`SYS_WAITPID`) + TLS لكل Thread عبر `SYS_SET_TLS`/IA32_FS_BASE (v2.22.0–v2.25.0)؛ المطلوب detach/إدارة مكدسات ديناميكية. |
 | Virtual Memory Manager | ✅ | Page tables لكل عملية (`CR3` خاص + `PDPT[1]` معزول)، VMA registry لـ `mmap/munmap`، W^X، guard pages، SMEP/SMAP/UMIP، NX. |
@@ -155,7 +155,8 @@
 - ✅ إضافات v2.36.0: حسابات المستخدمين + `SYS_LOGIN` (SHA-256 مملّح) + `whoami`/`login` + `login_app.elf`.
 - ✅ إضافات v2.37.0: طبقة `blockdev` موحّدة (AHCI+NVMe) + Page Cache 256 سطرًا (128KiB) + فحص أقسام عبر blockdev + أمر `blk` + `blk_ok`.
 - ✅ إضافات v2.38.0: أساس SMP — MADT LAPIC IDs + ترامبولين SIPI + INIT/SIPI لكل AP + per-CPU GS + `[SMP] cpus/online` + `smp_ok`.
-- ⏭️ التالي: جدولة متعددة النوى (per-CPU run queues + IPI reschedule + TLB shootdown)، أو TCP استقبال من NIC، أو Stack Canaries/Dynamic Linking.
+- ✅ إضافات v2.39.0: IPI ping + TLB shootdown + مقاطعات APs (IDT/GDT kernel + sti) + `ipi_acks`/`shootdown_acks`.
+- ⏭️ التالي: جدولة متعددة النوى (per-CPU run queues + IPI reschedule)، أو TCP استقبال من NIC، أو Stack Canaries/Dynamic Linking.
 - **معيار القبول**: كل اختبارات `test-*` خضراء + اختبارات جديدة لـ threads/ELF PIE/OOM.
 
 ### Phase 2 — Hardware Foundation

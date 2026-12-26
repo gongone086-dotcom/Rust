@@ -156,6 +156,10 @@ lazy_static! {
 
         // Local APIC spurious interrupt vector (no EOI required).
         idt[usize::from(ioapic::SPURIOUS_VECTOR)].set_handler_fn(spurious_interrupt_handler);
+        // SMP inter-processor interrupt vectors (fixed delivery IPIs from other CPUs).
+        idt[usize::from(crate::smp::IPI_VECTOR_RESCHEDULE)]
+            .set_handler_fn(ipi_reschedule_handler);
+        idt[usize::from(crate::smp::IPI_VECTOR_TLB)].set_handler_fn(ipi_tlb_shootdown_handler);
 
         // Legacy Ring 3 syscall gate (int 0x80)
         unsafe {
@@ -541,6 +545,14 @@ fn notify_eoi(index: InterruptIndex) {
 
 extern "x86-interrupt" fn spurious_interrupt_handler(_stack_frame: InterruptStackFrame) {
     // Spurious interrupts must not be acknowledged at the Local APIC.
+}
+
+extern "x86-interrupt" fn ipi_reschedule_handler(_stack_frame: InterruptStackFrame) {
+    crate::smp::handle_ipi(crate::smp::IPI_VECTOR_RESCHEDULE);
+}
+
+extern "x86-interrupt" fn ipi_tlb_shootdown_handler(_stack_frame: InterruptStackFrame) {
+    crate::smp::handle_ipi(crate::smp::IPI_VECTOR_TLB);
 }
 
 extern "x86-interrupt" fn timer_interrupt_handler(mut stack_frame: InterruptStackFrame) {

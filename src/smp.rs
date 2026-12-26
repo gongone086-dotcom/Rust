@@ -1,4 +1,4 @@
-//! SMP bring-up (v2.38.0): discovers application processors from the ACPI MADT, starts them
+//! SMP bring-up (v2.39.0): discovers application processors from the ACPI MADT, starts them
 //! with the INIT / SIPI / SIPI sequence through a low-memory real-mode → long-mode
 //! trampoline, gives each CPU a per-CPU GS area, enables its Local APIC and tracks it online.
 //! The scheduler currently stays on the bootstrap processor; APs idle in a `cli; hlt` loop.
@@ -7,6 +7,7 @@ use crate::{acpi, hpet, ioapic, memory};
 use core::arch::global_asm;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use spin::Mutex;
+use x86_64::instructions::tables::{sgdt, sidt};
 use x86_64::registers::model_specific::Msr;
 use x86_64::structures::paging::PageTableFlags;
 use x86_64::VirtAddr;
@@ -25,7 +26,11 @@ pub struct PerCpuArea {
     pub lapic_id: AtomicU64,
     pub ticks: AtomicU64,
     pub online: AtomicBool,
-    pub _pad: [u8; 31],
+    pub _pad: [u8; 7],
+    /// Number of reschedule/ping IPIs handled by this CPU (offset 40).
+    pub ipis: AtomicU64,
+    /// Number of TLB-shootdown IPIs handled by this CPU (offset 48).
+    pub shootdowns: AtomicU64,
 }
 
 impl PerCpuArea {
@@ -36,7 +41,9 @@ impl PerCpuArea {
             lapic_id: AtomicU64::new(0),
             ticks: AtomicU64::new(0),
             online: AtomicBool::new(false),
-            _pad: [0; 31],
+            _pad: [0; 7],
+            ipis: AtomicU64::new(0),
+            shootdowns: AtomicU64::new(0),
         }
     }
 }
@@ -53,6 +60,13 @@ pub struct SmpReport {
 }
 
 static SMP_INFO: Mutex<Option<SmpReport>> = Mutex::new(None);
+static IPI_ACKS: AtomicU64 = AtomicU64::new(0);
+static SHOOTDOWN_ACKS: AtomicU64 = AtomicU64::new(0);
+
+/// Fixed-delivery IPI vector: reschedule / ping.
+pub const IPI_VECTOR_RESCHEDULE: u8 = 0xF1;
+/// Fixed-delivery IPI vector: TLB shootdown.
+pub const IPI_VECTOR_TLB: u8 = 0xF2;
 
 extern "C" {
     fn ap_trampoline_start();
@@ -112,6 +126,22 @@ global_asm!(
     "mov ds, ax",
     "mov es, ax",
     "mov ss, ax",
+    // Switch to the kernel GDT (captured at 0x8f60) and reload CS with kernel CS 0x08.
+    "lgdt [0x8f60]",
+    "push 0x08",
+    "lea rax, [rip + ap_cs_reload]",
+    "push rax",
+    ".byte 0x48, 0xCB",
+    "ap_cs_reload:",
+    "mov ax, 0x10",
+    "mov ds, ax",
+    "mov es, ax",
+    "mov ss, ax",
+    "xor eax, eax",
+    "mov fs, ax",
+    "mov gs, ax",
+    // Load the kernel IDT (captured at 0x8f50) so this CPU can take interrupts.
+    "lidt [0x8f50]",
     "mov rsp, qword ptr [0x8f18]",
     "mov rdi, qword ptr [0x8f40]",
     ".byte 0x48, 0xB8",
@@ -162,11 +192,111 @@ pub extern "C" fn smp_ap_main(cpu_index: u64) -> ! {
         PER_CPU[idx].ticks.fetch_add(1, Ordering::Relaxed);
         PER_CPU[idx].online.store(true, Ordering::Release);
     }
+    // Enable interrupts so this CPU can service IPIs (reschedule / TLB shootdown).
+    unsafe {
+        core::arch::asm!("sti", options(nomem, nostack));
+    }
     loop {
         unsafe {
-            core::arch::asm!("cli", "hlt", options(nomem, nostack));
+            core::arch::asm!("hlt", options(nomem, nostack));
         }
     }
+}
+
+/// Index of the calling CPU, read from the per-CPU area through GS base (offset 8).
+pub fn current_cpu() -> usize {
+    let idx: u64;
+    unsafe {
+        core::arch::asm!("mov {}, gs:[8]", out(reg) idx, options(nostack, readonly));
+    }
+    idx as usize
+}
+
+/// Handles an inter-processor interrupt vector on the calling CPU and acknowledges the LAPIC.
+pub fn handle_ipi(vector: u8) {
+    let idx = current_cpu();
+    if idx < MAX_CPUS {
+        match vector {
+            IPI_VECTOR_RESCHEDULE => {
+                PER_CPU[idx].ipis.fetch_add(1, Ordering::Release);
+            }
+            IPI_VECTOR_TLB => {
+                memory::flush_tlb_local();
+                PER_CPU[idx].shootdowns.fetch_add(1, Ordering::Release);
+            }
+            _ => {}
+        }
+    }
+    ioapic::eoi();
+}
+
+/// Sends a fixed-delivery IPI to every online CPU other than the caller.
+fn broadcast_ipi(vector: u8) {
+    let me = current_cpu();
+    for idx in 0..MAX_CPUS {
+        if idx == me || !PER_CPU[idx].online.load(Ordering::Acquire) {
+            continue;
+        }
+        let lapic = PER_CPU[idx].lapic_id.load(Ordering::Relaxed) as u8;
+        ioapic::send_ipi(lapic, vector as u32);
+    }
+}
+
+fn wait_ipi_acks(counter: impl Fn(usize) -> u64, before: &[u64; MAX_CPUS], timeout_ms: u64) -> usize {
+    let me = current_cpu();
+    let start = hpet::uptime_ns();
+    loop {
+        let mut done = 0usize;
+        let mut pending = false;
+        for idx in 0..MAX_CPUS {
+            if idx != me && PER_CPU[idx].online.load(Ordering::Acquire) {
+                if counter(idx) > before[idx] {
+                    done += 1;
+                } else {
+                    pending = true;
+                }
+            }
+        }
+        if !pending || hpet::uptime_ns().saturating_sub(start) >= timeout_ms * 1_000_000 {
+            return done;
+        }
+        core::hint::spin_loop();
+    }
+}
+
+/// Sends a reschedule/ping IPI to all other online CPUs and returns how many acknowledged it.
+pub fn ping_all() -> usize {
+    let mut before = [0u64; MAX_CPUS];
+    for idx in 0..MAX_CPUS {
+        before[idx] = PER_CPU[idx].ipis.load(Ordering::Acquire);
+    }
+    broadcast_ipi(IPI_VECTOR_RESCHEDULE);
+    wait_ipi_acks(|i| PER_CPU[i].ipis.load(Ordering::Acquire), &before, 200)
+}
+
+/// Flushes the local TLB, sends a TLB-shootdown IPI to all other online CPUs, and returns
+/// how many remote CPUs acknowledged (after flushing their own TLB).
+pub fn tlb_shootdown() -> usize {
+    let mut before = [0u64; MAX_CPUS];
+    for idx in 0..MAX_CPUS {
+        before[idx] = PER_CPU[idx].shootdowns.load(Ordering::Acquire);
+    }
+    memory::flush_tlb_local();
+    broadcast_ipi(IPI_VECTOR_TLB);
+    wait_ipi_acks(
+        |i| PER_CPU[i].shootdowns.load(Ordering::Acquire),
+        &before,
+        200,
+    )
+}
+
+/// Returns `(ping_acks, shootdown_acks)` recorded by the last SMP self-test.
+#[allow(dead_code)]
+pub fn ipi_stats() -> (u64, u64) {
+    (
+        IPI_ACKS.load(Ordering::Relaxed),
+        SHOOTDOWN_ACKS.load(Ordering::Relaxed),
+    )
 }
 
 fn setup_per_cpu(idx: usize, lapic: u8) {
@@ -232,6 +362,13 @@ fn prepare_trampoline() -> bool {
         ];
         core::ptr::copy_nonoverlapping(gdt.as_ptr(), 0x8f20 as *mut u8, gdt.len());
         write_u32(0x8f10, memory::kernel_cr3_phys().as_u64() as u32);
+        // Kernel IDTR (0x8f50) and GDTR (0x8f60) for the AP long-mode stub.
+        let idtr = sidt();
+        write_u16(0x8f50, idtr.limit);
+        write_bytes(0x8f52, &idtr.base.as_u64().to_le_bytes());
+        let gdtr = sgdt();
+        write_u16(0x8f60, gdtr.limit);
+        write_bytes(0x8f62, &gdtr.base.as_u64().to_le_bytes());
         core::sync::atomic::fence(Ordering::SeqCst);
     }
     true
@@ -337,5 +474,17 @@ pub fn self_test() -> bool {
             }
         }
     }
-    online_areas == r.online
+    if online_areas != r.online {
+        return false;
+    }
+    if r.online > 1 {
+        let pings = ping_all();
+        let shootdowns = tlb_shootdown();
+        IPI_ACKS.store(pings as u64, Ordering::Relaxed);
+        SHOOTDOWN_ACKS.store(shootdowns as u64, Ordering::Relaxed);
+        if pings + 1 != r.online || shootdowns + 1 != r.online {
+            return false;
+        }
+    }
+    true
 }

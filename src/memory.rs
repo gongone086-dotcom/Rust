@@ -486,6 +486,14 @@ pub fn kernel_cr3_phys() -> PhysAddr {
     PhysAddr::new(KERNEL_CR3_PHYS.load(Ordering::Acquire))
 }
 
+/// Flushes the calling CPU's TLB by reloading CR3.
+pub fn flush_tlb_local() {
+    let (frame, _flags) = Cr3::read();
+    unsafe {
+        Cr3::write(frame, Cr3Flags::empty());
+    }
+}
+
 pub fn current_cr3_phys() -> PhysAddr {
     Cr3::read().0.start_address()
 }

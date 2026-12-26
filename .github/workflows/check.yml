@@ -63,7 +63,7 @@ jobs:
             > ci-artifacts/serial-boot.log 2>&1 || status=$?
           cat ci-artifacts/serial-boot.log
           test "$status" -eq 33
-          grep -Fq "[RustOS v2.38.0] Boot OK" ci-artifacts/serial-boot.log
+          grep -Fq "[RustOS v2.39.0] Boot OK" ci-artifacts/serial-boot.log
           grep -Fq "mem_ok=true" ci-artifacts/serial-boot.log
           grep -Fq "heap_ok=true" ci-artifacts/serial-boot.log
           grep -Fq "ramfs_ok=true" ci-artifacts/serial-boot.log
@@ -93,6 +93,7 @@ jobs:
           grep -Fq "blk_ok=true" ci-artifacts/serial-boot.log
           grep -Fq "smp_ok=true" ci-artifacts/serial-boot.log
           grep -Fq "[SMP] cpus=2 online=2" ci-artifacts/serial-boot.log
+          grep -Fq "ipi_acks=1 shootdown_acks=1" ci-artifacts/serial-boot.log
           grep -Fq "[NET] present=true" ci-artifacts/serial-boot.log
           grep -Fq "arp_ok=true icmp_ok=true" ci-artifacts/serial-boot.log
           grep -Fq "dhcp_ok=true" ci-artifacts/serial-boot.log
@@ -126,7 +127,7 @@ jobs:
             > ci-artifacts/serial-q35.log 2>&1 || status=$?
           cat ci-artifacts/serial-q35.log
           test "$status" -eq 33
-          grep -Fq "[RustOS v2.38.0] Boot OK" ci-artifacts/serial-q35.log
+          grep -Fq "[RustOS v2.39.0] Boot OK" ci-artifacts/serial-q35.log
           grep -Fq "ecam=true" ci-artifacts/serial-q35.log
           grep -Fq "[APIC] mode=true timer_hz=100" ci-artifacts/serial-q35.log
           grep -Fq "[NET] present=true" ci-artifacts/serial-q35.log
