@@ -61,7 +61,7 @@ jobs:
             > ci-artifacts/serial-boot.log 2>&1 || status=$?
           cat ci-artifacts/serial-boot.log
           test "$status" -eq 33
-          grep -Fq "[RustOS v2.19.0] Boot OK" ci-artifacts/serial-boot.log
+          grep -Fq "[RustOS v2.20.0] Boot OK" ci-artifacts/serial-boot.log
           grep -Fq "mem_ok=true" ci-artifacts/serial-boot.log
           grep -Fq "heap_ok=true" ci-artifacts/serial-boot.log
           grep -Fq "ramfs_ok=true" ci-artifacts/serial-boot.log
@@ -103,7 +103,7 @@ jobs:
             > ci-artifacts/serial-q35.log 2>&1 || status=$?
           cat ci-artifacts/serial-q35.log
           test "$status" -eq 33
-          grep -Fq "[RustOS v2.19.0] Boot OK" ci-artifacts/serial-q35.log
+          grep -Fq "[RustOS v2.20.0] Boot OK" ci-artifacts/serial-q35.log
           grep -Fq "ecam=true" ci-artifacts/serial-q35.log
           grep -Fq "mcfg=true" ci-artifacts/serial-q35.log
           grep -Fq "ahci_ok=true" ci-artifacts/serial-q35.log
@@ -113,6 +113,7 @@ jobs:
           grep -Fq "[FAT] mounted=true" ci-artifacts/serial-q35.log
           grep -Fq "hello_ok=true" ci-artifacts/serial-q35.log
           grep -Fq "lfn_ok=true" ci-artifacts/serial-q35.log
+          grep -Fq "lfn_write_ok=true" ci-artifacts/serial-q35.log
           grep -Fq "write_ok=true" ci-artifacts/serial-q35.log
           grep -Fq "vfs_ok=true" ci-artifacts/serial-q35.log
           grep -Fq "dir_ops=true" ci-artifacts/serial-q35.log

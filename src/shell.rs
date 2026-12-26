@@ -275,7 +275,7 @@ fn cmd_mounts() {
         bytes,
         ramfs::MAX_TOTAL_BYTES
     );
-    let (_mounted, entries, _hello, _lfn, write_ok, dir_ops) = fat::status();
+    let (_mounted, entries, _hello, _lfn, _lfnw, write_ok, dir_ops) = fat::status();
     match fat::volume() {
         Some(vol) => {
             let label = core::str::from_utf8(&vol.label).unwrap_or("?").trim();

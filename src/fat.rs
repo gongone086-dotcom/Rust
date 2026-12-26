@@ -46,6 +46,7 @@ struct FatStatus {
     root_entries: usize,
     hello_ok: bool,
     lfn_ok: bool,
+    lfn_write_ok: bool,
     write_ok: bool,
     dir_ops_ok: bool,
 }
@@ -540,6 +541,151 @@ fn build_dir_entry(raw: &[u8; 11], first_cluster: u32, size: u32) -> [u8; 32] {
     ent
 }
 
+fn is_83_char(c: char) -> bool {
+    c.is_ascii_uppercase() || c.is_ascii_digit() || "!#$%&'()-@^_`{}~".contains(c)
+}
+
+fn clean_component(s: &str, max: usize) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        if out.len() >= max {
+            break;
+        }
+        let u = c.to_ascii_uppercase();
+        if is_83_char(u) {
+            out.push(u);
+        } else if u != ' ' && u != '.' {
+            out.push('_');
+        }
+    }
+    out
+}
+
+fn generate_short_alias(
+    volume: &FatVolume,
+    dir_cluster: u32,
+    name: &str,
+) -> Option<[u8; 11]> {
+    let existing: Vec<[u8; 11]> = list_dir(volume, dir_cluster)
+        .into_iter()
+        .map(|e| e.short_name)
+        .collect();
+    let trimmed = name.trim_matches(|c| c == ' ' || c == '.');
+    let (base_raw, ext_raw) = match trimmed.rsplit_once('.') {
+        Some((b, e)) => (b, e),
+        None => (trimmed, ""),
+    };
+    let base = clean_component(base_raw, 8);
+    let ext = clean_component(ext_raw, 3);
+    let base = if base.is_empty() { String::from("FILE") } else { base };
+    let make = |b: &str, e: &str| -> [u8; 11] {
+        let mut raw = [b' '; 11];
+        for (i, byte) in b.bytes().take(8).enumerate() {
+            raw[i] = byte;
+        }
+        for (i, byte) in e.bytes().take(3).enumerate() {
+            raw[8 + i] = byte;
+        }
+        raw
+    };
+    if base_raw.len() <= 8 && ext_raw.len() <= 3 {
+        let raw = make(&base, &ext);
+        if !existing.contains(&raw) {
+            return Some(raw);
+        }
+    }
+    for n in 1..=9999u32 {
+        let suffix = alloc::format!("~{}", n);
+        let keep = 8usize.saturating_sub(suffix.len());
+        let mut b = String::new();
+        for c in base.chars().take(keep) {
+            b.push(c);
+        }
+        b.push_str(&suffix);
+        let raw = make(&b, &ext);
+        if !existing.contains(&raw) {
+            return Some(raw);
+        }
+    }
+    None
+}
+
+fn build_lfn_entries(name: &str, short_raw: &[u8; 11]) -> Vec<[u8; 32]> {
+    let units: Vec<u16> = name.chars().map(|c| c as u32 as u16).collect();
+    let chunks: Vec<&[u16]> = units.chunks(13).collect();
+    let count = chunks.len();
+    let checksum = lfn_checksum(short_raw);
+    let mut out = Vec::with_capacity(count);
+    for seq in (1..=count).rev() {
+        let mut ent = [0u8; 32];
+        ent[0] = seq as u8 | if seq == count { 0x40 } else { 0 };
+        ent[11] = ATTR_LFN;
+        ent[13] = checksum;
+        let part = chunks[seq - 1];
+        let mut units13 = [0xFFFFu16; 13];
+        for (i, &u) in part.iter().enumerate() {
+            units13[i] = u;
+        }
+        if part.len() < 13 {
+            units13[part.len()] = 0x0000;
+        }
+        let mut idx = 0usize;
+        for (start, cnt) in [(1usize, 5usize), (14usize, 6usize), (28usize, 2usize)] {
+            for k in 0..cnt {
+                let off = start + k * 2;
+                ent[off..off + 2].copy_from_slice(&units13[idx].to_le_bytes());
+                idx += 1;
+            }
+        }
+        out.push(ent);
+    }
+    out
+}
+
+fn find_free_run(volume: &FatVolume, dir_cluster: u32, needed: usize) -> Option<Vec<DirSlot>> {
+    let mut cluster = dir_cluster;
+    let mut guard = 0usize;
+    while cluster >= 2 && guard < 64 {
+        guard += 1;
+        let lba = volume.cluster_to_lba(cluster)?;
+        for s in 0..volume.sectors_per_cluster as u32 {
+            let mut sec = [0u8; SECTOR_SIZE];
+            block_cache::read_sector_at(volume.drive_index, (lba + s) as u64, &mut sec)?;
+            let mut run: Vec<DirSlot> = Vec::new();
+            for i in 0..16usize {
+                let off = i * 32;
+                let first = sec[off];
+                if first == 0x00 || first == 0xE5 {
+                    run.push(DirSlot {
+                        lba: lba + s,
+                        offset: off,
+                    });
+                    if run.len() == needed {
+                        return Some(run);
+                    }
+                } else {
+                    run.clear();
+                }
+            }
+        }
+        match volume.next_cluster(cluster) {
+            Some(next) => cluster = next,
+            None => break,
+        }
+    }
+    None
+}
+
+fn write_dir_slots(volume: &FatVolume, slots: &[DirSlot], entries: &[[u8; 32]]) -> Option<()> {
+    for (slot, ent) in slots.iter().zip(entries.iter()) {
+        let mut sec = [0u8; SECTOR_SIZE];
+        block_cache::read_sector_at(volume.drive_index, slot.lba as u64, &mut sec)?;
+        sec[slot.offset..slot.offset + 32].copy_from_slice(ent);
+        block_cache::write_sector_at(volume.drive_index, slot.lba as u64, &sec)?;
+    }
+    Some(())
+}
+
 /// Creates or overwrites a file in the root directory of a writable FAT32 volume.
 pub fn write_file(volume: &FatVolume, name: &str, data: &[u8]) -> Result<usize, &'static str> {
     write_file_in_dir(volume, volume.root_cluster, name, data)
@@ -554,7 +700,9 @@ pub fn write_file_in_dir(
     name: &str,
     data: &[u8],
 ) -> Result<usize, &'static str> {
-    let raw = parse_83(name).ok_or("invalid 8.3 file name")?;
+    if name.is_empty() || name.len() > 255 || name.contains('/') {
+        return Err("invalid file name");
+    }
     if data.len() > 1024 * 1024 {
         return Err("file too large (max 1 MiB)");
     }
@@ -568,45 +716,76 @@ pub fn write_file_in_dir(
         return Err("disk write failed");
     }
     let first_cluster = chain.first().copied().unwrap_or(0);
-    let (existing, free_slot) = scan_dir_slots(volume, dir_cluster, &raw);
-    if let Some(slot) = existing {
+    let build_short = |raw: &[u8; 11]| -> [u8; 32] {
+        let mut ent = [0u8; 32];
+        ent[0..11].copy_from_slice(raw);
+        ent[11] = 0x20;
+        ent[20..22].copy_from_slice(&((first_cluster >> 16) as u16).to_le_bytes());
+        ent[26..28].copy_from_slice(&((first_cluster & 0xFFFF) as u16).to_le_bytes());
+        ent[28..32].copy_from_slice(&(data.len() as u32).to_le_bytes());
+        ent
+    };
+
+    // Existing entry (matched by long or 8.3 name) -> overwrite in place.
+    if let Some(entry) = find_entry(volume, dir_cluster, name) {
+        if entry.is_dir {
+            if let Some(&first) = chain.first() {
+                let _ = free_chain(volume, first);
+            }
+            return Err("target is a directory");
+        }
+        let raw = entry.short_name;
+        let (slot_opt, _) = scan_dir_slots(volume, dir_cluster, &raw);
+        let Some(slot) = slot_opt else {
+            if let Some(&first) = chain.first() {
+                let _ = free_chain(volume, first);
+            }
+            return Err("directory read failed");
+        };
         let mut sec = [0u8; SECTOR_SIZE];
         block_cache::read_sector_at(volume.drive_index, slot.lba as u64, &mut sec)
             .ok_or("directory read failed")?;
         let old_hi = u16::from_le_bytes([sec[slot.offset + 20], sec[slot.offset + 21]]) as u32;
         let old_lo = u16::from_le_bytes([sec[slot.offset + 26], sec[slot.offset + 27]]) as u32;
         let old_cluster = (old_hi << 16) | old_lo;
-        if (sec[slot.offset + 11] & ATTR_DIRECTORY) != 0 {
-            if let Some(&first) = chain.first() {
-                let _ = free_chain(volume, first);
-            }
-            return Err("target is a directory");
-        }
-        let ent = build_dir_entry(&raw, first_cluster, data.len() as u32);
+        let ent = build_short(&raw);
         sec[slot.offset..slot.offset + 32].copy_from_slice(&ent);
         block_cache::write_sector_at(volume.drive_index, slot.lba as u64, &sec)
             .ok_or("directory write failed")?;
         if old_cluster >= 2 {
             let _ = free_chain(volume, old_cluster);
         }
-        Ok(data.len())
-    } else if let Some(slot) = free_slot {
-        let mut sec = [0u8; SECTOR_SIZE];
-        block_cache::read_sector_at(volume.drive_index, slot.lba as u64, &mut sec)
-            .ok_or("directory read failed")?;
-        let ent = build_dir_entry(&raw, first_cluster, data.len() as u32);
-        sec[slot.offset..slot.offset + 32].copy_from_slice(&ent);
-        block_cache::write_sector_at(volume.drive_index, slot.lba as u64, &sec)
-            .ok_or("directory write failed")?;
-        Ok(data.len())
-    } else {
+        return Ok(data.len());
+    }
+
+    // New file: use a plain 8.3 entry when the name fits, otherwise LFN entries + alias.
+    let (short_raw, mut entries) = match parse_83(name) {
+        Some(raw) => (raw, Vec::new()),
+        None => {
+            let Some(raw) = generate_short_alias(volume, dir_cluster, name) else {
+                if let Some(&first) = chain.first() {
+                    let _ = free_chain(volume, first);
+                }
+                return Err("no free short name");
+            };
+            (raw, build_lfn_entries(name, &raw))
+        }
+    };
+    entries.push(build_short(&short_raw));
+    let Some(slots) = find_free_run(volume, dir_cluster, entries.len()) else {
         if let Some(&first) = chain.first() {
             let _ = free_chain(volume, first);
         }
-        Err("directory full")
+        return Err("directory full");
+    };
+    if write_dir_slots(volume, &slots, &entries).is_none() {
+        if let Some(&first) = chain.first() {
+            let _ = free_chain(volume, first);
+        }
+        return Err("directory write failed");
     }
+    Ok(data.len())
 }
-
 fn split_parent(path: &str) -> Option<(&str, &str)> {
     let trimmed = path.trim().trim_matches('/');
     if trimmed.is_empty() {
@@ -858,6 +1037,21 @@ pub fn init() -> bool {
                 }
                 ops_ok
             };
+            // Long file name creation check: write + read back a long-named file.
+            let long_probe = b"Created with a long FAT name\n";
+            let mut lfn_write_ok = write_file(&volume, "KernelLongFile.txt", long_probe).is_ok();
+            if lfn_write_ok {
+                lfn_write_ok = match find_path(&volume, "KernelLongFile.txt") {
+                    Some(entry) => {
+                        let mut buf = [0u8; 64];
+                        match read_entry(&volume, &entry, &mut buf) {
+                            Some(n) => &buf[..n] == long_probe,
+                            None => false,
+                        }
+                    }
+                    None => false,
+                };
+            }
             let entries = list_dir(&volume, volume.root_cluster);
             interrupts::without_interrupts(|| {
                 *FAT_VOLUME.lock() = Some(FatStatus {
@@ -865,6 +1059,7 @@ pub fn init() -> bool {
                     root_entries: entries.len(),
                     hello_ok,
                     lfn_ok,
+                    lfn_write_ok,
                     write_ok,
                     dir_ops_ok,
                 });
@@ -880,27 +1075,28 @@ pub fn volume() -> Option<FatVolume> {
     interrupts::without_interrupts(|| FAT_VOLUME.lock().map(|s| s.volume))
 }
 
-/// Returns `(mounted, root_entries, hello_ok, lfn_ok, write_ok, dir_ops_ok)`.
-pub fn status() -> (bool, usize, bool, bool, bool, bool) {
+/// Returns `(mounted, root_entries, hello_ok, lfn_ok, lfn_write_ok, write_ok, dir_ops_ok)`.
+pub fn status() -> (bool, usize, bool, bool, bool, bool, bool) {
     interrupts::without_interrupts(|| match *FAT_VOLUME.lock() {
         Some(s) => (
             true,
             s.root_entries,
             s.hello_ok,
             s.lfn_ok,
+            s.lfn_write_ok,
             s.write_ok,
             s.dir_ops_ok,
         ),
-        None => (false, 0, false, false, false, false),
+        None => (false, 0, false, false, false, false, false),
     })
 }
 
 /// Self-test: passes when no FAT32 disk is attached; otherwise requires valid
-/// `HELLO.TXT`/LFN/`KWRITE.TXT` checks and successful nested directory operations.
+/// `HELLO.TXT`/LFN read+create/`KWRITE.TXT` checks and successful nested directory ops.
 pub fn self_test() -> bool {
-    let (mounted, root_entries, hello_ok, lfn_ok, write_ok, dir_ops_ok) = status();
+    let (mounted, root_entries, hello_ok, lfn_ok, lfn_write_ok, write_ok, dir_ops_ok) = status();
     if !mounted {
         return true;
     }
-    root_entries >= 3 && hello_ok && lfn_ok && write_ok && dir_ops_ok
+    root_entries >= 3 && hello_ok && lfn_ok && lfn_write_ok && write_ok && dir_ops_ok
 }

@@ -1,8 +1,8 @@
 # RustOS — خريطة التطوير (Roadmap)
 
-> الحالة الحالية: **v2.19.0** — نواة x86_64 أحادية النواة (Uniprocessor) بـ Ring 3 multi-process،
+> الحالة الحالية: **v2.20.0** — نواة x86_64 أحادية النواة (Uniprocessor) بـ Ring 3 multi-process،
 > إدارة ذاكرة افتراضية/فيزيائية، جدولة استباقية، IPC، RamFS، ELF64، وسجل تدقيق HMAC-SHA256،
-> مع توسيع ديناميكي للـKernel Heap وOOM handler وCrashRecord، ودعم ELF PIE (ET_DYN + ASLR)، تعداد PCI، واكتشاف جداول ACPI، وBARs/Capabilities لأجهزة PCI، ووصول ECAM عبر MCFG، وأول درايفر تخزين AHCI (قراءة أقراص SATA)، وFAT32 قراءة/كتابة فوقه، وطبقة VFS موحّدة، ومجلدات فرعية وحذف في FAT32، وتشغيل HPET وقراءة IOAPIC/LAPIC، وPartition Manager + Ext2 قراءة/كتابة، وإدارة طاقة ACPI (shutdown/reboot)، ودعم LFN وBlock Cache، وThreads أساسية عبر `SYS_CLONE`.
+> مع توسيع ديناميكي للـKernel Heap وOOM handler وCrashRecord، ودعم ELF PIE (ET_DYN + ASLR)، تعداد PCI، واكتشاف جداول ACPI، وBARs/Capabilities لأجهزة PCI، ووصول ECAM عبر MCFG، وأول درايفر تخزين AHCI (قراءة أقراص SATA)، وFAT32 قراءة/كتابة فوقه، وطبقة VFS موحّدة، ومجلدات فرعية وحذف في FAT32، وتشغيل HPET وقراءة IOAPIC/LAPIC، وPartition Manager + Ext2 قراءة/كتابة، وإدارة طاقة ACPI (shutdown/reboot)، ودعم LFN وBlock Cache، وThreads أساسية عبر `SYS_CLONE`، وإنشاء أسماء FAT32 الطويلة.
 >
 > الرموز: ✅ منفّذ ومغطّى باختبار — 🟡 جزئي/أساس موجود — ⛔ مخطط (لم يبدأ)
 
@@ -41,7 +41,7 @@
 | البند | الحالة | ملاحظات |
 |---|---|---|
 | VFS (Virtual File System) | 🟡 | طبقة VFS مبسطة: جذر افتراضي + mounts (`/ram`, `/fat`) + مسارات متداخلة على FAT + `list/read/write/remove/mkdir` (v2.13.0)؛ المطلوب inodes/dentries/أذونات/روابط رمزية. |
-| FAT32 | ✅ | قراءة/كتابة/حذف + مجلدات فرعية (v2.13.0) + قراءة الأسماء الطويلة LFN (v2.18.0)؛ إنشاء أسماء طويلة لاحقاً. |
+| FAT32 | ✅ | قراءة/كتابة/حذف + مجلدات فرعية (v2.13.0) + قراءة وإنشاء الأسماء الطويلة LFN مع اسم مختصر فريد (v2.18.0–v2.20.0). |
 | Ext2 | ✅ | قراءة وكتابة عبر VFS على `/ext2`: تخصيص/تحرير كتل وinodes، إنشاء/استبدال/حذف ملفات ومجلدات فارغة، كتل مباشرة + غير مباشرة مفردة (v2.16.0)؛ غير مباشرة مزدوجة للكتابة/journaling لاحقاً. |
 | RamFS محسّن | ✅ | حدود 64 ملف/128 KiB/16 KiB للملف، تحقق أسماء، قراءة zero-copy عبر `with_file`، حماية read-only. |
 | Block Device Driver | 🟡 | قراءة/كتابة قطاعات 512 بايت عبر AHCI polling/DMA (`read_sector_at`/`write_sector_at`)؛ المطلوب تجريد `BlockDevice` + IRQ + VFS. |
@@ -136,6 +136,7 @@
 - ✅ إضافات v2.17.0: إدارة طاقة ACPI (FADT PM1a_CNT shutdown + reset register reboot + أوامر `power`/`shutdown`) + توثيق `docs/SYSCALL-ABI.md`.
 - ✅ إضافات v2.18.0: دعم أسماء FAT32 الطويلة (LFN قراءة) + كاش قطاعات write-through (64 سطر، LRU) + أمر `cache`.
 - ✅ إضافات v2.19.0: Threads عبر `SYS_CLONE` (ذاكرة مشتركة + مكدس خاص + جدولة/إعادة تدوير آمنة) + `thread.elf`.
+- ✅ إضافات v2.20.0: إنشاء أسماء FAT32 الطويلة (LFN write + short alias فريد + استبدال) + `lfn_write_ok`.
 - ⏭️ التالي: تحويل المؤقت/المقاطعات إلى LAPIC timer + IOAPIC، أو Signals، أو KPTI، أو futex/join.
 - **معيار القبول**: كل اختبارات `test-*` خضراء + اختبارات جديدة لـ threads/ELF PIE/OOM.
 

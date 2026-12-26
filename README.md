@@ -1,6 +1,15 @@
-# RustOS Secure Kernel (x86_64) — v2.19.0
+# RustOS Secure Kernel (x86_64) — v2.20.0
 
 نواة `no_std` مكتوبة بلغة Rust لمعمارية `x86_64`، تم التحقق من بنائها دون تحذيرات (`RUSTFLAGS="-D warnings"`) وتشغيلها فعليًا على QEMU وGitHub Actions مع 6 حزم اختبار سريعة عبر `isa-debug-exit`.
+
+## جديد `v2.20.0` — إنشاء أسماء FAT32 الطويلة (LFN Write)
+
+1. **إنشاء LFN في `src/fat.rs`**: `write_file`/`write_file_path` يقبلان الآن أسماء طويلة (حتى 255 حرفًا) — يولّد اسمًا مختصرًا فريدًا (مثل `KERNEL~1.TXT` مع عدّاد `~N`) ومدخلات LFN بترتيب صحيح (UTF-16LE، علم `0x40`، checksum للاسم المختصر)، ويكتبها في سلسلة خانَات حرة متتالية قبل المدخل المختصر.
+2. **الاستبدال**: البحث عن المدخل يتم بالاسم الطويل أو المختصر؛ الاستبدال يحدّث المدخل المختصر (مع إبقاء مدخلات LFN) ويحرّر سلسلة الكلاسترز القديمة.
+3. **اختبار تلقائي `lfn_write_ok`**: إنشاء `KernelLongFile.txt` وقراءته والتحقق من محتواه (`Created with a long FAT name\n`) ضمن `fat_ok` وCI.
+4. **تحقق من الجهاز المضيف**: صورة `fat.img` بعد QEMU q35 أظهرت:
+   - `LFN seq=2 last=True part='e.txt'` + `LFN seq=1 part='KernelLongFil'` + `KERNEL~1.TXT` (cluster 9، الحجم 29، المحتوى مطابق)
+   - `root_entries=6` و`lfn_ok=true lfn_write_ok=true write_ok=true dir_ops=true`.
 
 ## جديد `v2.19.0` — Threads (SYS_CLONE) مع ذاكرة مشتركة
 
