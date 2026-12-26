@@ -61,7 +61,7 @@ jobs:
             > ci-artifacts/serial-boot.log 2>&1 || status=$?
           cat ci-artifacts/serial-boot.log
           test "$status" -eq 33
-          grep -Fq "[RustOS v2.6.0] Boot OK" ci-artifacts/serial-boot.log
+          grep -Fq "[RustOS v2.7.0] Boot OK" ci-artifacts/serial-boot.log
           grep -Fq "mem_ok=true" ci-artifacts/serial-boot.log
           grep -Fq "heap_ok=true" ci-artifacts/serial-boot.log
           grep -Fq "ramfs_ok=true" ci-artifacts/serial-boot.log

@@ -89,7 +89,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     vga_buffer::clear_screen();
     vga_buffer::set_color(vga_buffer::Color::LightCyan, vga_buffer::Color::Black);
     println!("========================================");
-    println!("     Welcome to RustOS Kernel v2.6.0    ");
+    println!("     Welcome to RustOS Kernel v2.7.0    ");
     println!("========================================");
     println!();
 
@@ -103,7 +103,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         security_log::Severity::Info,
         security_log::EventKind::Boot,
         5,
-        "Kernel v2.6.0 boot started",
+        "Kernel v2.7.0 boot started",
     );
 
     let phys_mem_offset = VirtAddr::new(boot_info.physical_memory_offset);
@@ -310,7 +310,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     );
 
     serial_println!(
-        "[RustOS v2.6.0] Boot OK | mem_ok={} | heap_ok={} | ramfs_ok={} | kguard_ok={} | elf_wx_ok={} | ipc_ok={} | sc_ok={} | noncanon={} | ctx_ok={} | hash_ok={} | sha256_ok={} | hmac_ok={} | msr_ok={} | hardening_ok={} | pci_ok={} | acpi_ok={} | smep={} | smap={} | umip={} | rdrand={}",
+        "[RustOS v2.7.0] Boot OK | mem_ok={} | heap_ok={} | ramfs_ok={} | kguard_ok={} | elf_wx_ok={} | ipc_ok={} | sc_ok={} | noncanon={} | ctx_ok={} | hash_ok={} | sha256_ok={} | hmac_ok={} | msr_ok={} | hardening_ok={} | pci_ok={} | acpi_ok={} | smep={} | smap={} | umip={} | rdrand={}",
         mem_all_ok,
         heap_ok,
         ramfs_ok,
@@ -375,6 +375,40 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
 
     #[cfg(all(feature = "test-boot", not(feature = "test-ring3")))]
     {
+        let pci_count = pci::scan(|dev| {
+            serial_println!(
+                "[PCI] {:02x}:{:02x}.{} {:04x}:{:04x} class={:02x}:{:02x} cmd=0x{:04x} ({})",
+                dev.bus,
+                dev.device,
+                dev.function,
+                dev.vendor_id,
+                dev.device_id,
+                dev.class,
+                dev.subclass,
+                pci::command(dev.bus, dev.device, dev.function),
+                dev.class_name()
+            );
+            pci::for_each_bar(dev.bus, dev.device, dev.function, |bar| {
+                let kind = if bar.is_io {
+                    "io"
+                } else if bar.is_64bit {
+                    "mem64"
+                } else {
+                    "mem32"
+                };
+                serial_println!("[PCI]   BAR{}: {} 0x{:x}", bar.index, kind, bar.address);
+            });
+            let mut caps = [0u8; 16];
+            let cap_count = pci::capabilities(dev.bus, dev.device, dev.function, &mut caps);
+            if cap_count > 0 {
+                serial_print!("[PCI]   caps:");
+                for i in 0..cap_count {
+                    serial_print!(" {}", pci::capability_name(caps[i]));
+                }
+                serial_println!();
+            }
+        });
+        serial_println!("[PCI] devices={}", pci_count);
         if let Some(info) = acpi::info() {
             serial_println!(
                 "[ACPI] rsdp=0x{:x} rev={} tables={} fadt={} madt={} hpet={} mcfg={} cpus={} ioapics={} lapic=0x{:x} ioapic=0x{:x}",

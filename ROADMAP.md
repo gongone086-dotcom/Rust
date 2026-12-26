@@ -1,8 +1,8 @@
 # RustOS — خريطة التطوير (Roadmap)
 
-> الحالة الحالية: **v2.6.0** — نواة x86_64 أحادية النواة (Uniprocessor) بـ Ring 3 multi-process،
+> الحالة الحالية: **v2.7.0** — نواة x86_64 أحادية النواة (Uniprocessor) بـ Ring 3 multi-process،
 > إدارة ذاكرة افتراضية/فيزيائية، جدولة استباقية، IPC، RamFS، ELF64، وسجل تدقيق HMAC-SHA256،
-> مع توسيع ديناميكي للـKernel Heap وOOM handler وCrashRecord، ودعم ELF PIE (ET_DYN + ASLR)، تعداد PCI، واكتشاف جداول ACPI.
+> مع توسيع ديناميكي للـKernel Heap وOOM handler وCrashRecord، ودعم ELF PIE (ET_DYN + ASLR)، تعداد PCI، واكتشاف جداول ACPI، وBARs/Capabilities لأجهزة PCI.
 >
 > الرموز: ✅ منفّذ ومغطّى باختبار — 🟡 جزئي/أساس موجود — ⛔ مخطط (لم يبدأ)
 
@@ -57,7 +57,7 @@
 
 | التعريف | الحالة | ملاحظات |
 |---|---|---|
-| PCIe | 🟡 | تعداد PCI عبر آلية #1 (`0xCF8/0xCFC`) + أمر `lspci` (v2.5.0)؛ المطلوب ECAM (MCFG من ACPI) + BARs + MSI/MSI-X. |
+| PCIe | 🟡 | تعداد PCI عبر آلية #1 (`0xCF8/0xCFC`) + `lspci` (v2.5.0)، وBARs (mem32/64 + io) + capabilities + command register (v2.7.0)؛ المطلوب ECAM (MCFG) + MSI/MSI-X + تشغيل درايفرات. |
 | ACPI | 🟡 | اكتشاف RSDP/RSDT/XSDT وتحليل FACP/MADT/HPET/MCFG + أمر `acpi` (v2.6.0)؛ المطلوب تشغيل IOAPIC/HPET وإدارة الطاقة والإطفاء. |
 | USB / xHCI | ⛔ | يحتاج PCIe + مؤقت عالي الدقة. |
 | USB HID | ⛔ | ماوس/كيبورد فوق xHCI. |
@@ -123,7 +123,8 @@
 - ✅ إضافات v2.4.0: Kernel Heap Expansion (ديناميكي) + OOM/`alloc_error_handler` + `CrashRecord`.
 - ✅ إضافات v2.5.0: ELF PIE (`ET_DYN` + ASLR base) + تعداد PCI وأمر `lspci`.
 - ✅ إضافات v2.6.0: اكتشاف وتحليل جداول ACPI (RSDP/RSDT/XSDT، MADT، HPET، MCFG) + أمر `acpi`.
-- ⏭️ التالي: تشغيل IOAPIC/HPET (بدل PIC/PIT) + ECAM/BARs + KPTI + Threads/Signals + `.so` dynamic linker.
+- ✅ إضافات v2.7.0: BARs (mem32/mem64/io) + capabilities + command register + `lspci` موسّع.
+- ⏭️ التالي: تشغيل IOAPIC/HPET (بدل PIC/PIT) + ECAM + أول درايفر تخزين (AHCI) + KPTI + Threads/Signals.
 - **معيار القبول**: كل اختبارات `test-*` خضراء + اختبارات جديدة لـ threads/ELF PIE/OOM.
 
 ### Phase 2 — Hardware Foundation

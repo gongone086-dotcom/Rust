@@ -69,6 +69,53 @@ pub fn read_config_u32(bus: u8, device: u8, function: u8, offset: u8) -> u32 {
     }
 }
 
+/// Writes a 32-bit dword to PCI configuration space of `(bus, device, function)`.
+pub fn write_config_u32(bus: u8, device: u8, function: u8, offset: u8, value: u32) {
+    let address = 0x8000_0000u32
+        | ((bus as u32) << 16)
+        | ((device as u32) << 11)
+        | ((function as u32) << 8)
+        | ((offset as u32) & 0xFC);
+    unsafe {
+        let mut addr_port: Port<u32> = Port::new(CONFIG_ADDRESS);
+        let mut data_port: Port<u32> = Port::new(CONFIG_DATA);
+        addr_port.write(address);
+        data_port.write(value);
+    }
+}
+
+/// Reads the 16-bit PCI command register (offset 0x04).
+pub fn command(bus: u8, device: u8, function: u8) -> u16 {
+    (read_config_u32(bus, device, function, 0x04) & 0xFFFF) as u16
+}
+
+/// Reads the 16-bit PCI status register (offset 0x06).
+pub fn status(bus: u8, device: u8, function: u8) -> u16 {
+    (read_config_u32(bus, device, function, 0x04) >> 16) as u16
+}
+
+/// Sets command-register bits (e.g. IO space, memory space, bus master) via read-modify-write.
+pub fn set_command_bits(bus: u8, device: u8, function: u8, bits: u16) {
+    let reg = read_config_u32(bus, device, function, 0x04);
+    let new_cmd = ((reg & 0xFFFF) as u16) | bits;
+    write_config_u32(bus, device, function, 0x04, (reg & 0xFFFF_0000) | new_cmd as u32);
+}
+
+/// Enables memory-space decoding (command bit 1) for a device.
+pub fn enable_memory_space(bus: u8, device: u8, function: u8) {
+    set_command_bits(bus, device, function, 0x0002);
+}
+
+/// Enables I/O-space decoding (command bit 0) for a device.
+pub fn enable_io_space(bus: u8, device: u8, function: u8) {
+    set_command_bits(bus, device, function, 0x0001);
+}
+
+/// Enables bus-master DMA (command bit 2) for a device.
+pub fn enable_bus_master(bus: u8, device: u8, function: u8) {
+    set_command_bits(bus, device, function, 0x0004);
+}
+
 /// Reads the 16-bit vendor ID of a PCI function (`0xFFFF` means no device present).
 pub fn vendor_id(bus: u8, device: u8, function: u8) -> u16 {
     (read_config_u32(bus, device, function, 0) & 0xFFFF) as u16
@@ -120,15 +167,135 @@ pub fn scan(mut visit: impl FnMut(PciDevice)) -> usize {
     })
 }
 
-/// Self-test: on QEMU (i440fx/q35) enumeration must find the Intel host bridge and the ISA
-/// bridge, proving configuration-space reads return consistent IDs.
+/// Decoded Base Address Register (BAR) of a PCI function.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PciBar {
+    pub index: u8,
+    pub address: u64,
+    pub is_io: bool,
+    pub is_64bit: bool,
+    pub prefetchable: bool,
+}
+
+/// Decodes BAR `bar_index` (0..6) from configuration space. Returns `None` when the BAR is
+/// unimplemented/zero or uses an unsupported type (e.g. 64-bit upper half index).
+pub fn read_bar(bus: u8, device: u8, function: u8, bar_index: u8) -> Option<PciBar> {
+    if bar_index >= 6 {
+        return None;
+    }
+    let header = ((read_config_u32(bus, device, function, 0x0C) >> 16) & 0xFF) as u8;
+    let htype = header & 0x7F;
+    if htype != 0 && htype != 1 {
+        return None;
+    }
+    let reg = 0x10 + bar_index * 4;
+    let value = read_config_u32(bus, device, function, reg);
+    if value == 0 {
+        return None;
+    }
+    if (value & 0x1) != 0 {
+        return Some(PciBar {
+            index: bar_index,
+            address: (value & !0x3) as u64,
+            is_io: true,
+            is_64bit: false,
+            prefetchable: false,
+        });
+    }
+    let bar_type = (value >> 1) & 0x3;
+    let prefetchable = (value & 0x8) != 0;
+    match bar_type {
+        0x0 => Some(PciBar {
+            index: bar_index,
+            address: (value & !0xF) as u64,
+            is_io: false,
+            is_64bit: false,
+            prefetchable,
+        }),
+        0x2 if bar_index < 5 => {
+            let high = read_config_u32(bus, device, function, reg + 4) as u64;
+            Some(PciBar {
+                index: bar_index,
+                address: (high << 32) | (value & !0xF) as u64,
+                is_io: false,
+                is_64bit: true,
+                prefetchable,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Iterates all non-empty BARs of a function, skipping the upper half of 64-bit BARs.
+pub fn for_each_bar(bus: u8, device: u8, function: u8, mut visit: impl FnMut(PciBar)) {
+    let mut index = 0u8;
+    while index < 6 {
+        if let Some(bar) = read_bar(bus, device, function, index) {
+            visit(bar);
+            index += if bar.is_64bit { 2 } else { 1 };
+        } else {
+            index += 1;
+        }
+    }
+}
+
+/// Reads the linked list of PCI capability IDs starting at offset 0x34 into `out`.
+/// Returns the number of capabilities found (0 when status bit 4 "capabilities list" is clear).
+pub fn capabilities(bus: u8, device: u8, function: u8, out: &mut [u8; 16]) -> usize {
+    if (status(bus, device, function) & 0x10) == 0 {
+        return 0;
+    }
+    let mut ptr = (read_config_u32(bus, device, function, 0x34) & 0xFF) as u8;
+    let mut visited = [0u8; 32];
+    let mut visited_len = 0usize;
+    let mut count = 0usize;
+    while ptr >= 0x40 && (ptr as usize) < 0x100 && count < out.len() {
+        if visited[..visited_len].contains(&ptr) {
+            break;
+        }
+        visited[visited_len] = ptr;
+        visited_len += 1;
+        let cap = read_config_u32(bus, device, function, ptr & 0xFC);
+        out[count] = (cap & 0xFF) as u8;
+        count += 1;
+        ptr = ((cap >> 8) & 0xFF) as u8;
+    }
+    count
+}
+
+/// Human-readable name for a PCI capability ID.
+pub fn capability_name(id: u8) -> &'static str {
+    match id {
+        0x01 => "PM",
+        0x03 => "VPD",
+        0x05 => "MSI",
+        0x06 => "CompactPCI-HotSwap",
+        0x07 => "PCI-X",
+        0x09 => "Vendor",
+        0x0B => "Subsystem-Vendor",
+        0x0D => "PCI-Bridge",
+        0x0E => "PCI-Advanced-Features",
+        0x10 => "PCIe",
+        0x11 => "MSI-X",
+        0x12 => "SATA",
+        _ => "Cap",
+    }
+}
+
+/// Self-test: on QEMU (i440fx/q35) enumeration must find the Intel host bridge, the ISA
+/// bridge, and the VGA device with at least one memory BAR decoded from configuration space.
 pub fn self_test() -> bool {
     let mut count = 0usize;
     let mut has_intel = false;
     let mut has_host_bridge = false;
     let mut has_isa_bridge = false;
+    let mut has_vga_mem_bar = false;
+    let mut first_dev: Option<(u8, u8, u8)> = None;
     scan(|dev| {
         count += 1;
+        if first_dev.is_none() {
+            first_dev = Some((dev.bus, dev.device, dev.function));
+        }
         if dev.vendor_id == 0x8086 {
             has_intel = true;
         }
@@ -138,6 +305,30 @@ pub fn self_test() -> bool {
         if dev.class == 0x06 && dev.subclass == 0x01 {
             has_isa_bridge = true;
         }
+        if dev.class == 0x03 && dev.subclass == 0x00 {
+            for_each_bar(dev.bus, dev.device, dev.function, |bar| {
+                if !bar.is_io && bar.address != 0 {
+                    has_vga_mem_bar = true;
+                }
+            });
+        }
     });
-    count >= 2 && has_intel && has_host_bridge && has_isa_bridge
+    // Command-register round trip on the first device: enable IO/memory/bus-master bits,
+    // verify they read back, then restore the original command/status dword.
+    let cmd_roundtrip_ok = match first_dev {
+        Some((bus, device, function)) => {
+            let orig_dword = read_config_u32(bus, device, function, 0x04);
+            let orig_cmd = (orig_dword & 0xFFFF) as u16;
+            enable_io_space(bus, device, function);
+            enable_memory_space(bus, device, function);
+            enable_bus_master(bus, device, function);
+            let new_cmd = command(bus, device, function);
+            let bits_ok = (new_cmd & 0x0007) == 0x0007;
+            write_config_u32(bus, device, function, 0x04, orig_dword);
+            let restored_ok = command(bus, device, function) == orig_cmd;
+            bits_ok && restored_ok
+        }
+        None => false,
+    };
+    count >= 2 && has_intel && has_host_bridge && has_isa_bridge && has_vga_mem_bar && cmd_roundtrip_ok
 }

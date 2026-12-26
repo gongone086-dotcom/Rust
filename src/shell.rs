@@ -400,7 +400,7 @@ fn cmd_crash() {
 fn cmd_lspci() {
     let count = pci::scan(|dev| {
         println!(
-            "{:02x}:{:02x}.{} {:04x}:{:04x} class={:02x}:{:02x} prog_if={:02x} ({})",
+            "{:02x}:{:02x}.{} {:04x}:{:04x} class={:02x}:{:02x} prog_if={:02x} cmd=0x{:04x} ({})",
             dev.bus,
             dev.device,
             dev.function,
@@ -409,10 +409,11 @@ fn cmd_lspci() {
             dev.class,
             dev.subclass,
             dev.prog_if,
+            pci::command(dev.bus, dev.device, dev.function),
             dev.class_name()
         );
         serial_println!(
-            "{:02x}:{:02x}.{} {:04x}:{:04x} class={:02x}:{:02x} prog_if={:02x} ({})",
+            "{:02x}:{:02x}.{} {:04x}:{:04x} class={:02x}:{:02x} prog_if={:02x} cmd=0x{:04x} ({})",
             dev.bus,
             dev.device,
             dev.function,
@@ -421,8 +422,42 @@ fn cmd_lspci() {
             dev.class,
             dev.subclass,
             dev.prog_if,
+            pci::command(dev.bus, dev.device, dev.function),
             dev.class_name()
         );
+        pci::for_each_bar(dev.bus, dev.device, dev.function, |bar| {
+            let kind = if bar.is_io {
+                "io"
+            } else if bar.is_64bit {
+                "mem64"
+            } else {
+                "mem32"
+            };
+            let pf = if bar.prefetchable { " prefetch" } else { "" };
+            println!(
+                "    BAR{}: {} 0x{:x}{}",
+                bar.index, kind, bar.address, pf
+            );
+            serial_println!(
+                "    BAR{}: {} 0x{:x}{}",
+                bar.index,
+                kind,
+                bar.address,
+                pf
+            );
+        });
+        let mut caps = [0u8; 16];
+        let cap_count = pci::capabilities(dev.bus, dev.device, dev.function, &mut caps);
+        if cap_count > 0 {
+            print!("    caps:");
+            serial_print!("    caps:");
+            for i in 0..cap_count {
+                print!(" {}", pci::capability_name(caps[i]));
+                serial_print!(" {}", pci::capability_name(caps[i]));
+            }
+            println!();
+            serial_println!();
+        }
     });
     println!("PCI devices: {}", count);
     serial_println!("PCI devices: {}", count);

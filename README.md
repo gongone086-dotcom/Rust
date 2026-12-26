@@ -1,6 +1,15 @@
-# RustOS Secure Kernel (x86_64) — v2.6.0
+# RustOS Secure Kernel (x86_64) — v2.7.0
 
 نواة `no_std` مكتوبة بلغة Rust لمعمارية `x86_64`، تم التحقق من بنائها بدون تحذيرات (`RUSTFLAGS="-D warnings"`) وتشغيلها فعليًا على QEMU وGitHub Actions مع 6 حزم اختبار سريعة عبر `isa-debug-exit`.
+
+## جديد `v2.7.0` — PCI BARs وCapabilities
+
+1. **فك تشفير BARs (`pci::read_bar` / `for_each_bar`)**: BARs من نوع I/O وMemory 32/64-bit مع خاصية prefetchable، وتخطي النصف العلوي من BARs الـ64-bit.
+2. **قائمة Capabilities (`pci::capabilities`)**: تتبّع سلسلة القدرات من offset `0x34` مع حماية من الحلقات، وأسماء (PM, MSI, MSI-X, PCIe, SATA, Vendor...).
+3. **قراءة/كتابة Command Register**: `command`, `status`, `set_command_bits`, `enable_memory_space`, `enable_io_space`, `enable_bus_master`, `write_config_u32` — أساس تشغيل أي درايفر لاحقاً.
+4. **أمر `lspci` مُوسّع**: يعرض لكل جهاز الـBARs (`BAR0: mem32 0xfd000000` / `io 0xc040`) وقائمة الـcaps.
+5. **تحقق فعلي على QEMU**: `pci::self_test` يتحقق من Host/ISA bridge + وجود VGA بـmemory BAR + round-trip لبتات الـcommand register. على i440fx: VGA `1234:1111` BAR0 `0xfd000000` وe1000 `8086:100e` BAR0 `0xfebc0000`/BAR1 io `0xc000`. على q35: `caps: PM MSI PCIe MSI-X` لكرت الشبكة و`MSI SATA` لـAHCI وMCFG موجود (`mcfg=true`).
+6. **Serial dump في `test-boot`**: أسطر `[PCI]` لكل جهاز مع BARs وcaps.
 
 ## جديد `v2.6.0` — أساس ACPI
 
