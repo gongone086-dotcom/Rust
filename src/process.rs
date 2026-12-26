@@ -6,7 +6,7 @@ use x86_64::instructions::interrupts;
 use x86_64::VirtAddr;
 
 /// Maximum concurrent processes in the scheduler table.
-pub const MAX_PROCESSES: usize = 20;
+pub const MAX_PROCESSES: usize = 32;
 
 /// Timer ticks per round-robin preemptive quantum.
 pub const TIME_SLICE_TICKS: u64 = 5;
@@ -31,6 +31,10 @@ pub const CAP_SET_TLS: u64 = 1 << 16;
 pub const CAP_SIGACTION: u64 = 1 << 17;
 pub const CAP_SIGRETURN: u64 = 1 << 18;
 pub const CAP_SIGPROCMASK: u64 = 1 << 19;
+pub const CAP_UDP_SEND: u64 = 1 << 20;
+pub const CAP_UDP_RECV: u64 = 1 << 21;
+pub const CAP_DNS_RESOLVE: u64 = 1 << 22;
+pub const CAP_NET_INFO: u64 = 1 << 23;
 
 pub const CAPS_ALL: u64 = u64::MAX;
 pub const CAPS_STANDARD_USER: u64 = CAP_WRITE
@@ -51,7 +55,11 @@ pub const CAPS_STANDARD_USER: u64 = CAP_WRITE
     | CAP_SET_TLS
     | CAP_SIGACTION
     | CAP_SIGRETURN
-    | CAP_SIGPROCMASK;
+    | CAP_SIGPROCMASK
+    | CAP_UDP_SEND
+    | CAP_UDP_RECV
+    | CAP_DNS_RESOLVE
+    | CAP_NET_INFO;
 /// Restricted sandbox profile (deliberately denies mmap/brk/ipc/read).
 pub const CAPS_SANDBOX_USER: u64 = CAP_WRITE | CAP_GETPID | CAP_EXIT;
 

@@ -1,4 +1,4 @@
-use crate::{ipc, keyboard, memory, process, security_log, serial, signal};
+use crate::{ipc, keyboard, memory, net, process, security_log, serial, signal};
 use x86_64::VirtAddr;
 
 pub const SYS_WRITE: u64 = 1;
@@ -20,6 +20,10 @@ pub const SYS_SET_TLS: u64 = 16;
 pub const SYS_SIGACTION: u64 = 17;
 pub const SYS_SIGRETURN: u64 = 18;
 pub const SYS_SIGPROCMASK: u64 = 19;
+pub const SYS_UDP_SEND: u64 = 20;
+pub const SYS_UDP_RECV: u64 = 21;
+pub const SYS_DNS_RESOLVE: u64 = 22;
+pub const SYS_NET_INFO: u64 = 23;
 
 pub const MAX_WRITE_LEN: usize = 256;
 pub const MAX_READ_LEN: usize = 256;
@@ -43,7 +47,7 @@ pub extern "C" fn syscall_dispatch_c(
     arg1: u64,
     arg2: u64,
     arg3: u64,
-    _arg4: u64,
+    arg4: u64,
 ) -> u64 {
     // Capture the user return context published by the syscall entry stub so a pending
     // handled signal (or SYS_SIGRETURN) can rewrite RIP/RSP/RFLAGS/RDI before we return.
@@ -57,7 +61,7 @@ pub extern "C" fn syscall_dispatch_c(
                 .map_err(|_| SyscallError::InvalidAddress)
         }
     } else {
-        dispatch(number, arg1, arg2, arg3)
+        dispatch(number, arg1, arg2, arg3, arg4)
     };
     let value = match result {
         Ok(val) => val,
@@ -71,7 +75,13 @@ pub extern "C" fn syscall_dispatch_c(
 
 /// Dispatches a syscall with capability allowlist enforcement, SMAP-safe user copies,
 /// and strict `W^X` validation.
-pub fn dispatch(number: u64, arg1: u64, arg2: u64, arg3: u64) -> Result<u64, SyscallError> {
+pub fn dispatch(
+    number: u64,
+    arg1: u64,
+    arg2: u64,
+    arg3: u64,
+    arg4: u64,
+) -> Result<u64, SyscallError> {
     if !matches!(
         number,
         SYS_WRITE
@@ -93,6 +103,10 @@ pub fn dispatch(number: u64, arg1: u64, arg2: u64, arg3: u64) -> Result<u64, Sys
             | SYS_SIGACTION
             | SYS_SIGRETURN
             | SYS_SIGPROCMASK
+            | SYS_UDP_SEND
+            | SYS_UDP_RECV
+            | SYS_DNS_RESOLVE
+            | SYS_NET_INFO
     ) {
         security_log::record(
             security_log::Severity::Warning,
@@ -268,6 +282,96 @@ pub fn dispatch(number: u64, arg1: u64, arg2: u64, arg3: u64) -> Result<u64, Sys
             Ok(process::set_current_sig_mask(arg1))
         }
         SYS_SIGRETURN => Err(SyscallError::InvalidSyscall),
+        SYS_UDP_SEND => {
+            // SYS_UDP_SEND(dst_ip, dst_port, ptr, len): send a UDP datagram from the
+            // per-process source port 50000 + PID.
+            let dst_ip = arg1 as u32;
+            let dst_port = arg2 as u16;
+            let len = arg4 as usize;
+            if len == 0 || len > 1472 {
+                return Err(SyscallError::InvalidLength);
+            }
+            let mut kbuf = [0u8; 1472];
+            if memory::copy_from_user(arg3, &mut kbuf[..len]).is_err() {
+                return Err(SyscallError::InvalidAddress);
+            }
+            let pid = process::current_pid().map(|p| p.0).unwrap_or(0);
+            let src_port = 50000u16.wrapping_add((pid as u16) & 0x0FFF);
+            if net::udp_send(dst_ip, src_port, dst_port, &kbuf[..len]) {
+                Ok(len as u64)
+            } else {
+                Err(SyscallError::IoError)
+            }
+        }
+        SYS_UDP_RECV => {
+            // SYS_UDP_RECV(port, ptr, max_len): receive one UDP datagram on `port`.
+            let port = arg1 as u16;
+            let max_len = arg3 as usize;
+            if max_len == 0 || max_len > 1472 {
+                return Err(SyscallError::InvalidLength);
+            }
+            let mut kbuf = [0u8; 1472];
+            match net::udp_recv(port, &mut kbuf[..max_len], 100) {
+                Some((_sip, _sport, n)) => {
+                    if memory::copy_to_user(arg2, &kbuf[..n]).is_err() {
+                        return Err(SyscallError::InvalidAddress);
+                    }
+                    Ok(n as u64)
+                }
+                None => Err(SyscallError::Again),
+            }
+        }
+        SYS_DNS_RESOLVE => {
+            // SYS_DNS_RESOLVE(name_ptr, name_len, out_ip_ptr): resolve an A record into
+            // a 4-byte network-order IPv4 address.
+            let name_len = arg2 as usize;
+            if name_len == 0 || name_len > 253 {
+                return Err(SyscallError::InvalidLength);
+            }
+            let mut kbuf = [0u8; 253];
+            if memory::copy_from_user(arg1, &mut kbuf[..name_len]).is_err() {
+                return Err(SyscallError::InvalidAddress);
+            }
+            let Ok(name) = core::str::from_utf8(&kbuf[..name_len]) else {
+                return Err(SyscallError::InvalidAddress);
+            };
+            match net::dns_resolve(name, 3000) {
+                Some(ip) => {
+                    if memory::copy_to_user(arg3, &ip.to_be_bytes()).is_err() {
+                        return Err(SyscallError::InvalidAddress);
+                    }
+                    Ok(0)
+                }
+                None => Err(SyscallError::IoError),
+            }
+        }
+        SYS_NET_INFO => {
+            // SYS_NET_INFO(out_ptr, out_len): 32-byte network status snapshot:
+            // [0..4] ip, [4..8] gw, [8..12] dns, [12..18] mac, [18] link_up,
+            // [19] dhcp_ok, [20] arp_ok, [21] icmp_ok, [22] dns_ok, [23] present,
+            // [24..28] lease_secs, [28..32] dns_ip (all u32 big-endian).
+            if (arg2 as usize) < 32 {
+                return Err(SyscallError::InvalidLength);
+            }
+            let st = net::status();
+            let mut info = [0u8; 32];
+            info[0..4].copy_from_slice(&st.ip.to_be_bytes());
+            info[4..8].copy_from_slice(&st.gateway.to_be_bytes());
+            info[8..12].copy_from_slice(&st.dns.to_be_bytes());
+            info[12..18].copy_from_slice(&st.mac);
+            info[18] = st.link_up as u8;
+            info[19] = st.dhcp_ok as u8;
+            info[20] = st.arp_ok as u8;
+            info[21] = st.icmp_ok as u8;
+            info[22] = st.dns_ok as u8;
+            info[23] = st.present as u8;
+            info[24..28].copy_from_slice(&st.lease_secs.to_be_bytes());
+            info[28..32].copy_from_slice(&st.dns_ip.to_be_bytes());
+            if memory::copy_to_user(arg1, &info).is_err() {
+                return Err(SyscallError::InvalidAddress);
+            }
+            Ok(32)
+        }
         SYS_WAITPID => {
             let pid = arg1 as u32;
             if pid == 0 {
@@ -377,14 +481,14 @@ pub fn dispatch(number: u64, arg1: u64, arg2: u64, arg3: u64) -> Result<u64, Sys
 /// Non-destructive boot self-test verifying pointer validation, overflow safety,
 /// W^X mmap rejection, PID query, and unknown syscall rejection.
 pub fn self_test() -> (bool, bool, bool, bool, bool) {
-    let kernel_ptr_blocked = dispatch(SYS_WRITE, 0xb8000, 8, 0) == Err(SyscallError::InvalidAddress);
-    let unmapped_gap_blocked = dispatch(SYS_WRITE, memory::USER_CODE_PAGE + 4096, 8, 0)
+    let kernel_ptr_blocked = dispatch(SYS_WRITE, 0xb8000, 8, 0, 0) == Err(SyscallError::InvalidAddress);
+    let unmapped_gap_blocked = dispatch(SYS_WRITE, memory::USER_CODE_PAGE + 4096, 8, 0, 0)
         == Err(SyscallError::InvalidAddress);
     let addr_overflow_blocked =
-        dispatch(SYS_WRITE, u64::MAX - 4, 16, 0) == Err(SyscallError::InvalidAddress);
+        dispatch(SYS_WRITE, u64::MAX - 4, 16, 0, 0) == Err(SyscallError::InvalidAddress);
     // W^X rejection: PROT_WRITE (2) | PROT_EXEC (4) must be denied.
-    let wx_blocked = dispatch(SYS_MMAP, 0, 4096, 6) == Err(SyscallError::PermissionDenied);
-    let unknown_blocked = dispatch(999, 0, 0, 0) == Err(SyscallError::InvalidSyscall);
+    let wx_blocked = dispatch(SYS_MMAP, 0, 4096, 6, 0) == Err(SyscallError::PermissionDenied);
+    let unknown_blocked = dispatch(999, 0, 0, 0, 0) == Err(SyscallError::InvalidSyscall);
 
     (
         kernel_ptr_blocked,
@@ -409,25 +513,25 @@ pub fn self_test_ipc_safety() -> bool {
     }
 
     // Queue one message on the shared channel 0.
-    if dispatch(SYS_IPC_SEND, 0, send_ptr, payload.len() as u64) != Ok(payload.len() as u64) {
+    if dispatch(SYS_IPC_SEND, 0, send_ptr, payload.len() as u64, 0) != Ok(payload.len() as u64) {
         return false;
     }
 
     // 1. Invalid (kernel) destination pointer: rejected, message stays queued.
-    let invalid_dst = dispatch(SYS_IPC_RECV, 0, 0xb8000, 64) == Err(SyscallError::InvalidAddress);
+    let invalid_dst = dispatch(SYS_IPC_RECV, 0, 0xb8000, 64, 0) == Err(SyscallError::InvalidAddress);
     // 2. Too-small user buffer: rejected (no truncation), message stays queued.
     let small_dst =
-        dispatch(SYS_IPC_RECV, 0, memory::USER_STACK_PAGE, 4) == Err(SyscallError::InvalidLength);
+        dispatch(SYS_IPC_RECV, 0, memory::USER_STACK_PAGE, 4, 0) == Err(SyscallError::InvalidLength);
     // 3. Valid receive delivers the complete payload into user memory.
     let recv_ok =
-        dispatch(SYS_IPC_RECV, 0, memory::USER_STACK_PAGE, 64) == Ok(payload.len() as u64);
+        dispatch(SYS_IPC_RECV, 0, memory::USER_STACK_PAGE, 64, 0) == Ok(payload.len() as u64);
     let Some(phys) = memory::translate_addr(VirtAddr::new(memory::USER_STACK_PAGE)) else {
         return false;
     };
     let src = (memory::phys_mem_offset() + phys.as_u64()).as_ptr::<u8>();
     let data_ok = unsafe { core::slice::from_raw_parts(src, payload.len()) == payload };
     // 4. Queue is now empty: the next receive reports 0 bytes.
-    let empty_ok = dispatch(SYS_IPC_RECV, 0, memory::USER_STACK_PAGE, 64) == Ok(0);
+    let empty_ok = dispatch(SYS_IPC_RECV, 0, memory::USER_STACK_PAGE, 64, 0) == Ok(0);
 
     invalid_dst && small_dst && recv_ok && data_ok && empty_ok
 }

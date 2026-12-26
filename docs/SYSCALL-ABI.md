@@ -1,4 +1,4 @@
-# RustOS Syscall ABI (v2.27.0)
+# RustOS Syscall ABI (v2.30.0)
 
 ## Calling convention
 Two entry points share the same dispatcher (`src/syscall.rs`):
@@ -12,6 +12,7 @@ Two entry points share the same dispatcher (`src/syscall.rs`):
 - **Arguments:** `rdi` (arg1), `rsi` (arg2), `rdx` (arg3), `r10` (arg4; reserved)
 - **Return:** `rax` — non-negative value on success, or a negative `SyscallError` code.
 - **Preserved:** all registers except `rax` (and `rcx`/`r11` clobbered by `syscall` itself).
+  Both entry paths save/restore the full user register set (`rdi/rsi/rdx/r8/r9/r10/rbx/rbp/r12-r15`).
 - **Interrupts:** disabled on entry; kernel re-enables user `IF` on return.
 
 ## Error codes (`#[repr(i64)] enum SyscallError`)
@@ -51,6 +52,10 @@ The kernel shell (PID 0) runs with `CAPS_ALL`. Denied calls are recorded in the 
 | 17 | `SYS_SIGACTION` | sig, handler, – | previous handler | `CAP_SIGACTION` |
 | 18 | `SYS_SIGRETURN` | – | 0 (restores saved context) | `CAP_SIGRETURN` |
 | 19 | `SYS_SIGPROCMASK` | mask, –, – | previous mask | `CAP_SIGPROCMASK` |
+| 20 | `SYS_UDP_SEND` | dst_ip, dst_port, ptr (arg4 = len) | bytes sent | `CAP_UDP_SEND` |
+| 21 | `SYS_UDP_RECV` | port, ptr, max_len | bytes received (or `-7 Again`) | `CAP_UDP_RECV` |
+| 22 | `SYS_DNS_RESOLVE` | name_ptr, name_len, out_ip_ptr | 0 (writes 4-byte IPv4) | `CAP_DNS_RESOLVE` |
+| 23 | `SYS_NET_INFO` | out_ptr, out_len | 32 | `CAP_NET_INFO` |
 
 ### Semantics
 - **Pointer validation:** every user buffer is validated page-by-page (`PRESENT|USER_ACCESSIBLE`,
@@ -97,6 +102,15 @@ The kernel shell (PID 0) runs with `CAPS_ALL`. Denied calls are recorded in the 
 - **`SYS_SET_TLS`:** sets the calling thread's `IA32_FS_BASE` (must be 0 or inside user space).
   The scheduler saves the value per PCB and reloads the MSR on every context switch, giving
   each thread an isolated TLS pointer (`fs:[0]` in user space).
+- **`SYS_UDP_SEND` / `SYS_UDP_RECV`:** `dst_ip` is an IPv4 address in network byte order as a `u32`
+  (e.g. `0x7F00_0001` = 127.0.0.1). Sends use the per-process source port `50000 + (PID & 0x0FFF)`.
+  `SYS_UDP_RECV` polls up to ~100 ms and returns `-7 (Again)` when no datagram arrived.
+  `127.0.0.1:7777` is an in-kernel UDP echo service (payload echoed back to the sender port).
+- **`SYS_DNS_RESOLVE`:** resolves a DNS A record via the configured server (DHCP option 6) and
+  writes the 4-byte IPv4 address in network byte order to `out_ip_ptr`; `IoError` on failure.
+- **`SYS_NET_INFO`:** copies a 32-byte snapshot: `[0..4] ip, [4..8] gateway, [8..12] dns,
+  [12..18] mac, [18] link_up, [19] dhcp_ok, [20] arp_ok, [21] icmp_ok, [22] dns_ok, [23] present,
+  [24..28] lease_secs, [28..32] dns_ip` (u32 fields big-endian).
 - **PIE/ELF:** `ET_EXEC` loads at link addresses; `ET_DYN` loads at a randomized page-aligned
   base in `0x4110_0000..0x41C0_0000` (ChaCha20 DRBG). Entry must be inside a file-backed
   executable `PT_LOAD`; overlapping segments sharing a page are merged with strict W^X.

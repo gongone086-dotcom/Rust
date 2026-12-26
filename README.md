@@ -1,6 +1,14 @@
-# RustOS Secure Kernel (x86_64) — v2.29.0
+# RustOS Secure Kernel (x86_64) — v2.30.0
 
 نواة `no_std` مكتوبة بلغة Rust لمعمارية `x86_64`، تم التحقق من بنائها دون تحذيرات (`RUSTFLAGS="-D warnings"`) وتشغيلها فعليًا على QEMU وGitHub Actions مع 6 حزم اختبار سريعة عبر `isa-debug-exit`.
+
+## جديد `v2.30.0` — Socket API (UDP/DNS/NET_INFO) + Loopback + تطبيق Ring 3 شبكي
+
+1. **Loopback داخل النواة**: `net::udp_send` إلى `127.0.0.1` يضع الحزم في طابور loopback (4 خانات)، والمنفذ `7777` خدمة echo تعيد الحمولة لمنفذ المرسل؛ و`udp_recv` يستهلك الطابور قبل استطلاع NIC.
+2. **4 syscalls جديدة**: `SYS_UDP_SEND (20)` بأربعة معاملات (arg4 في `r10`) من منفذ `50000 + (PID & 0xFFF)`، `SYS_UDP_RECV (21)` (استطلاع ~100ms وإرجاع `-7 Again` عند عدم وجود بيانات)، `SYS_DNS_RESOLVE (22)` (A record → 4 بايت IPv4)، `SYS_NET_INFO (23)` (لقطة 32 بايت: ip/gateway/dns/mac/flags/lease/dns_ip) — كلها ضمن `CAPS_STANDARD_USER`.
+3. **إصلاح ABI المسار السريع**: `SYSCALL/SYSRET` أصبح يحفظ/يستعيد كل سجلات المستخدم (`rdi/rsi/rdx/r8/r9/r10` إضافةً للموجود)، فلا يتغير إلا `rax` (و`rcx`/`r11`).
+4. **SDK + تطبيق Ring 3 جديد `net_app.elf`** (`userland/net_app`): يرسل `NET_UDP_ECHO_TEST` إلى `127.0.0.1:7777` ويستقبل الصدى (`NET_UDP_OK`)، يتحقق من `SYS_NET_INFO` (`NET_INFO_OK`)، ويجرّب DNS (`NET_DNS_OK`).
+5. **النتيجة**: `test-ring3`: `spawned=17 total_reaped=21` مع `NETAPP_START`/`NET_UDP_OK`/`NET_INFO_OK`/`NET_DNS_OK`، و`MAX_PROCESSES` ارتفع إلى 32.
 
 ## جديد `v2.29.0` — UDP + DHCP Client + DNS Resolver
 

@@ -38,6 +38,10 @@ pub const SYS_SET_TLS: u64 = 16;
 pub const SYS_SIGACTION: u64 = 17;
 pub const SYS_SIGRETURN: u64 = 18;
 pub const SYS_SIGPROCMASK: u64 = 19;
+pub const SYS_UDP_SEND: u64 = 20;
+pub const SYS_UDP_RECV: u64 = 21;
+pub const SYS_DNS_RESOLVE: u64 = 22;
+pub const SYS_NET_INFO: u64 = 23;
 
 // ---- Signal handler sentinels (v2.27.0) ----
 pub const SIG_DFL: u64 = 0;
@@ -81,6 +85,26 @@ pub unsafe fn syscall3(num: u64, a1: u64, a2: u64, a3: u64) -> i64 {
             in("rdi") a1,
             in("rsi") a2,
             in("rdx") a3,
+            lateout("rcx") _,
+            lateout("r11") _,
+            options(nostack)
+        );
+    }
+    ret
+}
+
+/// Raw 4-argument syscall (4th argument in `r10`).
+#[inline(always)]
+pub unsafe fn syscall4(num: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> i64 {
+    let ret: i64;
+    unsafe {
+        asm!(
+            "syscall",
+            inlateout("rax") num as i64 => ret,
+            in("rdi") a1,
+            in("rsi") a2,
+            in("rdx") a3,
+            in("r10") a4,
             lateout("rcx") _,
             lateout("r11") _,
             options(nostack)
@@ -269,6 +293,76 @@ pub fn sigprocmask(mask: u64) -> Result<u64, i64> {
 pub fn sigreturn() -> Result<(), i64> {
     match result(unsafe { syscall3(SYS_SIGRETURN, 0, 0, 0) }) {
         Ok(_) => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+// ---- Networking (v2.30.0) ----
+
+/// Loopback IPv4 address (127.0.0.1, network byte order as `u32`).
+pub const LOOPBACK_IP: u32 = 0x7F00_0001;
+/// UDP echo service port on the loopback address.
+pub const LOOPBACK_ECHO_PORT: u16 = 7777;
+
+/// Sends a UDP datagram from the per-process source port `50000 + PID` to
+/// `dst_ip:dst_port` (IPv4 address in network byte order as `u32`).
+pub fn udp_send(dst_ip: u32, dst_port: u16, data: &[u8]) -> Result<usize, i64> {
+    if data.is_empty() || data.len() > 1472 {
+        return Err(ERR_INVALID_LENGTH);
+    }
+    match result(unsafe {
+        syscall4(
+            SYS_UDP_SEND,
+            dst_ip as u64,
+            dst_port as u64,
+            data.as_ptr() as u64,
+            data.len() as u64,
+        )
+    }) {
+        Ok(n) => Ok(n as usize),
+        Err(e) => Err(e),
+    }
+}
+
+/// Receives one UDP datagram addressed to `port` into `buf` (waits up to ~100 ms,
+/// returning `ERR_AGAIN` when nothing arrived).
+pub fn udp_recv(port: u16, buf: &mut [u8]) -> Result<usize, i64> {
+    if buf.is_empty() || buf.len() > 1472 {
+        return Err(ERR_INVALID_LENGTH);
+    }
+    match result(unsafe {
+        syscall3(SYS_UDP_RECV, port as u64, buf.as_mut_ptr() as u64, buf.len() as u64)
+    }) {
+        Ok(n) => Ok(n as usize),
+        Err(e) => Err(e),
+    }
+}
+
+/// Resolves a DNS A record for `name`; returns the IPv4 address in host byte order
+/// (`10.0.2.15` -> `0x0A00_020F`).
+pub fn dns_resolve(name: &str) -> Result<u32, i64> {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() > 253 {
+        return Err(ERR_INVALID_LENGTH);
+    }
+    let mut ip = [0u8; 4];
+    match result(unsafe {
+        syscall3(
+            SYS_DNS_RESOLVE,
+            bytes.as_ptr() as u64,
+            bytes.len() as u64,
+            ip.as_mut_ptr() as u64,
+        )
+    }) {
+        Ok(_) => Ok(u32::from_be_bytes(ip)),
+        Err(e) => Err(e),
+    }
+}
+
+/// Reads a 32-byte network status snapshot (see `docs/SYSCALL-ABI.md`).
+pub fn net_info(out: &mut [u8; 32]) -> Result<usize, i64> {
+    match result(unsafe { syscall2(SYS_NET_INFO, out.as_mut_ptr() as u64, 32) }) {
+        Ok(n) => Ok(n as usize),
         Err(e) => Err(e),
     }
 }

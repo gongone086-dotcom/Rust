@@ -1154,18 +1154,18 @@ fn cmd_net() {
         st.lease_secs
     );
     println!(
-        "NET: dhcp_ok={} arp_ok={} icmp_ok={} dns_ok={} dns_ip={}.{}.{}.{} arp_req={} arp_rep={} icmp_tx={} icmp_rx={} udp_tx={} udp_rx={} frames_tx={} frames_rx={} tx_err={} rx_err={}",
+        "NET: dhcp_ok={} arp_ok={} icmp_ok={} dns_ok={} dns_ip={}.{}.{}.{} arp_req={} arp_rep={} icmp_tx={} icmp_rx={} udp_tx={} udp_rx={} loopback={} frames_tx={} frames_rx={} tx_err={} rx_err={}",
         st.dhcp_ok, st.arp_ok, st.icmp_ok, st.dns_ok,
         (st.dns_ip >> 24) & 0xFF, (st.dns_ip >> 16) & 0xFF, (st.dns_ip >> 8) & 0xFF, st.dns_ip & 0xFF,
         st.arp_requests, st.arp_replies, st.icmp_sent, st.icmp_replies,
-        st.udp_sent, st.udp_received, st.frames_tx, st.frames_rx, tx_err, rx_err
+        st.udp_sent, st.udp_received, st.loopback_packets, st.frames_tx, st.frames_rx, tx_err, rx_err
     );
     serial_println!(
-        "NET: dhcp_ok={} arp_ok={} icmp_ok={} dns_ok={} dns_ip={}.{}.{}.{} arp_req={} arp_rep={} icmp_tx={} icmp_rx={} udp_tx={} udp_rx={} frames_tx={} frames_rx={} tx_err={} rx_err={}",
+        "NET: dhcp_ok={} arp_ok={} icmp_ok={} dns_ok={} dns_ip={}.{}.{}.{} arp_req={} arp_rep={} icmp_tx={} icmp_rx={} udp_tx={} udp_rx={} loopback={} frames_tx={} frames_rx={} tx_err={} rx_err={}",
         st.dhcp_ok, st.arp_ok, st.icmp_ok, st.dns_ok,
         (st.dns_ip >> 24) & 0xFF, (st.dns_ip >> 16) & 0xFF, (st.dns_ip >> 8) & 0xFF, st.dns_ip & 0xFF,
         st.arp_requests, st.arp_replies, st.icmp_sent, st.icmp_replies,
-        st.udp_sent, st.udp_received, st.frames_tx, st.frames_rx, tx_err, rx_err
+        st.udp_sent, st.udp_received, st.loopback_packets, st.frames_tx, st.frames_rx, tx_err, rx_err
     );
 }
 

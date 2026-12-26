@@ -23,9 +23,10 @@ global_asm!(
     //   rcx = user RIP, r11 = user RFLAGS, rax = syscall number
     //   rdi = arg1, rsi = arg2, rdx = arg3, r10 = arg4
     //   IF/DF/TF/AC are cleared by IA32_FMASK.
+    // Per the ABI, every user register except rax (and rcx/r11, clobbered by `syscall`)
+    // is preserved across the call, so all of them are saved on the kernel stack.
     "mov [rip + SAVED_USER_RSP], rsp",
     "mov rsp, [rip + CURRENT_KERNEL_RSP]",
-    // Build a clean kernel stack frame saving user RSP, RIP(rcx), RFLAGS(r11), and regs.
     "push r11",
     "push rcx",
     "push qword ptr [rip + SAVED_USER_RSP]",
@@ -36,7 +37,14 @@ global_asm!(
     "push r14",
     "push r15",
     "push rdi",
-    // Publish the user return context for signal delivery (r9 is free scratch here).
+    "push rsi",
+    "push rdx",
+    "push r8",
+    "push r9",
+    "push r10",
+    // 15 pushes (120 bytes) + 8 bytes pad keep RSP 16-byte aligned before `call`.
+    "sub rsp, 8",
+    // Publish the user return context for signal delivery (r9 is saved on the stack).
     "mov r9, rcx",
     "mov [rip + RET_RIP], r9",
     "mov r9, r11",
@@ -54,8 +62,13 @@ global_asm!(
     "mov rdi, rax",
     "cld",
     "call syscall_dispatch_c",
-    // 10 pushes (80 bytes) keep RSP 16-byte aligned before `call`; restore user registers
-    // and apply any return-context changes (signal handler entry or SYS_SIGRETURN).
+    "add rsp, 8",
+    // Restore user registers (rdi may be replaced for signal delivery / SYS_SIGRETURN).
+    "pop r10",
+    "pop r9",
+    "pop r8",
+    "pop rdx",
+    "pop rsi",
     "pop rdi",
     "mov rdi, [rip + RET_RDI]",
     "pop r15",

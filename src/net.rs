@@ -1,4 +1,4 @@
-//! Minimal network stack over the e1000 NIC (v2.29.0): Ethernet II framing, ARP
+//! Minimal network stack over the e1000 NIC (v2.30.0): Ethernet II framing, ARP
 //! request/reply with a small cache, IPv4, ICMP echo ("ping"), UDP, a DHCP client
 //! (DISCOVER/OFFER/REQUEST/ACK) and a DNS A-record resolver. Polling-based and synchronous;
 //! defaults match QEMU user-mode networking (guest 10.0.2.15/24, gateway 10.0.2.2,
@@ -13,7 +13,12 @@ pub const OUR_IP: u32 = 0x0A00_020F; // 10.0.2.15
 pub const GATEWAY_IP: u32 = 0x0A00_0202; // 10.0.2.2
 /// Default DNS server of QEMU user-mode networking.
 pub const DNS_IP: u32 = 0x0A00_0203; // 10.0.2.3
+/// Loopback address (127.0.0.1) handled entirely inside the kernel network stack.
+pub const LOOPBACK_IP: u32 = 0x7F00_0001;
+/// UDP echo service port on the loopback address (self-tests / Ring 3 apps).
+pub const LOOPBACK_ECHO_PORT: u16 = 7777;
 const BROADCAST_IP: u32 = 0xFFFF_FFFF;
+const LOOPBACK_SLOTS: usize = 4;
 
 const ETH_TYPE_ARP: u16 = 0x0806;
 const ETH_TYPE_IPV4: u16 = 0x0800;
@@ -22,6 +27,15 @@ const IP_PROTO_UDP: u8 = 17;
 const ARP_CACHE_LEN: usize = 8;
 const MAX_FRAME_BUF: usize = 1600;
 const PING_ID: u16 = 0x5253;
+
+#[derive(Clone, Copy)]
+struct LoopPacket {
+    src_ip: u32,
+    src_port: u16,
+    dst_port: u16,
+    len: usize,
+    data: [u8; 1472],
+}
 
 #[derive(Clone, Copy)]
 struct ArpEntry {
@@ -51,6 +65,7 @@ struct NetState {
     icmp_replies: u64,
     udp_sent: u64,
     udp_received: u64,
+    loopback_packets: u64,
     frames_tx: u64,
     frames_rx: u64,
     icmp_seq: u16,
@@ -59,6 +74,7 @@ struct NetState {
 }
 
 static NET: Mutex<Option<NetState>> = Mutex::new(None);
+static LOOPBACK: Mutex<[Option<LoopPacket>; LOOPBACK_SLOTS]> = Mutex::new([None; LOOPBACK_SLOTS]);
 
 /// Snapshot of the network stack state for diagnostics.
 #[derive(Clone, Copy)]
@@ -82,6 +98,7 @@ pub struct NetStatus {
     pub icmp_replies: u64,
     pub udp_sent: u64,
     pub udp_received: u64,
+    pub loopback_packets: u64,
     pub frames_tx: u64,
     pub frames_rx: u64,
 }
@@ -152,6 +169,7 @@ pub fn init() -> bool {
         icmp_replies: 0,
         udp_sent: 0,
         udp_received: 0,
+        loopback_packets: 0,
         frames_tx: 0,
         frames_rx: 0,
         icmp_seq: 1,
@@ -409,14 +427,65 @@ fn udp_send_raw(src_ip: u32, dst_ip: u32, src_port: u16, dst_port: u16, payload:
     }
 }
 
-/// Sends a UDP datagram from our IP address.
+/// Queues a loopback datagram. The only service is an echo responder on
+/// `LOOPBACK_ECHO_PORT`: the payload is queued back to the sender's port with source
+/// `127.0.0.1:LOOPBACK_ECHO_PORT`.
+fn loopback_deliver(src_port: u16, dst_port: u16, payload: &[u8]) -> bool {
+    if dst_port != LOOPBACK_ECHO_PORT || payload.len() > 1472 {
+        return false;
+    }
+    let mut queue = LOOPBACK.lock();
+    let Some(slot) = queue.iter().position(|e| e.is_none()) else {
+        return false;
+    };
+    let mut pkt = LoopPacket {
+        src_ip: LOOPBACK_IP,
+        src_port: dst_port,
+        dst_port: src_port,
+        len: payload.len(),
+        data: [0u8; 1472],
+    };
+    pkt.data[..payload.len()].copy_from_slice(payload);
+    queue[slot] = Some(pkt);
+    drop(queue);
+    bump(|st| {
+        st.udp_sent += 1;
+        st.loopback_packets += 1;
+    });
+    true
+}
+
+fn loopback_take(dst_port: u16, out: &mut [u8]) -> Option<(u32, u16, usize)> {
+    let mut queue = LOOPBACK.lock();
+    for slot in queue.iter_mut() {
+        if let Some(pkt) = slot {
+            if pkt.dst_port == dst_port && pkt.len <= out.len() {
+                out[..pkt.len].copy_from_slice(&pkt.data[..pkt.len]);
+                let result = (pkt.src_ip, pkt.src_port, pkt.len);
+                *slot = None;
+                return Some(result);
+            }
+        }
+    }
+    None
+}
+
+/// Sends a UDP datagram from our IP address (or through the in-kernel loopback when
+/// `dst_ip == 127.0.0.1`).
 pub fn udp_send(dst_ip: u32, src_port: u16, dst_port: u16, payload: &[u8]) -> bool {
+    if dst_ip == LOOPBACK_IP {
+        return loopback_deliver(src_port, dst_port, payload);
+    }
     udp_send_raw(our_ip(), dst_ip, src_port, dst_port, payload)
 }
 
 /// Polls for a UDP datagram addressed to `dst_port`. On success copies the payload into
 /// `out` and returns `(src_ip, src_port, payload_len)`.
 pub fn udp_recv(dst_port: u16, out: &mut [u8], timeout_ms: u64) -> Option<(u32, u16, usize)> {
+    if let Some((sip, sport, n)) = loopback_take(dst_port, out) {
+        bump(|st| st.udp_received += 1);
+        return Some((sip, sport, n));
+    }
     let deadline = hpet::uptime_ns().saturating_add(timeout_ms * 1_000_000);
     let mut frame = [0u8; MAX_FRAME_BUF];
     loop {
@@ -987,6 +1056,7 @@ pub fn status() -> NetStatus {
             icmp_replies: st.icmp_replies,
             udp_sent: st.udp_sent,
             udp_received: st.udp_received,
+            loopback_packets: st.loopback_packets,
             frames_tx: st.frames_tx,
             frames_rx: st.frames_rx,
         },
@@ -1010,6 +1080,7 @@ pub fn status() -> NetStatus {
             icmp_replies: 0,
             udp_sent: 0,
             udp_received: 0,
+            loopback_packets: 0,
             frames_tx: 0,
             frames_rx: 0,
         },

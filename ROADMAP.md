@@ -1,8 +1,8 @@
 # RustOS — خريطة التطوير (Roadmap)
 
-> الحالة الحالية: **v2.29.0** — نواة x86_64 أحادية النواة (Uniprocessor) بـ Ring 3 multi-process،
+> الحالة الحالية: **v2.30.0** — نواة x86_64 أحادية النواة (Uniprocessor) بـ Ring 3 multi-process،
 > إدارة ذاكرة افتراضية/فيزيائية، جدولة استباقية، IPC، RamFS، ELF64، وسجل تدقيق HMAC-SHA256،
-> مع توسيع ديناميكي للـKernel Heap وOOM handler وCrashRecord، ودعم ELF PIE (ET_DYN + ASLR)، تعداد PCI، واكتشاف جداول ACPI، وBARs/Capabilities لأجهزة PCI، ووصول ECAM عبر MCFG، وأول درايفر تخزين AHCI (قراءة أقراص SATA)، وFAT32 قراءة/كتابة فوقه، وطبقة VFS موحّدة، ومجلدات فرعية وحذف في FAT32، وتشغيل HPET وقراءة IOAPIC/LAPIC، وPartition Manager + Ext2 قراءة/كتابة، وإدارة طاقة ACPI (shutdown/reboot)، ودعم LFN وBlock Cache، وThreads أساسية عبر `SYS_CLONE`، وإنشاء أسماء FAT32 الطويلة، وSignals أساسية، وFutex/Waitpid للـThreads، وماوس PS/2 (IRQ12)، وRust SDK للـRing 3، وTLS لكل Thread، ووضع APIC (مؤقت LAPIC بتردد 100Hz + توجيه IOAPIC للكيبورد/COM1/الماوس)، وSignal handlers في user-space عبر `SYS_SIGACTION`/`SYS_SIGRETURN`/`SYS_SIGPROCMASK`، وبداية الشبكات: درايفر e1000 + Ethernet/ARP/IPv4/ICMP echo + UDP + DHCP client + DNS resolver.
+> مع توسيع ديناميكي للـKernel Heap وOOM handler وCrashRecord، ودعم ELF PIE (ET_DYN + ASLR)، تعداد PCI، واكتشاف جداول ACPI، وBARs/Capabilities لأجهزة PCI، ووصول ECAM عبر MCFG، وأول درايفر تخزين AHCI (قراءة أقراص SATA)، وFAT32 قراءة/كتابة فوقه، وطبقة VFS موحّدة، ومجلدات فرعية وحذف في FAT32، وتشغيل HPET وقراءة IOAPIC/LAPIC، وPartition Manager + Ext2 قراءة/كتابة، وإدارة طاقة ACPI (shutdown/reboot)، ودعم LFN وBlock Cache، وThreads أساسية عبر `SYS_CLONE`، وإنشاء أسماء FAT32 الطويلة، وSignals أساسية، وFutex/Waitpid للـThreads، وماوس PS/2 (IRQ12)، وRust SDK للـRing 3، وTLS لكل Thread، ووضع APIC (مؤقت LAPIC بتردد 100Hz + توجيه IOAPIC للكيبورد/COM1/الماوس)، وSignal handlers في user-space عبر `SYS_SIGACTION`/`SYS_SIGRETURN`/`SYS_SIGPROCMASK`، وبداية الشبكات: درايفر e1000 + Ethernet/ARP/IPv4/ICMP echo + UDP + DHCP client + DNS resolver + Socket API أولية (UDP/DNS/NET_INFO) وتطبيق Ring 3 شبكي.
 >
 > الرموز: ✅ منفّذ ومغطّى باختبار — 🟡 جزئي/أساس موجود — ⛔ مخطط (لم يبدأ)
 
@@ -30,7 +30,7 @@
 | Threads وSynchronization | 🟡 | Threads + futex blocking wait/wake + waitpid join (v2.19.0–v2.22.0)؛ المطلوب TLS وspinlocks للنواة (SMP). |
 | User/Kernel Mode Isolation | ✅ | GDT/TSS/Ring 3 + `iretq` trampoline + CR3 منفصل + اختبارات `iso_a/iso_b` وعزل الأخطاء. |
 | Signals | ✅ | `SYS_KILL` + إجراءات افتراضية (v2.21.0) + **signal handlers في user-space**: `SYS_SIGACTION`/`SYS_SIGPROCMASK`/`SYS_SIGRETURN` مع تسليم عند العودة إلى Ring 3 ومن المؤقت + `sighandler.elf` (v2.27.0). (المتبقي: إشارات متعددة قياسية مثل SIGKILL غير القابل للحجب.) |
-| System Calls ABI مستقر | ✅ | 19 syscall عبر `int 0x80` و`SYSCALL/SYSRET` مع capability allowlist وأكواد أخطاء موحدة، موثّقة بالكامل في `docs/SYSCALL-ABI.md` (v2.17.0–v2.27.0). |
+| System Calls ABI مستقر | ✅ | 23 syscall عبر `int 0x80` و`SYSCALL/SYSRET` مع capability allowlist وأكواد أخطاء موحدة، موثّقة بالكامل في `docs/SYSCALL-ABI.md` (v2.17.0–v2.30.0). |
 | Dynamic Linking | 🟡 | `ET_DYN` (PIE) مدعوم الآن مع قاعدة تحميل عشوائية (v2.5.0)؛ المطلوب `.so` + PLT/GOT + dynamic loader. |
 | ELF64 Loader متكامل | ✅ | تحقق كامل من الترويسة، نقطة الدخول داخل مقطع تنفيذي، `p_align`، دمج صلاحيات الصفحات المشتركة مع رفض `W+X`. |
 | Process Permissions | 🟡 | `SyscallCaps` bitmask لكل عملية + ملكية قنوات IPC؛ المطلوب UID/GID وصلاحيات ملفات. |
@@ -75,7 +75,7 @@
 | ARP / IPv4 / IPv6 | 🟡 | ARP (request/reply + كاش) + IPv4 + checksum (v2.28.0)؛ المتبقي: IPv6 + خيارات/تجزئة IPv4. |
 | ICMP / UDP / TCP | 🟡 | ICMP echo (v2.28.0) + UDP send/recv مع checksum (v2.29.0)؛ المتبقي: TCP (timers + retransmission). |
 | DNS / DHCP | ✅ | DHCP client كامل (DISCOVER/OFFER/REQUEST/ACK + lease) + DNS A-record resolver (v2.29.0). |
-| Socket API | ⛔ | syscalls جديدة + fd table. |
+| Socket API | 🟡 | syscalls UDP send/recv + DNS resolve + NET_INFO + loopback echo وتطبيق Ring 3 `net_app.elf` (v2.30.0)؛ المتبقي: fd table + TCP sockets + bind/listen. |
 | TLS / Firewall | ⛔ | لاحقاً. |
 | Network Configuration Manager | 🟡 | إعداد ديناميكي عبر DHCP (IP/mask/gateway/DNS/lease) (v2.29.0)؛ المتبقي: إعداد ثابت/واجهات متعددة. |
 
@@ -146,7 +146,8 @@
 - ✅ إضافات v2.27.0: Signal handlers في user-space — `SYS_SIGACTION`/`SYS_SIGRETURN`/`SYS_SIGPROCMASK` + تسليم عند العودة إلى Ring 3 ومن المؤقت + إطار إشارة 48 بايت + `sighandler.elf`.
 - ✅ إضافات v2.28.0: الشبكات — درايفر e1000 (RX/TX rings + DMA) + Ethernet/ARP/IPv4/ICMP echo + أمر `net` + اختبار `net_ok` على QEMU user-mode net.
 - ✅ إضافات v2.29.0: UDP + DHCP client (عقد كامل) + DNS A-record resolver + تحديث أمر `net` وسطر `[NET]` + CI `dhcp_ok`/`dns_ok`.
-- ⏭️ التالي: TCP + Socket API (syscalls + Ring 3 UDP/TCP test)، أو KPTI، أو SMP.
+- ✅ إضافات v2.30.0: Socket API أولية — `SYS_UDP_SEND`/`SYS_UDP_RECV`/`SYS_DNS_RESOLVE`/`SYS_NET_INFO` + loopback UDP echo + حفظ كامل السجلات في مسار SYSCALL + `net_app.elf` (SDK Rust).
+- ⏭️ التالي: TCP (handshake/retransmission) + fd table، أو KPTI، أو SMP.
 - **معيار القبول**: كل اختبارات `test-*` خضراء + اختبارات جديدة لـ threads/ELF PIE/OOM.
 
 ### Phase 2 — Hardware Foundation
