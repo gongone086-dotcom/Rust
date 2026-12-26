@@ -28,6 +28,9 @@ pub const CAP_KILL: u64 = 1 << 13;
 pub const CAP_FUTEX: u64 = 1 << 14;
 pub const CAP_WAITPID: u64 = 1 << 15;
 pub const CAP_SET_TLS: u64 = 1 << 16;
+pub const CAP_SIGACTION: u64 = 1 << 17;
+pub const CAP_SIGRETURN: u64 = 1 << 18;
+pub const CAP_SIGPROCMASK: u64 = 1 << 19;
 
 pub const CAPS_ALL: u64 = u64::MAX;
 pub const CAPS_STANDARD_USER: u64 = CAP_WRITE
@@ -45,7 +48,10 @@ pub const CAPS_STANDARD_USER: u64 = CAP_WRITE
     | CAP_KILL
     | CAP_FUTEX
     | CAP_WAITPID
-    | CAP_SET_TLS;
+    | CAP_SET_TLS
+    | CAP_SIGACTION
+    | CAP_SIGRETURN
+    | CAP_SIGPROCMASK;
 /// Restricted sandbox profile (deliberately denies mmap/brk/ipc/read).
 pub const CAPS_SANDBOX_USER: u64 = CAP_WRITE | CAP_GETPID | CAP_EXIT;
 
@@ -106,6 +112,10 @@ pub struct ProcessControlBlock {
     pub pending_signals: u64,
     /// Per-thread TLS base (IA32_FS_BASE), restored on every context switch.
     pub fs_base: u64,
+    /// User-space signal handlers (index = signal 1..=31; 0 = SIG_DFL, 1 = SIG_IGN).
+    pub sig_handlers: [u64; 32],
+    /// Blocked-signal bitmask (bit N = signal N blocked).
+    pub sig_mask: u64,
 }
 
 pub struct Scheduler {
@@ -190,6 +200,8 @@ impl Scheduler {
             owner_slot: slot,
             pending_signals: 0,
             fs_base: 0,
+            sig_handlers: [0u64; 32],
+            sig_mask: 0,
         });
 
         Ok(pid)
@@ -287,6 +299,8 @@ impl Scheduler {
             owner_slot: slot,
             pending_signals: 0,
             fs_base: 0,
+            sig_handlers: [0u64; 32],
+            sig_mask: 0,
         });
 
         Ok((pid, loaded.entry_point, user_rsp))
@@ -351,6 +365,8 @@ impl Scheduler {
             owner_slot,
             pending_signals: 0,
             fs_base: 0,
+            sig_handlers: [0u64; 32],
+            sig_mask: 0,
         });
         Ok(pid)
     }
@@ -434,6 +450,115 @@ impl Scheduler {
         true
     }
 
+    /// True when the current process runs in Ring 3 (user space).
+    pub fn current_is_user(&self) -> bool {
+        self.current_index
+            .and_then(|idx| self.processes[idx].as_ref())
+            .map(|p| p.privilege == ProcessPrivilege::UserRing3)
+            .unwrap_or(false)
+    }
+
+    /// Installs `handler` (SIG_DFL=0, SIG_IGN=1, or a mapped user address) for `sig` and
+    /// returns the previous handler.
+    pub fn set_signal_handler(&mut self, sig: u64, handler: u64) -> Result<u64, &'static str> {
+        if sig == 0 || sig > 31 {
+            return Err("invalid signal number");
+        }
+        if handler > crate::signal::SIG_IGN {
+            if !(memory::USER_SPACE_START..memory::USER_SPACE_END).contains(&handler) {
+                return Err("handler outside user space");
+            }
+            if memory::translate_addr(VirtAddr::new(handler & !0xFFF)).is_none() {
+                return Err("handler page not mapped");
+            }
+        }
+        let Some(idx) = self.current_index else {
+            return Err("no current process");
+        };
+        let Some(pcb) = self.processes[idx].as_mut() else {
+            return Err("no current process");
+        };
+        let old = pcb.sig_handlers[sig as usize];
+        pcb.sig_handlers[sig as usize] = handler;
+        Ok(old)
+    }
+
+    pub fn current_sig_mask(&self) -> u64 {
+        self.current_index
+            .and_then(|idx| self.processes[idx].as_ref())
+            .map(|p| p.sig_mask)
+            .unwrap_or(0)
+    }
+
+    /// Replaces the blocked-signal mask (bits 1..=31 only) and returns the old mask.
+    pub fn set_current_sig_mask(&mut self, mask: u64) -> u64 {
+        let Some(idx) = self.current_index else {
+            return 0;
+        };
+        let Some(pcb) = self.processes[idx].as_mut() else {
+            return 0;
+        };
+        let old = pcb.sig_mask;
+        pcb.sig_mask = mask & 0xFFFF_FFFE;
+        old
+    }
+
+    /// Returns `(signal, handler)` for the lowest pending signal that is not blocked and has
+    /// a user-space handler installed, without consuming it.
+    pub fn peek_deliverable_signal(&self) -> Option<(u64, u64)> {
+        let idx = self.current_index?;
+        let pcb = self.processes[idx].as_ref()?;
+        let mut deliverable = 0u64;
+        for sig in 1..32usize {
+            let bit = 1u64 << sig;
+            if (pcb.pending_signals & bit) != 0
+                && (pcb.sig_mask & bit) == 0
+                && pcb.sig_handlers[sig] > crate::signal::SIG_IGN
+            {
+                deliverable |= bit;
+            }
+        }
+        if deliverable == 0 {
+            return None;
+        }
+        let sig = deliverable.trailing_zeros() as u64;
+        Some((sig, pcb.sig_handlers[sig as usize]))
+    }
+
+    /// Consumes pending signal `sig` and blocks it while the handler runs; returns the mask
+    /// from before the delivery.
+    pub fn take_signal(&mut self, sig: u64) -> u64 {
+        let Some(idx) = self.current_index else {
+            return 0;
+        };
+        let Some(pcb) = self.processes[idx].as_mut() else {
+            return 0;
+        };
+        let old = pcb.sig_mask;
+        pcb.pending_signals &= !(1u64 << sig);
+        pcb.sig_mask |= 1u64 << sig;
+        old
+    }
+
+    /// Undoes a failed delivery attempt (restores the pending bit and the old mask).
+    pub fn rollback_signal(&mut self, sig: u64, old_mask: u64) {
+        if let Some(idx) = self.current_index {
+            if let Some(pcb) = self.processes[idx].as_mut() {
+                pcb.pending_signals |= 1u64 << sig;
+                pcb.sig_mask = old_mask;
+            }
+        }
+    }
+
+    /// Restores the blocked-signal mask saved by `SYS_SIGRETURN`.
+    pub fn restore_sig_mask(&mut self, mask: u64) {
+        if let Some(idx) = self.current_index {
+            if let Some(pcb) = self.processes[idx].as_mut() {
+                pcb.sig_mask = mask & 0xFFFF_FFFE;
+            }
+        }
+    }
+
     /// Returns `Some(Some(exit_code))` when `pid` is terminated, `Some(None)` while alive,
     /// or `None` when no such process exists.
     pub fn process_exit_status(&self, pid: ProcessId) -> Option<Option<i64>> {
@@ -467,9 +592,22 @@ impl Scheduler {
                     if pcb.state == ProcessState::Terminated {
                         return Err("process not found");
                     }
+                    let handler = pcb.sig_handlers[sig as usize];
+                    if sig == 17 || handler == crate::signal::SIG_IGN {
+                        return Ok(false); // SIGCHLD default ignore / SIG_IGN
+                    }
                     pcb.pending_signals |= 1u64 << sig;
-                    if sig == 17 {
-                        return Ok(false); // SIGCHLD default: ignore
+                    if handler > crate::signal::SIG_IGN {
+                        // User handler installed: queue only; delivered on return to Ring 3
+                        // (syscall exit or timer interrupt).
+                        self.need_reschedule = true;
+                        crate::security_log::record(
+                            crate::security_log::Severity::Info,
+                            crate::security_log::EventKind::ProcessEvent,
+                            ((pid.0 as u64) << 32) | sig,
+                            "Signal queued for user handler",
+                        );
+                        return Ok(false);
                     }
                     pcb.state = ProcessState::Terminated;
                     pcb.exit_code = 128 + sig as i64;
@@ -787,6 +925,38 @@ pub fn wait_pid(pid: ProcessId) -> Result<i64, &'static str> {
 
 pub fn send_signal(pid: ProcessId, sig: u64) -> Result<bool, &'static str> {
     interrupts::without_interrupts(|| SCHEDULER.lock().send_signal(pid, sig))
+}
+
+pub fn current_is_user() -> bool {
+    interrupts::without_interrupts(|| SCHEDULER.lock().current_is_user())
+}
+
+pub fn set_signal_handler(sig: u64, handler: u64) -> Result<u64, &'static str> {
+    interrupts::without_interrupts(|| SCHEDULER.lock().set_signal_handler(sig, handler))
+}
+
+pub fn current_sig_mask() -> u64 {
+    interrupts::without_interrupts(|| SCHEDULER.lock().current_sig_mask())
+}
+
+pub fn set_current_sig_mask(mask: u64) -> u64 {
+    interrupts::without_interrupts(|| SCHEDULER.lock().set_current_sig_mask(mask))
+}
+
+pub fn peek_deliverable_signal() -> Option<(u64, u64)> {
+    interrupts::without_interrupts(|| SCHEDULER.lock().peek_deliverable_signal())
+}
+
+pub fn take_signal(sig: u64) -> u64 {
+    interrupts::without_interrupts(|| SCHEDULER.lock().take_signal(sig))
+}
+
+pub fn rollback_signal(sig: u64, old_mask: u64) {
+    interrupts::without_interrupts(|| SCHEDULER.lock().rollback_signal(sig, old_mask))
+}
+
+pub fn restore_sig_mask(mask: u64) {
+    interrupts::without_interrupts(|| SCHEDULER.lock().restore_sig_mask(mask))
 }
 
 pub fn terminate(pid: ProcessId, exit_code: i64) -> Result<(), &'static str> {

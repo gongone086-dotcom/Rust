@@ -35,6 +35,13 @@ pub const SYS_KILL: u64 = 13;
 pub const SYS_FUTEX: u64 = 14;
 pub const SYS_WAITPID: u64 = 15;
 pub const SYS_SET_TLS: u64 = 16;
+pub const SYS_SIGACTION: u64 = 17;
+pub const SYS_SIGRETURN: u64 = 18;
+pub const SYS_SIGPROCMASK: u64 = 19;
+
+// ---- Signal handler sentinels (v2.27.0) ----
+pub const SIG_DFL: u64 = 0;
+pub const SIG_IGN: u64 = 1;
 
 // ---- Error codes (negative return values) ----
 pub const ERR_INVALID_SYSCALL: i64 = -1;
@@ -236,6 +243,32 @@ pub fn set_tls(base: u64) -> Result<(), i64> {
 pub fn futex_wake(addr: *const u32, count: u32) -> Result<usize, i64> {
     match result(unsafe { syscall3(SYS_FUTEX, addr as u64, FUTEX_WAKE, count as u64) }) {
         Ok(n) => Ok(n as usize),
+        Err(e) => Err(e),
+    }
+}
+
+/// Installs a user-space signal handler for `sig` (1..=31): `SIG_DFL`, `SIG_IGN`, or the
+/// address of a function that must finish with [`sigreturn`]. Returns the previous handler.
+pub fn sigaction(sig: u64, handler: u64) -> Result<u64, i64> {
+    match result(unsafe { syscall3(SYS_SIGACTION, sig, handler, 0) }) {
+        Ok(old) => Ok(old),
+        Err(e) => Err(e),
+    }
+}
+
+/// Replaces the blocked-signal bitmask and returns the previous mask.
+pub fn sigprocmask(mask: u64) -> Result<u64, i64> {
+    match result(unsafe { syscall3(SYS_SIGPROCMASK, mask, 0, 0) }) {
+        Ok(old) => Ok(old),
+        Err(e) => Err(e),
+    }
+}
+
+/// Restores the context saved in the kernel-built signal frame at the current user stack
+/// pointer. Called at the end of a signal handler instead of `ret`.
+pub fn sigreturn() -> Result<(), i64> {
+    match result(unsafe { syscall3(SYS_SIGRETURN, 0, 0, 0) }) {
+        Ok(_) => Ok(()),
         Err(e) => Err(e),
     }
 }

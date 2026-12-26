@@ -1,4 +1,4 @@
-use crate::{ipc, keyboard, memory, process, security_log, serial};
+use crate::{ipc, keyboard, memory, process, security_log, serial, signal};
 use x86_64::VirtAddr;
 
 pub const SYS_WRITE: u64 = 1;
@@ -17,6 +17,9 @@ pub const SYS_KILL: u64 = 13;
 pub const SYS_FUTEX: u64 = 14;
 pub const SYS_WAITPID: u64 = 15;
 pub const SYS_SET_TLS: u64 = 16;
+pub const SYS_SIGACTION: u64 = 17;
+pub const SYS_SIGRETURN: u64 = 18;
+pub const SYS_SIGPROCMASK: u64 = 19;
 
 pub const MAX_WRITE_LEN: usize = 256;
 pub const MAX_READ_LEN: usize = 256;
@@ -42,10 +45,28 @@ pub extern "C" fn syscall_dispatch_c(
     arg3: u64,
     _arg4: u64,
 ) -> u64 {
-    match dispatch(number, arg1, arg2, arg3) {
+    // Capture the user return context published by the syscall entry stub so a pending
+    // handled signal (or SYS_SIGRETURN) can rewrite RIP/RSP/RFLAGS/RDI before we return.
+    let mut frame = signal::capture_return_frame();
+    let result = if number == SYS_SIGRETURN {
+        if !process::current_has_cap(number) {
+            Err(SyscallError::PermissionDenied)
+        } else {
+            signal::sigreturn(&mut frame)
+                .map(|_| 0u64)
+                .map_err(|_| SyscallError::InvalidAddress)
+        }
+    } else {
+        dispatch(number, arg1, arg2, arg3)
+    };
+    let value = match result {
         Ok(val) => val,
         Err(err) => err as i64 as u64,
-    }
+    };
+    // Deliver any pending signal with a user handler before returning to Ring 3.
+    signal::deliver_pending(&mut frame);
+    signal::commit_return_frame(&frame);
+    value
 }
 
 /// Dispatches a syscall with capability allowlist enforcement, SMAP-safe user copies,
@@ -69,6 +90,9 @@ pub fn dispatch(number: u64, arg1: u64, arg2: u64, arg3: u64) -> Result<u64, Sys
             | SYS_FUTEX
             | SYS_WAITPID
             | SYS_SET_TLS
+            | SYS_SIGACTION
+            | SYS_SIGRETURN
+            | SYS_SIGPROCMASK
     ) {
         security_log::record(
             security_log::Severity::Warning,
@@ -234,6 +258,16 @@ pub fn dispatch(number: u64, arg1: u64, arg2: u64, arg3: u64) -> Result<u64, Sys
             }
             Ok(0)
         }
+        SYS_SIGACTION => {
+            // SYS_SIGACTION(sig, handler): 0 = default, 1 = ignore, else user handler address.
+            process::set_signal_handler(arg1, arg2)
+                .map_err(|_| SyscallError::InvalidAddress)
+        }
+        SYS_SIGPROCMASK => {
+            // SYS_SIGPROCMASK(mask): replace the blocked-signal mask, return the old mask.
+            Ok(process::set_current_sig_mask(arg1))
+        }
+        SYS_SIGRETURN => Err(SyscallError::InvalidSyscall),
         SYS_WAITPID => {
             let pid = arg1 as u32;
             if pid == 0 {

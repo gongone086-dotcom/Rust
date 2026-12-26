@@ -1,8 +1,8 @@
 # RustOS — خريطة التطوير (Roadmap)
 
-> الحالة الحالية: **v2.26.0** — نواة x86_64 أحادية النواة (Uniprocessor) بـ Ring 3 multi-process،
+> الحالة الحالية: **v2.27.0** — نواة x86_64 أحادية النواة (Uniprocessor) بـ Ring 3 multi-process،
 > إدارة ذاكرة افتراضية/فيزيائية، جدولة استباقية، IPC، RamFS، ELF64، وسجل تدقيق HMAC-SHA256،
-> مع توسيع ديناميكي للـKernel Heap وOOM handler وCrashRecord، ودعم ELF PIE (ET_DYN + ASLR)، تعداد PCI، واكتشاف جداول ACPI، وBARs/Capabilities لأجهزة PCI، ووصول ECAM عبر MCFG، وأول درايفر تخزين AHCI (قراءة أقراص SATA)، وFAT32 قراءة/كتابة فوقه، وطبقة VFS موحّدة، ومجلدات فرعية وحذف في FAT32، وتشغيل HPET وقراءة IOAPIC/LAPIC، وPartition Manager + Ext2 قراءة/كتابة، وإدارة طاقة ACPI (shutdown/reboot)، ودعم LFN وBlock Cache، وThreads أساسية عبر `SYS_CLONE`، وإنشاء أسماء FAT32 الطويلة، وSignals أساسية، وFutex/Waitpid للـThreads، وماوس PS/2 (IRQ12)، وRust SDK للـRing 3، وTLS لكل Thread، ووضع APIC (مؤقت LAPIC بتردد 100Hz + توجيه IOAPIC للكيبورد/COM1/الماوس).
+> مع توسيع ديناميكي للـKernel Heap وOOM handler وCrashRecord، ودعم ELF PIE (ET_DYN + ASLR)، تعداد PCI، واكتشاف جداول ACPI، وBARs/Capabilities لأجهزة PCI، ووصول ECAM عبر MCFG، وأول درايفر تخزين AHCI (قراءة أقراص SATA)، وFAT32 قراءة/كتابة فوقه، وطبقة VFS موحّدة، ومجلدات فرعية وحذف في FAT32، وتشغيل HPET وقراءة IOAPIC/LAPIC، وPartition Manager + Ext2 قراءة/كتابة، وإدارة طاقة ACPI (shutdown/reboot)، ودعم LFN وBlock Cache، وThreads أساسية عبر `SYS_CLONE`، وإنشاء أسماء FAT32 الطويلة، وSignals أساسية، وFutex/Waitpid للـThreads، وماوس PS/2 (IRQ12)، وRust SDK للـRing 3، وTLS لكل Thread، ووضع APIC (مؤقت LAPIC بتردد 100Hz + توجيه IOAPIC للكيبورد/COM1/الماوس)، وSignal handlers في user-space عبر `SYS_SIGACTION`/`SYS_SIGRETURN`/`SYS_SIGPROCMASK`.
 >
 > الرموز: ✅ منفّذ ومغطّى باختبار — 🟡 جزئي/أساس موجود — ⛔ مخطط (لم يبدأ)
 
@@ -29,8 +29,8 @@
 | إنشاء وحذف العمليات | ✅ | `SYS_EXIT` + `kill` + `reap_terminated`. |
 | Threads وSynchronization | 🟡 | Threads + futex blocking wait/wake + waitpid join (v2.19.0–v2.22.0)؛ المطلوب TLS وspinlocks للنواة (SMP). |
 | User/Kernel Mode Isolation | ✅ | GDT/TSS/Ring 3 + `iretq` trampoline + CR3 منفصل + اختبارات `iso_a/iso_b` وعزل الأخطاء. |
-| Signals | 🟡 | `SYS_KILL` + pending bitmask + إجراءات افتراضية (terminate 128+sig، تجاهل SIGCHLD) (v2.21.0)؛ المطلوب signal handlers في user-space + signal mask + sigreturn. |
-| System Calls ABI مستقر | ✅ | 11 syscall عبر `int 0x80` و`SYSCALL/SYSRET` مع capability allowlist وأكواد أخطاء موحدة، موثّقة بالكامل في `docs/SYSCALL-ABI.md` (v2.17.0). |
+| Signals | ✅ | `SYS_KILL` + إجراءات افتراضية (v2.21.0) + **signal handlers في user-space**: `SYS_SIGACTION`/`SYS_SIGPROCMASK`/`SYS_SIGRETURN` مع تسليم عند العودة إلى Ring 3 ومن المؤقت + `sighandler.elf` (v2.27.0). (المتبقي: إشارات متعددة قياسية مثل SIGKILL غير القابل للحجب.) |
+| System Calls ABI مستقر | ✅ | 19 syscall عبر `int 0x80` و`SYSCALL/SYSRET` مع capability allowlist وأكواد أخطاء موحدة، موثّقة بالكامل في `docs/SYSCALL-ABI.md` (v2.17.0–v2.27.0). |
 | Dynamic Linking | 🟡 | `ET_DYN` (PIE) مدعوم الآن مع قاعدة تحميل عشوائية (v2.5.0)؛ المطلوب `.so` + PLT/GOT + dynamic loader. |
 | ELF64 Loader متكامل | ✅ | تحقق كامل من الترويسة، نقطة الدخول داخل مقطع تنفيذي، `p_align`، دمج صلاحيات الصفحات المشتركة مع رفض `W+X`. |
 | Process Permissions | 🟡 | `SyscallCaps` bitmask لكل عملية + ملكية قنوات IPC؛ المطلوب UID/GID وصلاحيات ملفات. |
@@ -143,7 +143,8 @@
 - ✅ إضافات v2.24.0: Rust SDK (`userland/rustos-sdk`) + إعادة بناء `rust_app` عليه (2232 بايت) وتضمينه في `initrd`.
 - ✅ إضافات v2.25.0: TLS لكل Thread (`SYS_SET_TLS` + حفظ/استعادة IA32_FS_BASE في تبديل السياق) + `tls.elf` + `set_tls` في الـSDK.
 - ✅ إضافات v2.26.0: وضع APIC — مؤقت LAPIC دوري 100Hz مُعاير عبر HPET + توجيه IOAPIC لـIRQ1/IRQ4/IRQ12 + EOI عبر LAPIC + `apic_ok`.
-- ⏭️ التالي: KPTI، أو signal handlers في user-space، أو Networking (e1000/virtio-net + ARP/IPv4/ICMP/UDP).
+- ✅ إضافات v2.27.0: Signal handlers في user-space — `SYS_SIGACTION`/`SYS_SIGRETURN`/`SYS_SIGPROCMASK` + تسليم عند العودة إلى Ring 3 ومن المؤقت + إطار إشارة 48 بايت + `sighandler.elf`.
+- ⏭️ التالي: KPTI، أو Networking (e1000/virtio-net + ARP/IPv4/ICMP/UDP)، أو SMP.
 - **معيار القبول**: كل اختبارات `test-*` خضراء + اختبارات جديدة لـ threads/ELF PIE/OOM.
 
 ### Phase 2 — Hardware Foundation

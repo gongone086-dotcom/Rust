@@ -28,6 +28,16 @@ global_asm!(
     "push r10",
     "push r11",
     "sub rsp, 8",
+    // Publish the user return context for signal delivery (r9 is already saved on the stack).
+    // Stack layout: [rsp+40]=saved rdi, [rsp+72]=iret RIP, [rsp+88]=iret RFLAGS, [rsp+96]=iret RSP.
+    "mov r9, [rsp + 96]",
+    "mov [rip + RET_RSP], r9",
+    "mov r9, [rsp + 72]",
+    "mov [rip + RET_RIP], r9",
+    "mov r9, [rsp + 88]",
+    "mov [rip + RET_RFLAGS], r9",
+    "mov r9, [rsp + 40]",
+    "mov [rip + RET_RDI], r9",
     // Shift args -> (rdi=rax, rsi=rdi, rdx=rsi, rcx=rdx, r8=r10)
     "mov r8, r10",
     "mov rcx, rdx",
@@ -44,6 +54,19 @@ global_asm!(
     "pop rsi",
     "pop rdx",
     "pop rcx",
+    // Apply any return-context changes (signal handler entry or SYS_SIGRETURN).
+    "push rcx",
+    "push r11",
+    // After the two pushes: [rsp+16]=iret RIP, [rsp+32]=iret RFLAGS, [rsp+40]=iret RSP.
+    "mov rcx, [rip + RET_RIP]",
+    "mov [rsp + 16], rcx",
+    "mov rcx, [rip + RET_RFLAGS]",
+    "mov [rsp + 32], rcx",
+    "mov rcx, [rip + RET_RSP]",
+    "mov [rsp + 40], rcx",
+    "pop r11",
+    "pop rcx",
+    "mov rdi, [rip + RET_RDI]",
     "iretq",
 );
 
@@ -504,8 +527,23 @@ extern "x86-interrupt" fn spurious_interrupt_handler(_stack_frame: InterruptStac
     // Spurious interrupts must not be acknowledged at the Local APIC.
 }
 
-extern "x86-interrupt" fn timer_interrupt_handler(_stack_frame: InterruptStackFrame) {
+extern "x86-interrupt" fn timer_interrupt_handler(mut stack_frame: InterruptStackFrame) {
     security_log::on_tick();
+    // Asynchronous user signal delivery: if the interrupted Ring 3 process has a pending
+    // signal with a user handler, redirect its return frame to the handler.
+    if (stack_frame.code_segment & 0b11) == 3 {
+        if let Some((new_rip, new_rsp)) = crate::signal::deliver_from_interrupt(
+            stack_frame.instruction_pointer.as_u64(),
+            stack_frame.stack_pointer.as_u64(),
+            stack_frame.cpu_flags,
+        ) {
+            let mut f = unsafe { stack_frame.as_mut() };
+            let mut v = f.read();
+            v.instruction_pointer = VirtAddr::new(new_rip);
+            v.stack_pointer = VirtAddr::new(new_rsp);
+            f.write(v);
+        }
+    }
     // Send EOI before preemptive context switch so future timer IRQs keep firing.
     notify_eoi(InterruptIndex::Timer);
     process::preempt_from_timer();

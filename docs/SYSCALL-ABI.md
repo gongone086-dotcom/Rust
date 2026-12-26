@@ -1,4 +1,4 @@
-# RustOS Syscall ABI (v2.25.0)
+# RustOS Syscall ABI (v2.27.0)
 
 ## Calling convention
 Two entry points share the same dispatcher (`src/syscall.rs`):
@@ -48,6 +48,9 @@ The kernel shell (PID 0) runs with `CAPS_ALL`. Denied calls are recorded in the 
 | 14 | `SYS_FUTEX` | addr, op, val | 0 / woken count / -7 Again | `CAP_FUTEX` |
 | 15 | `SYS_WAITPID` | pid, –, – | exit code of terminated target | `CAP_WAITPID` |
 | 16 | `SYS_SET_TLS` | base, –, – | 0 | `CAP_SET_TLS` |
+| 17 | `SYS_SIGACTION` | sig, handler, – | previous handler | `CAP_SIGACTION` |
+| 18 | `SYS_SIGRETURN` | – | 0 (restores saved context) | `CAP_SIGRETURN` |
+| 19 | `SYS_SIGPROCMASK` | mask, –, – | previous mask | `CAP_SIGPROCMASK` |
 
 ### Semantics
 - **Pointer validation:** every user buffer is validated page-by-page (`PRESENT|USER_ACCESSIBLE`,
@@ -70,10 +73,22 @@ The kernel shell (PID 0) runs with `CAPS_ALL`. Denied calls are recorded in the 
   inside user space. The thread has its own kernel stack and runs until `SYS_EXIT` (which
   terminates only that thread); the owner's address space is released only after all
   threads sharing it have terminated.
-- **`SYS_KILL`:** sends signal `sig` (`1..=31`) to `pid` (PID 0 cannot be signalled). Current
-  default actions: terminate the target with exit code `128 + sig` (SIGCHLD=17 is ignored);
-  self-signals with a terminating action switch away immediately. The signal bit is also
-  latched in `pending_signals` for future custom-handler delivery.
+- **`SYS_KILL`:** sends signal `sig` (`1..=31`) to `pid` (PID 0 cannot be signalled).
+  Default action (no user handler): terminate the target with exit code `128 + sig`
+  (SIGCHLD=17 is ignored); self-signals with a terminating action switch away immediately.
+  When the target has a user handler installed (`SYS_SIGACTION`), the signal is only queued
+  in `pending_signals` and delivered on return to Ring 3 (syscall exit or timer IRQ) unless
+  blocked by `SYS_SIGPROCMASK`.
+- **`SYS_SIGACTION`:** `handler == 0` (`SIG_DFL`) restores the default action, `handler == 1`
+  (`SIG_IGN`) ignores the signal, any other value must be a mapped user-space address. The
+  signal is auto-blocked while its handler runs.
+- **Signal delivery ABI:** before returning to Ring 3 the kernel writes a 48-byte frame
+  below the user stack pointer — `[0] saved RIP`, `[8] saved RSP`, `[16] saved RFLAGS`,
+  `[24] previous mask`, `[32] signal number`, `[40] saved RDI` — and resumes at the handler
+  with `RDI = signal` and `RSP = (old_rsp - 48) & !0xF`. No return address is pushed: the
+  handler must end with `SYS_SIGRETURN` (e.g. `rustos_sdk::sigreturn()`).
+- **`SYS_SIGRETURN`:** reads the frame at the current user `RSP` and restores
+  RIP/RSP/RFLAGS/RDI plus the previous blocked-signal mask (TF cleared, IF forced on).
 - **`SYS_FUTEX`:** `op=0` WAIT compares the user `u32` at `addr` with `val`; mismatch returns
   `-7 (Again)`, otherwise the calling thread becomes `Blocked` on the futex word and yields.
   `op=1` WAKE marks up to `val` blocked waiters on `addr` as `Ready` and returns the count.

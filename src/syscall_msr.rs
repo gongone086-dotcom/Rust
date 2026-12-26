@@ -25,7 +25,7 @@ global_asm!(
     //   IF/DF/TF/AC are cleared by IA32_FMASK.
     "mov [rip + SAVED_USER_RSP], rsp",
     "mov rsp, [rip + CURRENT_KERNEL_RSP]",
-    // Build a clean kernel stack frame saving user RSP, RIP(rcx), RFLAGS(r11), and callee regs.
+    // Build a clean kernel stack frame saving user RSP, RIP(rcx), RFLAGS(r11), and regs.
     "push r11",
     "push rcx",
     "push qword ptr [rip + SAVED_USER_RSP]",
@@ -35,8 +35,16 @@ global_asm!(
     "push r13",
     "push r14",
     "push r15",
-    // Align RSP to 16 bytes before SysV C call (9 pushes = 72 bytes; sub 8 => 80 bytes).
-    "sub rsp, 8",
+    "push rdi",
+    // Publish the user return context for signal delivery (r9 is free scratch here).
+    "mov r9, rcx",
+    "mov [rip + RET_RIP], r9",
+    "mov r9, r11",
+    "mov [rip + RET_RFLAGS], r9",
+    "mov r9, [rip + SAVED_USER_RSP]",
+    "mov [rip + RET_RSP], r9",
+    "mov r9, rdi",
+    "mov [rip + RET_RDI], r9",
     // Shift args to syscall_dispatch_c(num, arg1, arg2, arg3, arg4):
     //   rdi = rax, rsi = rdi, rdx = rsi, rcx = rdx, r8 = r10
     "mov r8, r10",
@@ -46,16 +54,22 @@ global_asm!(
     "mov rdi, rax",
     "cld",
     "call syscall_dispatch_c",
-    "add rsp, 8",
+    // 10 pushes (80 bytes) keep RSP 16-byte aligned before `call`; restore user registers
+    // and apply any return-context changes (signal handler entry or SYS_SIGRETURN).
+    "pop rdi",
+    "mov rdi, [rip + RET_RDI]",
     "pop r15",
     "pop r14",
     "pop r13",
     "pop r12",
     "pop rbp",
     "pop rbx",
-    "pop r9",   // saved user RSP -> temporary r9
-    "pop rcx",  // user RIP
-    "pop r11",  // user RFLAGS
+    "pop r9",
+    "mov r9, [rip + RET_RSP]",
+    "pop rcx",
+    "mov rcx, [rip + RET_RIP]",
+    "pop r11",
+    "mov r11, [rip + RET_RFLAGS]",
     // Guard against Intel non-canonical SYSRET RIP vulnerability:
     // canonical user RIP must satisfy bits [63:47] == 0.
     "mov r10, rcx",

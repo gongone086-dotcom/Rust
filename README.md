@@ -1,6 +1,15 @@
-# RustOS Secure Kernel (x86_64) — v2.26.0
+# RustOS Secure Kernel (x86_64) — v2.27.0
 
 نواة `no_std` مكتوبة بلغة Rust لمعمارية `x86_64`، تم التحقق من بنائها دون تحذيرات (`RUSTFLAGS="-D warnings"`) وتشغيلها فعليًا على QEMU وGitHub Actions مع 6 حزم اختبار سريعة عبر `isa-debug-exit`.
+
+## جديد `v2.27.0` — Signal Handlers في User-Space
+
+1. **`SYS_SIGACTION` (17)**: تثبيت معالج إشارة لكل إشارة (`0 = SIG_DFL`، `1 = SIG_IGN`، أو عنوان دالة في مساحة المستخدم) وإرجاع المعالج السابق، مع `CAP_SIGACTION`.
+2. **`SYS_SIGRETURN` (18)**: استعادة `RIP/RSP/RFLAGS/RDI` وقناع الإشارات السابق من الإطار الذي بنته النواة (مع إزالة TF وإجبار IF)، مع `CAP_SIGRETURN`.
+3. **`SYS_SIGPROCMASK` (19)**: استبدال قناع حجب الإشارات وإرجاع القناع القديم، مع `CAP_SIGPROCMASK`؛ الثلاثة ضمن `CAPS_STANDARD_USER`.
+4. **التسليم**: عند وجود إشارة معلّقة بمعالج مستخدم تُسلَّم عند العودة إلى Ring 3 (من `syscall_dispatch_c` لكل من `int 0x80` و`SYSCALL/SYSRET`، وأيضًا غير متزامنة من مقاطعة المؤقت للسياق المقطوع). النواة تكتب إطارًا 48 بايت أسفل مكدس المستخدم (`rip, rsp, rflags, old_mask, sig, rdi`) وتحجب الإشارة تلقائيًا أثناء المعالج وتضع `RDI = sig`، ثم تستأنف عند المعالج. الإجراء الافتراضي (إنهاء 128+sig) باقٍ عند عدم وجود معالج.
+5. **`sighandler.elf`**: يثبّت معالجًا لـSIGUSR1، يحجبه، يرسل لنفسه الإشارة (تبقى معلّقة → `SIG_BLOCKED`)، يفك الحجب فيعمل المعالج (`SIG_HANDLED`) ثم `SYS_SIGRETURN` ثم `SIG_RETURNED`؛ النتيجة `spawned=16 total_reaped=20`.
+6. **SDK**: `sigaction/sigprocmask/sigreturn` + `SIG_DFL`/`SIG_IGN`.
 
 ## جديد `v2.26.0` — وضع APIC: مؤقت LAPIC + توجيه IOAPIC
 

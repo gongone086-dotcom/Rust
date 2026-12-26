@@ -236,6 +236,65 @@ def build_signal_elf() -> bytes:
     return ehdr + ph + bytes(payload)
 
 
+
+def build_sighandler_elf() -> bytes:
+    """Builds sighandler.elf: SYS_SIGACTION + SYS_SIGPROCMASK + self SYS_KILL; the signal is
+    queued while blocked, delivered when unblocked on syscall return, the user handler prints
+    SIG_HANDLED and returns via SYS_SIGRETURN which restores RIP/RSP/RFLAGS/RDI/mask."""
+    m_main = b"SIG_MAIN\n"
+    m_blocked = b"SIG_BLOCKED\n"
+    m_handled = b"SIG_HANDLED\n"
+    m_ret = b"SIG_RETURNED\n"
+    off_main = 0
+    off_blocked = len(m_main)
+    off_handled = off_blocked + len(m_blocked)
+    off_ret = off_handled + len(m_handled)
+    ro = m_main + m_blocked + m_handled + m_ret
+    VA = 0x40001000
+    code = bytearray()
+    def mov_eax(v): code.extend(b"\xb8" + struct.pack("<I", v))
+    def mov_edi(v): code.extend(b"\xbf" + struct.pack("<I", v))
+    def mov_esi(v): code.extend(b"\xbe" + struct.pack("<I", v))
+    def int80(): code.extend(b"\xcd\x80")
+    def write(off, length):
+        mov_eax(1); mov_edi(VA + off); mov_esi(length); int80()
+    write(off_main, len(m_main))
+    mov_eax(2); int80()                       # SYS_GETPID -> rax
+    code.extend(b"\x89\xc3")                  # mov ebx, eax (pid)
+    mov_eax(17); mov_edi(10); mov_esi(0)      # SYS_SIGACTION(SIGUSR1=10, handler)
+    patch = len(code) - 4
+    int80()
+    mov_eax(19); mov_edi(1 << 10); int80()    # SYS_SIGPROCMASK(block SIGUSR1)
+    mov_eax(13); code.extend(b"\x89\xdf")     # SYS_KILL(pid, 10): mov edi, ebx
+    mov_esi(10); int80()
+    write(off_blocked, len(m_blocked))        # still blocked: handler must NOT run yet
+    mov_eax(19); mov_edi(0); int80()          # unblock -> delivery on syscall return
+    write(off_ret, len(m_ret))
+    mov_eax(4); mov_edi(0); int80()           # SYS_EXIT(0)
+    code.extend(b"\xeb\xfe")
+    handler_va = 0x40000000 + len(code)
+    code[patch:patch + 4] = struct.pack("<I", handler_va)
+    write(off_handled, len(m_handled))
+    mov_eax(18); int80()                      # SYS_SIGRETURN
+    code.extend(b"\xeb\xfe")
+    segs = [(PF_R | PF_X, 0x40000000, bytes(code), len(code)), (PF_R, 0x40001000, ro, len(ro))]
+    phnum = len(segs)
+    cur = 64 + 56 * phnum
+    phdrs, payload = [], bytearray()
+    for flags, vaddr, content, memsz in segs:
+        filesz = len(content)
+        off = cur if filesz > 0 else 0
+        phdrs.append((PT_LOAD, flags, off, vaddr, vaddr, filesz, memsz, 1))
+        if filesz > 0:
+            payload += content
+            cur += filesz
+    e_ident = ELF_MAGIC + bytes([ELFCLASS64, ELFDATA2LSB, 1, 0]) + b"\x00" * 8
+    ehdr = struct.pack(
+        "<16sHHIQQQIHHHHHH", e_ident, ET_EXEC, EM_X86_64, 1, 0x40000000, 64, 0, 0, 64, 56, phnum, 0, 0, 0
+    )
+    ph = b"".join(struct.pack("<IIQQQQQQ", *p) for p in phdrs)
+    return ehdr + ph + bytes(payload)
+
 def build_futex_elf() -> bytes:
     """Builds futex.elf: SYS_CLONE + SYS_FUTEX wait/wake + SYS_WAITPID join test."""
     msg = b"FUTEX_OK\nJOIN_OK\n"
@@ -593,6 +652,9 @@ def main():
     # 14. tls.elf (per-thread TLS IA32_FS_BASE isolation test)
     tls_elf = build_tls_elf()
 
+    # 15. sighandler.elf (user-space signal handler + SYS_SIGPROCMASK + SYS_SIGRETURN)
+    sighandler_elf = build_sighandler_elf()
+
     # 8. iso_a.elf (writes secret to 0x4000_2000, yields repeatedly, verifies it stayed intact)
     msg_iso_a_ok = b"ISO_A_INTACT\n"
     iso_a_code = assemble_flat(f"""
@@ -677,6 +739,7 @@ def main():
         fmt_rust_array("ELF_SIGNAL", signal_elf, "signal.elf: Ring 3 SYS_KILL self-signal (SIGTERM default terminate)"),
         fmt_rust_array("ELF_FUTEX", futex_elf, "futex.elf: Ring 3 futex wait/wake + SYS_WAITPID join test"),
         fmt_rust_array("ELF_TLS", tls_elf, "tls.elf: Ring 3 per-thread TLS (IA32_FS_BASE) isolation test"),
+        fmt_rust_array("ELF_SIGHANDLER", sighandler_elf, "sighandler.elf: Ring 3 user signal handler + SIGPROCMASK + SIGRETURN"),
         """/// Looks up an embedded ELF64 image by name in the ramdisk table.
 pub fn lookup(name: &str) -> Option<(&'static str, &'static [u8])> {
     match name {
@@ -695,6 +758,7 @@ pub fn lookup(name: &str) -> Option<(&'static str, &'static [u8])> {
         "signal" => Some(("signal.elf", ELF_SIGNAL)),
         "futex" => Some(("futex.elf", ELF_FUTEX)),
         "tls" => Some(("tls.elf", ELF_TLS)),
+        "sighandler" => Some(("sighandler.elf", ELF_SIGHANDLER)),
         _ => None,
     }
 }
@@ -716,6 +780,7 @@ pub const PROGRAM_NAMES: &[&str] = &[
     "signal",
     "futex",
     "tls",
+    "sighandler",
 ];
 """,
     ]
