@@ -1,6 +1,14 @@
-# RustOS Secure Kernel (x86_64) — v2.35.0
+# RustOS Secure Kernel (x86_64) — v2.36.0
 
 نواة `no_std` مكتوبة بلغة Rust لمعمارية `x86_64`، تم التحقق من بنائها دون تحذيرات (`RUSTFLAGS="-D warnings"`) وتشغيلها فعليًا على QEMU وGitHub Actions مع 6 حزم اختبار سريعة عبر `isa-debug-exit`.
+
+## جديد `v2.36.0` — حسابات المستخدمين + تسجيل الدخول
+
+1. **جدول حسابات (`src/users.rs`)**: حسابات `root` (uid/gid 0)، `user` (1000)، `guest` (1001) وكلمات المرور مخزنة كـdigests بـSHA-256 مملّح (`SHA-256("rustos-v1:" || name || password)`) وتُقارن بزمن ثابت.
+2. **`SYS_LOGIN (41)`** (`CAP_LOGIN`): يتحقق من الاسم/كلمة المرور ويحوّل uid/gid العملية للحساب المطابق ويعيد الـuid، أو `-4` عند الفشل مع تسجيل الحدث في سجل التدقيق.
+3. **Shell**: `whoami` و`login <name> <password>`؛ وSDK: `login(name, password)`.
+4. **تطبيق Ring 3 جديد `login_app.elf`**: كلمة مرور خاطئة مرفوضة (`LOGIN_DENY_OK`)، `user/user` → 1000 (`LOGIN_USER_OK`)، `root/root` → 0 (`LOGIN_ROOT_OK`)، حساب مجهول مرفوض (`LOGIN_UNKNOWN_OK`).
+5. **النتيجة**: `test-ring3`: `spawned=21 total_reaped=25` مع `users_ok=true` وكل مؤشرات `LOGIN_*`.
 
 ## جديد `v2.35.0` — صلاحيات الملفات + UID/GID + الروابط الرمزية
 

@@ -52,6 +52,7 @@ pub const CAP_FS_STAT: u64 = 1 << 37;
 pub const CAP_FS_CHMOD: u64 = 1 << 38;
 pub const CAP_FS_SYMLINK: u64 = 1 << 39;
 pub const CAP_FS_READLINK: u64 = 1 << 40;
+pub const CAP_LOGIN: u64 = 1 << 41;
 
 pub const CAPS_ALL: u64 = u64::MAX;
 pub const CAPS_STANDARD_USER: u64 = CAP_WRITE
@@ -93,7 +94,8 @@ pub const CAPS_STANDARD_USER: u64 = CAP_WRITE
     | CAP_FS_STAT
     | CAP_FS_CHMOD
     | CAP_FS_SYMLINK
-    | CAP_FS_READLINK;
+    | CAP_FS_READLINK
+    | CAP_LOGIN;
 /// Restricted sandbox profile (deliberately denies mmap/brk/ipc/read).
 pub const CAPS_SANDBOX_USER: u64 = CAP_WRITE | CAP_GETPID | CAP_EXIT;
 
@@ -587,6 +589,17 @@ impl Scheduler {
         Ok(())
     }
 
+    /// Replaces the current process credentials without restriction (used by `SYS_LOGIN`
+    /// after successful password authentication).
+    pub fn set_current_credentials(&mut self, uid: u32, gid: u32) {
+        if let Some(idx) = self.current_index {
+            if let Some(pcb) = self.processes[idx].as_mut() {
+                pcb.uid = uid;
+                pcb.gid = gid;
+            }
+        }
+    }
+
     pub fn current_sig_mask(&self) -> u64 {
         self.current_index
             .and_then(|idx| self.processes[idx].as_ref())
@@ -1058,6 +1071,10 @@ pub fn set_current_uid(uid: u32) -> Result<(), &'static str> {
 
 pub fn set_current_gid(gid: u32) -> Result<(), &'static str> {
     interrupts::without_interrupts(|| SCHEDULER.lock().set_current_gid(gid))
+}
+
+pub fn set_current_credentials(uid: u32, gid: u32) {
+    interrupts::without_interrupts(|| SCHEDULER.lock().set_current_credentials(uid, gid));
 }
 
 pub fn current_sig_mask() -> u64 {

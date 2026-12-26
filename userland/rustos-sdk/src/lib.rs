@@ -59,6 +59,7 @@ pub const SYS_FS_STAT: u64 = 37;
 pub const SYS_FS_CHMOD: u64 = 38;
 pub const SYS_FS_SYMLINK: u64 = 39;
 pub const SYS_FS_READLINK: u64 = 40;
+pub const SYS_LOGIN: u64 = 41;
 
 // ---- File open flags (v2.32.0) ----
 pub const O_RDONLY: u64 = 0;
@@ -613,6 +614,30 @@ pub fn fs_readlink(path: &str, out: &mut [u8]) -> Result<usize, i64> {
         )
     }) {
         Ok(n) => Ok(n as usize),
+        Err(e) => Err(e),
+    }
+}
+
+// ---- User accounts (v2.36.0) ----
+
+/// Authenticates `name`/`password` against the kernel user account table and switches the
+/// calling process's UID/GID to the matched account. Returns the UID on success.
+pub fn login(name: &str, password: &str) -> Result<u32, i64> {
+    let nb = name.as_bytes();
+    let pb = password.as_bytes();
+    if nb.is_empty() || nb.len() > 32 || pb.len() > 64 {
+        return Err(ERR_INVALID_LENGTH);
+    }
+    match result(unsafe {
+        syscall4(
+            SYS_LOGIN,
+            nb.as_ptr() as u64,
+            nb.len() as u64,
+            pb.as_ptr() as u64,
+            pb.len() as u64,
+        )
+    }) {
+        Ok(uid) => Ok(uid as u32),
         Err(e) => Err(e),
     }
 }

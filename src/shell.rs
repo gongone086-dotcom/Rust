@@ -2,7 +2,7 @@ extern crate alloc;
 
 use crate::{
     acpi, ahci, allocator, block_cache, cpu_security, ext2, fat, hpet, initrd, ioapic, ipc,
-    keyboard, memory, mouse, net, nvme, partition, pci, print, println, process, ramfs, security_log,
+    keyboard, memory, mouse, net, nvme, partition, pci, print, println, process, ramfs, security_log, users,
     serial_print, serial_println, vga_buffer, vfs,
 };
 
@@ -115,6 +115,8 @@ fn cmd_help() {
     out_line("  mouse             - Show PS/2 mouse state (position/buttons/packets)");
     out_line("  net               - Show e1000 NIC + DHCP/ARP/IPv4/ICMP/UDP/DNS status");
     out_line("  nvme              - Show NVMe controller/namespace info and read LBA 16");
+    out_line("  whoami            - Show current UID/GID and account name");
+    out_line("  login <name> <pw> - Authenticate against the user account table");
     out_line("  parts             - Show MBR/GPT partitions found on AHCI drives");
     out_line("  ext2ls [path]     - List files on the mounted read-only ext2 volume");
     out_line("  ext2cat <path>    - Print a file from ext2 (e.g. ext2cat SUB/NOTE.TXT)");
@@ -1129,6 +1131,33 @@ fn cmd_mouse() {
     );
 }
 
+fn cmd_whoami() {
+    let uid = process::current_uid();
+    let gid = process::current_gid();
+    let name = users::name_of(uid);
+    println!("uid={} gid={} ({})", uid, gid, name);
+    serial_println!("uid={} gid={} ({})", uid, gid, name);
+}
+
+fn cmd_login(arg: &str) {
+    let mut it = arg.split_whitespace();
+    let (Some(name), Some(pass)) = (it.next(), it.next()) else {
+        out_line("Usage: login <name> <password>  (accounts: root/root, user/user, guest/guest)");
+        return;
+    };
+    match users::authenticate(name, pass) {
+        Some((uid, gid)) => {
+            process::set_current_credentials(uid, gid);
+            println!("Logged in as {} (uid={} gid={})", name, uid, gid);
+            serial_println!("Logged in as {} (uid={} gid={})", name, uid, gid);
+        }
+        None => {
+            println!("Login failed for '{}'", name);
+            serial_println!("Login failed for '{}'", name);
+        }
+    }
+}
+
 fn cmd_nvme() {
     match nvme::info() {
         Some(info) => {
@@ -1301,6 +1330,8 @@ pub fn execute_line(line: &str) {
         "mouse" => cmd_mouse(),
         "net" => cmd_net(),
         "nvme" => cmd_nvme(),
+        "whoami" => cmd_whoami(),
+        "login" => cmd_login(arg),
         "parts" => cmd_parts(),
         "ext2ls" => cmd_ext2ls(arg),
         "ext2cat" => cmd_ext2cat(arg),

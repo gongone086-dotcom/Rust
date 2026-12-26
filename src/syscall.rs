@@ -1,4 +1,4 @@
-use crate::{fd, ipc, keyboard, memory, net, process, security_log, serial, signal, tcp, vfs};
+use crate::{fd, ipc, keyboard, memory, net, process, security_log, serial, signal, tcp, users, vfs};
 use x86_64::VirtAddr;
 
 pub const SYS_WRITE: u64 = 1;
@@ -41,6 +41,7 @@ pub const SYS_FS_STAT: u64 = 37;
 pub const SYS_FS_CHMOD: u64 = 38;
 pub const SYS_FS_SYMLINK: u64 = 39;
 pub const SYS_FS_READLINK: u64 = 40;
+pub const SYS_LOGIN: u64 = 41;
 
 pub const MAX_WRITE_LEN: usize = 256;
 pub const MAX_READ_LEN: usize = 256;
@@ -141,6 +142,7 @@ pub fn dispatch(
             | SYS_FS_CHMOD
             | SYS_FS_SYMLINK
             | SYS_FS_READLINK
+            | SYS_LOGIN
     ) {
         security_log::record(
             security_log::Severity::Warning,
@@ -666,6 +668,54 @@ pub fn dispatch(
                     Ok(n as u64)
                 }
                 Err(_) => Err(SyscallError::IoError),
+            }
+        }
+        SYS_LOGIN => {
+            // SYS_LOGIN(name_ptr, name_len, pass_ptr, pass_len): authenticate against the
+            // user account table and switch this process's UID/GID to the matched account.
+            let name_len = arg2 as usize;
+            let pass_len = arg4 as usize;
+            if name_len == 0 || name_len > 32 || pass_len > 64 {
+                return Err(SyscallError::InvalidLength);
+            }
+            let mut nbuf = [0u8; 32];
+            if memory::copy_from_user(arg1, &mut nbuf[..name_len]).is_err() {
+                return Err(SyscallError::InvalidAddress);
+            }
+            let mut pbuf = [0u8; 64];
+            if pass_len > 0 && memory::copy_from_user(arg3, &mut pbuf[..pass_len]).is_err() {
+                return Err(SyscallError::InvalidAddress);
+            }
+            let Ok(name) = core::str::from_utf8(&nbuf[..name_len]) else {
+                return Err(SyscallError::InvalidAddress);
+            };
+            let Ok(pass) = core::str::from_utf8(&pbuf[..pass_len]) else {
+                return Err(SyscallError::InvalidAddress);
+            };
+            match users::authenticate(name, pass) {
+                Some((uid, gid)) => {
+                    process::set_current_credentials(uid, gid);
+                    security_log::record(
+                        security_log::Severity::Info,
+                        security_log::EventKind::ProcessEvent,
+                        uid as u64,
+                        "User login succeeded",
+                    );
+                    serial::_print_panic(format_args!(
+                        "[LOGIN] uid={} ({}) logged in\n",
+                        uid, name
+                    ));
+                    Ok(uid as u64)
+                }
+                None => {
+                    security_log::record(
+                        security_log::Severity::Warning,
+                        security_log::EventKind::SecurityViolation,
+                        0,
+                        "User login failed",
+                    );
+                    Err(SyscallError::PermissionDenied)
+                }
             }
         }
         SYS_WAITPID => {

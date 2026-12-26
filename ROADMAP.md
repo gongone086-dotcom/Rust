@@ -1,8 +1,8 @@
 # RustOS — خريطة التطوير (Roadmap)
 
-> الحالة الحالية: **v2.35.0** — نواة x86_64 أحادية النواة (Uniprocessor) بـ Ring 3 multi-process،
+> الحالة الحالية: **v2.36.0** — نواة x86_64 أحادية النواة (Uniprocessor) بـ Ring 3 multi-process،
 > إدارة ذاكرة افتراضية/فيزيائية، جدولة استباقية، IPC، RamFS، ELF64، وسجل تدقيق HMAC-SHA256،
-> مع توسيع ديناميكي للـKernel Heap وOOM handler وCrashRecord، ودعم ELF PIE (ET_DYN + ASLR)، تعداد PCI، واكتشاف جداول ACPI، وBARs/Capabilities لأجهزة PCI، ووصول ECAM عبر MCFG، وأول درايفر تخزين AHCI (قراءة أقراص SATA)، وFAT32 قراءة/كتابة فوقه، وطبقة VFS موحّدة، ومجلدات فرعية وحذف في FAT32، وتشغيل HPET وقراءة IOAPIC/LAPIC، وPartition Manager + Ext2 قراءة/كتابة، وإدارة طاقة ACPI (shutdown/reboot)، ودعم LFN وBlock Cache، وThreads أساسية عبر `SYS_CLONE`، وإنشاء أسماء FAT32 الطويلة، وSignals أساسية، وFutex/Waitpid للـThreads، وماوس PS/2 (IRQ12)، وRust SDK للـRing 3، وTLS لكل Thread، ووضع APIC (مؤقت LAPIC بتردد 100Hz + توجيه IOAPIC للكيبورد/COM1/الماوس)، وSignal handlers في user-space عبر `SYS_SIGACTION`/`SYS_SIGRETURN`/`SYS_SIGPROCMASK`، وبداية الشبكات: درايفر e1000 + Ethernet/ARP/IPv4/ICMP echo + UDP + DHCP client + DNS resolver + Socket API أولية (UDP/DNS/NET_INFO) وتطبيق Ring 3 شبكي، ودرايفر NVMe (طوابير Admin + I/O وقراءة/كتابة كتل)، وVFS file descriptors للمستخدم (open/read/write/close/size)، وTCP مصغّر (اتصال/بيانات/إغلاق عبر loopback + syscalls)، وKPTI-lite (CR3 مقيّد لـRing 3 + تبديل CR3 عند الدخول/الخروج)، وصلاحيات ملفات + UID/GID + روابط رمزية.
+> مع توسيع ديناميكي للـKernel Heap وOOM handler وCrashRecord، ودعم ELF PIE (ET_DYN + ASLR)، تعداد PCI، واكتشاف جداول ACPI، وBARs/Capabilities لأجهزة PCI، ووصول ECAM عبر MCFG، وأول درايفر تخزين AHCI (قراءة أقراص SATA)، وFAT32 قراءة/كتابة فوقه، وطبقة VFS موحّدة، ومجلدات فرعية وحذف في FAT32، وتشغيل HPET وقراءة IOAPIC/LAPIC، وPartition Manager + Ext2 قراءة/كتابة، وإدارة طاقة ACPI (shutdown/reboot)، ودعم LFN وBlock Cache، وThreads أساسية عبر `SYS_CLONE`، وإنشاء أسماء FAT32 الطويلة، وSignals أساسية، وFutex/Waitpid للـThreads، وماوس PS/2 (IRQ12)، وRust SDK للـRing 3، وTLS لكل Thread، ووضع APIC (مؤقت LAPIC بتردد 100Hz + توجيه IOAPIC للكيبورد/COM1/الماوس)، وSignal handlers في user-space عبر `SYS_SIGACTION`/`SYS_SIGRETURN`/`SYS_SIGPROCMASK`، وبداية الشبكات: درايفر e1000 + Ethernet/ARP/IPv4/ICMP echo + UDP + DHCP client + DNS resolver + Socket API أولية (UDP/DNS/NET_INFO) وتطبيق Ring 3 شبكي، ودرايفر NVMe (طوابير Admin + I/O وقراءة/كتابة كتل)، وVFS file descriptors للمستخدم (open/read/write/close/size)، وTCP مصغّر (اتصال/بيانات/إغلاق عبر loopback + syscalls)، وKPTI-lite (CR3 مقيّد لـRing 3 + تبديل CR3 عند الدخول/الخروج)، وصلاحيات ملفات + UID/GID + روابط رمزية، وحسابات مستخدمين + تسجيل دخول.
 >
 > الرموز: ✅ منفّذ ومغطّى باختبار — 🟡 جزئي/أساس موجود — ⛔ مخطط (لم يبدأ)
 
@@ -30,7 +30,7 @@
 | Threads وSynchronization | 🟡 | Threads + futex blocking wait/wake + waitpid join (v2.19.0–v2.22.0)؛ المطلوب TLS وspinlocks للنواة (SMP). |
 | User/Kernel Mode Isolation | ✅ | GDT/TSS/Ring 3 + `iretq` trampoline + CR3 منفصل + اختبارات `iso_a/iso_b` وعزل الأخطاء. |
 | Signals | ✅ | `SYS_KILL` + إجراءات افتراضية (v2.21.0) + **signal handlers في user-space**: `SYS_SIGACTION`/`SYS_SIGPROCMASK`/`SYS_SIGRETURN` مع تسليم عند العودة إلى Ring 3 ومن المؤقت + `sighandler.elf` (v2.27.0). (المتبقي: إشارات متعددة قياسية مثل SIGKILL غير القابل للحجب.) |
-| System Calls ABI مستقر | ✅ | 40 syscall عبر `int 0x80` و`SYSCALL/SYSRET` مع capability allowlist وأكواد أخطاء موحدة، موثّقة بالكامل في `docs/SYSCALL-ABI.md` (v2.17.0–v2.35.0). |
+| System Calls ABI مستقر | ✅ | 41 syscall عبر `int 0x80` و`SYSCALL/SYSRET` مع capability allowlist وأكواد أخطاء موحدة، موثّقة بالكامل في `docs/SYSCALL-ABI.md` (v2.17.0–v2.36.0). |
 | Dynamic Linking | 🟡 | `ET_DYN` (PIE) مدعوم الآن مع قاعدة تحميل عشوائية (v2.5.0)؛ المطلوب `.so` + PLT/GOT + dynamic loader. |
 | ELF64 Loader متكامل | ✅ | تحقق كامل من الترويسة، نقطة الدخول داخل مقطع تنفيذي، `p_align`، دمج صلاحيات الصفحات المشتركة مع رفض `W+X`. |
 | Process Permissions | 🟡 | `SyscallCaps` bitmask + ملكية قنوات IPC + UID/GID (`SYS_GETUID/SETUID/GETGID/SETGID`) وصلاحيات ملفات RamFS (v2.35.0)؛ المتبقي: ACL/مجموعات متعددة. |
@@ -91,7 +91,7 @@
 
 | البند | الحالة | ملاحظات |
 |---|---|---|
-| User Account System | 🟡 | UID/GID + setuid/setgid + root/non-root (v2.35.0)؛ المتبقي: جدول حسابات + login/su + كلمات مرور. |
+| User Account System | ✅ | جدول حسابات (root/user/guest) + كلمات مرور SHA-256 مملّحة + `SYS_LOGIN` + أوامر `whoami`/`login` (v2.36.0)؛ المتبقي: جلسات متعددة/شاشة دخول رسومية. |
 | Permissions وCapabilities | 🟡 | capability allowlist لكل عملية (`CAPS_*`) + UID/GID وصلاحيات ملفات (v2.35.0). |
 | ASLR | ✅ | stack slide عبر ChaCha20 DRBG. |
 | Stack Canaries | ⛔ | يحتاج دعم في userland SDK. |
@@ -152,6 +152,7 @@
 - ✅ إضافات v2.33.0: TCP مصغّر — `SYS_TCP_CONNECT/SEND/RECV/CLOSE` + جدول اتصالات + loopback echo 127.0.0.1:8080 + `tcp_app.elf` + `tcp_ok`.
 - ✅ إضافات v2.34.0: KPTI-lite — user PML4 مقيّد + زوج CR3 لكل عملية + تبديل CR3 في مساري syscall والمقاطعات + `kpti_self_test`.
 - ✅ إضافات v2.35.0: UID/GID + صلاحيات ملفات RamFS (owner/mode) + روابط رمزية + `SYS_GETUID/SETUID/GETGID/SETGID/FS_STAT/FS_CHMOD/FS_SYMLINK/FS_READLINK` + `perm_app.elf`.
+- ✅ إضافات v2.36.0: حسابات المستخدمين + `SYS_LOGIN` (SHA-256 مملّح) + `whoami`/`login` + `login_app.elf`.
 - ⏭️ التالي: SMP (SIPI + per-CPU + swapgs + spinlocks + TLB shootdown)، أو Page Cache/BlockDevice، أو TCP استقبال من NIC.
 - **معيار القبول**: كل اختبارات `test-*` خضراء + اختبارات جديدة لـ threads/ELF PIE/OOM.
 

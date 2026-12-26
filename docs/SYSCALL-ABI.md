@@ -1,4 +1,4 @@
-# RustOS Syscall ABI (v2.35.0)
+# RustOS Syscall ABI (v2.36.0)
 
 ## Calling convention
 Two entry points share the same dispatcher (`src/syscall.rs`):
@@ -73,6 +73,7 @@ The kernel shell (PID 0) runs with `CAPS_ALL`. Denied calls are recorded in the 
 | 38 | `SYS_FS_CHMOD` | path_ptr, path_len, mode | 0 (owner or root) | `CAP_FS_CHMOD` |
 | 39 | `SYS_FS_SYMLINK` | target_ptr, target_len, link_ptr (arg4 = link_len) | 0 | `CAP_FS_SYMLINK` |
 | 40 | `SYS_FS_READLINK` | path_ptr, path_len, out_ptr (arg4 = out_len) | bytes written | `CAP_FS_READLINK` |
+| 41 | `SYS_LOGIN` | name_ptr, name_len, pass_ptr (arg4 = pass_len) | uid (or `-4` on failure) | `CAP_LOGIN` |
 
 ### Semantics
 - **Pointer validation:** every user buffer is validated page-by-page (`PRESENT|USER_ACCESSIBLE`,
@@ -153,6 +154,12 @@ The kernel shell (PID 0) runs with `CAPS_ALL`. Denied calls are recorded in the 
   RamFS only).
 - **Symlinks (RamFS):** `SYS_FS_SYMLINK` creates a link to a VFS path; `open`/`read`/`stat`
   follow links (up to 4 levels) and `SYS_FS_READLINK` returns the target.
+- **`SYS_LOGIN`:** authenticates `name`/`password` against the static user account table
+  (root/root uid 0, user/user uid 1000, guest/guest uid 1001). Passwords are stored only as
+  salted SHA-256 digests (`SHA-256("rustos-v1:" || name || password)`) and compared in
+  constant time. On success the calling process's UID/GID are switched to the account and
+  the UID is returned; failures return `-4 (PermissionDenied)` and are recorded in the audit
+  log. The shell provides `login <name> <password>` and `whoami`.
 - **PIE/ELF:** `ET_EXEC` loads at link addresses; `ET_DYN` loads at a randomized page-aligned
   base in `0x4110_0000..0x41C0_0000` (ChaCha20 DRBG). Entry must be inside a file-backed
   executable `PT_LOAD`; overlapping segments sharing a page are merged with strict W^X.
