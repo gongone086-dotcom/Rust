@@ -40,6 +40,10 @@ pub const CAP_FS_READ: u64 = 1 << 25;
 pub const CAP_FS_WRITE: u64 = 1 << 26;
 pub const CAP_FS_CLOSE: u64 = 1 << 27;
 pub const CAP_FS_SIZE: u64 = 1 << 28;
+pub const CAP_TCP_CONNECT: u64 = 1 << 29;
+pub const CAP_TCP_SEND: u64 = 1 << 30;
+pub const CAP_TCP_RECV: u64 = 1 << 31;
+pub const CAP_TCP_CLOSE: u64 = 1 << 32;
 
 pub const CAPS_ALL: u64 = u64::MAX;
 pub const CAPS_STANDARD_USER: u64 = CAP_WRITE
@@ -69,7 +73,11 @@ pub const CAPS_STANDARD_USER: u64 = CAP_WRITE
     | CAP_FS_READ
     | CAP_FS_WRITE
     | CAP_FS_CLOSE
-    | CAP_FS_SIZE;
+    | CAP_FS_SIZE
+    | CAP_TCP_CONNECT
+    | CAP_TCP_SEND
+    | CAP_TCP_RECV
+    | CAP_TCP_CLOSE;
 /// Restricted sandbox profile (deliberately denies mmap/brk/ipc/read).
 pub const CAPS_SANDBOX_USER: u64 = CAP_WRITE | CAP_GETPID | CAP_EXIT;
 
@@ -721,6 +729,7 @@ impl Scheduler {
             if can_reap {
                 if let Some(mut pcb) = self.processes[idx].take() {
                     crate::fd::close_all(pcb.pid.0);
+                    crate::tcp::close_all(pcb.pid.0);
                     if let Some(space) = pcb.address_space.take() {
                         let freed = unsafe { memory::destroy_user_address_space(space) };
                         reaped_frames += freed;

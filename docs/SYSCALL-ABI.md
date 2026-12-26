@@ -1,4 +1,4 @@
-# RustOS Syscall ABI (v2.32.0)
+# RustOS Syscall ABI (v2.33.0)
 
 ## Calling convention
 Two entry points share the same dispatcher (`src/syscall.rs`):
@@ -61,6 +61,10 @@ The kernel shell (PID 0) runs with `CAPS_ALL`. Denied calls are recorded in the 
 | 26 | `SYS_FS_WRITE` | fd, buf_ptr, len | bytes written | `CAP_FS_WRITE` |
 | 27 | `SYS_FS_CLOSE` | fd, –, – | 0 | `CAP_FS_CLOSE` |
 | 28 | `SYS_FS_SIZE` | path_ptr, path_len, – | file size in bytes | `CAP_FS_SIZE` |
+| 29 | `SYS_TCP_CONNECT` | dst_ip, dst_port, – | connection handle | `CAP_TCP_CONNECT` |
+| 30 | `SYS_TCP_SEND` | handle, ptr, len | bytes sent | `CAP_TCP_SEND` |
+| 31 | `SYS_TCP_RECV` | handle, ptr, max_len | bytes received (0 = peer closed, `-7 Again`) | `CAP_TCP_RECV` |
+| 32 | `SYS_TCP_CLOSE` | handle, –, – | 0 | `CAP_TCP_CLOSE` |
 
 ### Semantics
 - **Pointer validation:** every user buffer is validated page-by-page (`PRESENT|USER_ACCESSIBLE`,
@@ -123,6 +127,13 @@ The kernel shell (PID 0) runs with `CAPS_ALL`. Denied calls are recorded in the 
   return 0 at EOF. Descriptors are owned by the opening PID and released on close or when the
   process is reaped.
 - **`SYS_FS_SIZE`:** returns the size in bytes of the VFS file at `path`.
+- **`SYS_TCP_CONNECT` / `SYS_TCP_SEND` / `SYS_TCP_RECV` / `SYS_TCP_CLOSE`:** minimal TCP
+  connections (4 slots per table, owned by PID, released on close or process reap). Active
+  open performs SYN → SYN-ACK → ACK; `SEND` transmits a PSH|ACK segment (up to 1400 bytes) and
+  advances `snd_nxt`; `RECV` returns buffered stream data (up to 1024 bytes, `-7 Again` on
+  timeout, 0 once the peer closed); `CLOSE` exchanges FIN|ACK. The current transport is the
+  in-kernel loopback: `127.0.0.1:8080` runs a TCP echo service; non-loopback destinations use
+  the IPv4 transmit path (NIC RX demux for TCP is future work).
 - **PIE/ELF:** `ET_EXEC` loads at link addresses; `ET_DYN` loads at a randomized page-aligned
   base in `0x4110_0000..0x41C0_0000` (ChaCha20 DRBG). Entry must be inside a file-backed
   executable `PT_LOAD`; overlapping segments sharing a page are merged with strict W^X.

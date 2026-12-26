@@ -405,6 +405,11 @@ fn udp_checksum(src_ip: u32, dst_ip: u32, segment: &[u8]) -> u16 {
     }
 }
 
+/// Sends an IPv4 packet with protocol `proto` from our address (ARP-resolving `dst_ip`).
+pub fn ipv4_send(dst_ip: u32, proto: u8, payload: &[u8]) -> bool {
+    ipv4_send_raw(our_ip(), dst_ip, proto, payload)
+}
+
 /// Builds a UDP datagram (with checksum over the IPv4 pseudo-header) and sends it.
 fn udp_send_raw(src_ip: u32, dst_ip: u32, src_port: u16, dst_port: u16, payload: &[u8]) -> bool {
     let udp_len = 8 + payload.len();

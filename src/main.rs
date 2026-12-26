@@ -61,6 +61,7 @@ mod security_log;
 mod serial;
 mod shell;
 mod signal;
+mod tcp;
 mod syscall;
 mod syscall_msr;
 mod user_mode;
@@ -104,7 +105,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     vga_buffer::clear_screen();
     vga_buffer::set_color(vga_buffer::Color::LightCyan, vga_buffer::Color::Black);
     println!("========================================");
-    println!("     Welcome to RustOS Kernel v2.32.0    ");
+    println!("     Welcome to RustOS Kernel v2.33.0    ");
     println!("========================================");
     println!();
 
@@ -120,7 +121,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         security_log::Severity::Info,
         security_log::EventKind::Boot,
         5,
-        "Kernel v2.32.0 boot started",
+        "Kernel v2.33.0 boot started",
     );
 
     let phys_mem_offset = VirtAddr::new(boot_info.physical_memory_offset);
@@ -162,7 +163,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     // Map and initialize HPET (high-resolution clock) and I/O APIC + Local APIC info.
     let hpet_init_ok = hpet::init();
     let ioapic_init_ok = ioapic::init();
-    // v2.32.0: move IRQ delivery from the 8259 PIC to APIC mode — enable the Local APIC,
+    // v2.33.0: move IRQ delivery from the 8259 PIC to APIC mode — enable the Local APIC,
     // calibrate/start its periodic timer at 100 Hz against the HPET, and route the keyboard,
     // COM1 and PS/2 mouse IRQs through the I/O APIC (falls back to the PIC if unsupported).
     let apic_timer_ok = hpet_init_ok && ioapic_init_ok && ioapic::enable_apic_mode(100);
@@ -174,9 +175,9 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     let fat_init_ok = fat::init();
     // Probe MBR/GPT partitions and mount a read-only ext2 volume if one is present.
     let ext2_init_ok = ext2::init();
-    // v2.32.0: e1000 NIC driver + Ethernet/ARP/IPv4/ICMP stack (QEMU user-mode networking).
+    // v2.33.0: e1000 NIC driver + Ethernet/ARP/IPv4/ICMP stack (QEMU user-mode networking).
     let net_init_ok = net::init();
-    // v2.32.0: NVMe driver (admin queues, IDENTIFY, I/O queue pair, block read/write).
+    // v2.33.0: NVMe driver (admin queues, IDENTIFY, I/O queue pair, block read/write).
     let nvme_init_ok = nvme::init();
 
     // Initialize fast SYSCALL/SYSRET MSR path and IPC channels.
@@ -231,11 +232,13 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     let cache_ok = block_cache::self_test();
     // v2.23.0 addition: PS/2 mouse driver (i8042 aux + IRQ12 packet decoding).
     let mouse_ok = mouse_init_ok && mouse::self_test();
-    // v2.32.0 addition: e1000 NIC + ARP resolution + ICMP echo to the QEMU gateway.
+    // v2.33.0 addition: e1000 NIC + ARP resolution + ICMP echo to the QEMU gateway.
     let net_ok = net_init_ok && net::self_test();
-    // v2.32.0 addition: NVMe marker read + write/read-back verification.
-    // v2.32.0 addition: per-process VFS file descriptor table self-test.
+    // v2.33.0 addition: NVMe marker read + write/read-back verification.
+    // v2.33.0 addition: per-process VFS file descriptor table self-test.
     let fd_ok = fd::self_test();
+    // v2.33.0 addition: TCP self-test (loopback echo service on 127.0.0.1:8080).
+    let tcp_ok = tcp::self_test();
     let nvme_ok = if nvme::present() {
         nvme_init_ok && nvme::self_test()
     } else {
@@ -262,7 +265,8 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         && apic_ok
         && net_ok
         && nvme_ok
-        && fd_ok;
+        && fd_ok
+        && tcp_ok;
 
     match mem_report {
         Ok(r) if r.all_verified() => {
@@ -343,7 +347,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         syscall_msr_ok
     );
     println!(
-        "[{}] Hardening: ELF={} VMA={} IPC_safety={} SpawnCleanup={} Keyboard={} HeapGrow={} Crash={} PCI={} ACPI={} AHCI={} FAT={} VFS={} HPET={} IOAPIC={} EXT2={} POWER={} CACHE={} MOUSE={} NET={} NVME={} FD={}",
+        "[{}] Hardening: ELF={} VMA={} IPC_safety={} SpawnCleanup={} Keyboard={} HeapGrow={} Crash={} PCI={} ACPI={} AHCI={} FAT={} VFS={} HPET={} IOAPIC={} EXT2={} POWER={} CACHE={} MOUSE={} NET={} NVME={} FD={} TCP={}",
         if hardening_ok { "OK" } else { "FAIL" },
         elf_hard_ok,
         vma_ok,
@@ -365,10 +369,11 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         mouse_ok,
         net_ok,
         nvme_ok,
-        fd_ok
+        fd_ok,
+        tcp_ok
     );
     serial_println!(
-        "[{}] Hardening: ELF={} VMA={} IPC_safety={} SpawnCleanup={} Keyboard={} HeapGrow={} Crash={} PCI={} ACPI={} AHCI={} FAT={} VFS={} HPET={} IOAPIC={} EXT2={} POWER={} CACHE={} MOUSE={} NET={} NVME={} FD={}",
+        "[{}] Hardening: ELF={} VMA={} IPC_safety={} SpawnCleanup={} Keyboard={} HeapGrow={} Crash={} PCI={} ACPI={} AHCI={} FAT={} VFS={} HPET={} IOAPIC={} EXT2={} POWER={} CACHE={} MOUSE={} NET={} NVME={} FD={} TCP={}",
         if hardening_ok { "OK" } else { "FAIL" },
         elf_hard_ok,
         vma_ok,
@@ -390,7 +395,8 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         mouse_ok,
         net_ok,
         nvme_ok,
-        fd_ok
+        fd_ok,
+        tcp_ok
     );
     println!(
         "[OK] CPU sec: SMEP={} SMAP={} UMIP={} RDRAND={} SYSCALL={}",
@@ -418,7 +424,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     );
 
     serial_println!(
-        "[RustOS v2.32.0] Boot OK | mem_ok={} | heap_ok={} | ramfs_ok={} | kguard_ok={} | elf_wx_ok={} | ipc_ok={} | sc_ok={} | noncanon={} | ctx_ok={} | hash_ok={} | sha256_ok={} | hmac_ok={} | msr_ok={} | hardening_ok={} | pci_ok={} | acpi_ok={} | ahci_ok={} | fat_ok={} | vfs_ok={} | hpet_ok={} | ioapic_ok={} | apic_ok={} | ext2_ok={} | power_ok={} | cache_ok={} | mouse_ok={} | net_ok={} | nvme_ok={} | fd_ok={} | smep={} | smap={} | umip={} | rdrand={}",
+        "[RustOS v2.33.0] Boot OK | mem_ok={} | heap_ok={} | ramfs_ok={} | kguard_ok={} | elf_wx_ok={} | ipc_ok={} | sc_ok={} | noncanon={} | ctx_ok={} | hash_ok={} | sha256_ok={} | hmac_ok={} | msr_ok={} | hardening_ok={} | pci_ok={} | acpi_ok={} | ahci_ok={} | fat_ok={} | vfs_ok={} | hpet_ok={} | ioapic_ok={} | apic_ok={} | ext2_ok={} | power_ok={} | cache_ok={} | mouse_ok={} | net_ok={} | nvme_ok={} | fd_ok={} | tcp_ok={} | smep={} | smap={} | umip={} | rdrand={}",
         mem_all_ok,
         heap_ok,
         ramfs_ok,
@@ -448,6 +454,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         net_ok,
         nvme_ok,
         fd_ok,
+        tcp_ok,
         sec_features.smep,
         sec_features.smap,
         sec_features.umip,
@@ -787,7 +794,7 @@ fn run_ring3_test_suite() -> ! {
     let _ = process::terminate(process::ProcessId(1), 0);
     let _ = process::reap_terminated();
 
-    let spawn_list: [(&str, u64); 18] = [
+    let spawn_list: [(&str, u64); 19] = [
         ("hello", process::CAPS_STANDARD_USER),
         ("fast", process::CAPS_STANDARD_USER),
         ("rust_app", process::CAPS_STANDARD_USER),
@@ -806,6 +813,7 @@ fn run_ring3_test_suite() -> ! {
         ("sighandler", process::CAPS_STANDARD_USER),
         ("net_app", process::CAPS_STANDARD_USER),
         ("fs_app", process::CAPS_STANDARD_USER),
+        ("tcp_app", process::CAPS_STANDARD_USER),
     ];
 
     let mut spawned = 0usize;

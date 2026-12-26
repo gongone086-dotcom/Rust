@@ -1,4 +1,4 @@
-use crate::{fd, ipc, keyboard, memory, net, process, security_log, serial, signal};
+use crate::{fd, ipc, keyboard, memory, net, process, security_log, serial, signal, tcp};
 use x86_64::VirtAddr;
 
 pub const SYS_WRITE: u64 = 1;
@@ -29,6 +29,10 @@ pub const SYS_FS_READ: u64 = 25;
 pub const SYS_FS_WRITE: u64 = 26;
 pub const SYS_FS_CLOSE: u64 = 27;
 pub const SYS_FS_SIZE: u64 = 28;
+pub const SYS_TCP_CONNECT: u64 = 29;
+pub const SYS_TCP_SEND: u64 = 30;
+pub const SYS_TCP_RECV: u64 = 31;
+pub const SYS_TCP_CLOSE: u64 = 32;
 
 pub const MAX_WRITE_LEN: usize = 256;
 pub const MAX_READ_LEN: usize = 256;
@@ -117,6 +121,10 @@ pub fn dispatch(
             | SYS_FS_WRITE
             | SYS_FS_CLOSE
             | SYS_FS_SIZE
+            | SYS_TCP_CONNECT
+            | SYS_TCP_SEND
+            | SYS_TCP_RECV
+            | SYS_TCP_CLOSE
     ) {
         security_log::record(
             security_log::Severity::Warning,
@@ -463,6 +471,66 @@ pub fn dispatch(
             };
             match fd::size(path) {
                 Ok(size) => Ok(size as u64),
+                Err(_) => Err(SyscallError::IoError),
+            }
+        }
+        SYS_TCP_CONNECT => {
+            // SYS_TCP_CONNECT(dst_ip, dst_port): active open (SYN -> SYN-ACK -> ACK).
+            // Returns the connection handle on success.
+            let dst_ip = arg1 as u32;
+            let dst_port = arg2 as u16;
+            if dst_ip == 0 || dst_port == 0 {
+                return Err(SyscallError::InvalidLength);
+            }
+            let pid = process::current_pid().map(|p| p.0).unwrap_or(0);
+            match tcp::connect(pid, dst_ip, dst_port, 1000) {
+                Some(handle) => Ok(handle as u64),
+                None => Err(SyscallError::IoError),
+            }
+        }
+        SYS_TCP_SEND => {
+            // SYS_TCP_SEND(handle, ptr, len): queue data on an established connection.
+            let handle = arg1 as usize;
+            let len = arg3 as usize;
+            if len == 0 || len > 1400 {
+                return Err(SyscallError::InvalidLength);
+            }
+            let mut kbuf = alloc::vec![0u8; len];
+            if memory::copy_from_user(arg2, &mut kbuf[..len]).is_err() {
+                return Err(SyscallError::InvalidAddress);
+            }
+            let pid = process::current_pid().map(|p| p.0).unwrap_or(0);
+            match tcp::send(pid, handle, &kbuf[..len]) {
+                Ok(n) => Ok(n as u64),
+                Err(_) => Err(SyscallError::IoError),
+            }
+        }
+        SYS_TCP_RECV => {
+            // SYS_TCP_RECV(handle, ptr, max_len): receive up to max_len bytes (0 = peer closed).
+            let handle = arg1 as usize;
+            let max_len = arg3 as usize;
+            if max_len == 0 || max_len > 1024 {
+                return Err(SyscallError::InvalidLength);
+            }
+            let mut kbuf = alloc::vec![0u8; max_len];
+            let pid = process::current_pid().map(|p| p.0).unwrap_or(0);
+            match tcp::recv(pid, handle, &mut kbuf[..max_len], 100) {
+                Ok(0) => Ok(0),
+                Ok(n) => {
+                    if memory::copy_to_user(arg2, &kbuf[..n]).is_err() {
+                        return Err(SyscallError::InvalidAddress);
+                    }
+                    Ok(n as u64)
+                }
+                Err(_) => Err(SyscallError::Again),
+            }
+        }
+        SYS_TCP_CLOSE => {
+            // SYS_TCP_CLOSE(handle): send FIN|ACK and release the connection.
+            let handle = arg1 as usize;
+            let pid = process::current_pid().map(|p| p.0).unwrap_or(0);
+            match tcp::close(pid, handle) {
+                Ok(()) => Ok(0),
                 Err(_) => Err(SyscallError::IoError),
             }
         }

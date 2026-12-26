@@ -1192,6 +1192,15 @@ fn cmd_net() {
         st.arp_requests, st.arp_replies, st.icmp_sent, st.icmp_replies,
         st.udp_sent, st.udp_received, st.loopback_packets, st.frames_tx, st.frames_rx, tx_err, rx_err
     );
+    let (tcp_tx, tcp_rx, tcp_err, tcp_conns) = crate::tcp::stats();
+    println!(
+        "TCP: segments_tx={} segments_rx={} errors={} active_conns={}",
+        tcp_tx, tcp_rx, tcp_err, tcp_conns
+    );
+    serial_println!(
+        "TCP: segments_tx={} segments_rx={} errors={} active_conns={}",
+        tcp_tx, tcp_rx, tcp_err, tcp_conns
+    );
 }
 
 fn cmd_mkdir(path: &str) {

@@ -1,6 +1,14 @@
-# RustOS Secure Kernel (x86_64) — v2.32.0
+# RustOS Secure Kernel (x86_64) — v2.33.0
 
 نواة `no_std` مكتوبة بلغة Rust لمعمارية `x86_64`، تم التحقق من بنائها دون تحذيرات (`RUSTFLAGS="-D warnings"`) وتشغيلها فعليًا على QEMU وGitHub Actions مع 6 حزم اختبار سريعة عبر `isa-debug-exit`.
+
+## جديد `v2.33.0` — TCP مصغّر + تطبيق Ring 3 للـTCP
+
+1. **`src/tcp.rs`**: تأطير مقاطع TCP مع checksum فوق pseudo-header، جدول 4 اتصالات مملوكة لـPID، وخدمة echo على `127.0.0.1:8080`.
+2. **فتح نشط**: SYN → SYN-ACK → ACK (`connect`)؛ **بيانات**: `send` يرسل PSH|ACK (حتى 1400 بايت) ويقدّم `snd_nxt`، والبيانات الواردة تُخزَّن في مخزن 1 KiB وتُؤكَّد بـACK؛ **إغلاق**: تبادل FIN|ACK مع تنظيف تلقائي عند إعادة تدوير العملية.
+3. **4 syscalls جديدة**: `SYS_TCP_CONNECT (29)`، `SYS_TCP_SEND (30)`، `SYS_TCP_RECV (31)`، `SYS_TCP_CLOSE (32)` — ضمن `CAPS_STANDARD_USER` (bits 29..32)، مع `net::ipv4_send` كمسار إرسال IPv4 عام.
+4. **SDK + تطبيق `tcp_app.elf`**: يتصل بـ`127.0.0.1:8080`، يرسل `HELLO_TCP_RING3`، يتحقق من الصدى (`TCP_ECHO_OK`)، ويغلق (`TCP_CLOSE_OK`).
+5. **النتيجة**: `test-ring3`: `spawned=19 total_reaped=23` مع `TCPAPP_START`/`TCP_ECHO_OK`/`TCP_CLOSE_OK`، و`tcp_ok=true` في الإقلاع.
 
 ## جديد `v2.32.0` — VFS File-Descriptor Syscalls + تطبيق Ring 3 للملفات
 

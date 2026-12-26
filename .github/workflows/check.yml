@@ -62,7 +62,7 @@ jobs:
             > ci-artifacts/serial-boot.log 2>&1 || status=$?
           cat ci-artifacts/serial-boot.log
           test "$status" -eq 33
-          grep -Fq "[RustOS v2.32.0] Boot OK" ci-artifacts/serial-boot.log
+          grep -Fq "[RustOS v2.33.0] Boot OK" ci-artifacts/serial-boot.log
           grep -Fq "mem_ok=true" ci-artifacts/serial-boot.log
           grep -Fq "heap_ok=true" ci-artifacts/serial-boot.log
           grep -Fq "ramfs_ok=true" ci-artifacts/serial-boot.log
@@ -85,6 +85,7 @@ jobs:
           grep -Fq "[APIC] mode=true timer_hz=100" ci-artifacts/serial-boot.log
           grep -Fq "net_ok=true" ci-artifacts/serial-boot.log
           grep -Fq "fd_ok=true" ci-artifacts/serial-boot.log
+          grep -Fq "tcp_ok=true" ci-artifacts/serial-boot.log
           grep -Fq "[NET] present=true" ci-artifacts/serial-boot.log
           grep -Fq "arp_ok=true icmp_ok=true" ci-artifacts/serial-boot.log
           grep -Fq "dhcp_ok=true" ci-artifacts/serial-boot.log
@@ -118,7 +119,7 @@ jobs:
             > ci-artifacts/serial-q35.log 2>&1 || status=$?
           cat ci-artifacts/serial-q35.log
           test "$status" -eq 33
-          grep -Fq "[RustOS v2.32.0] Boot OK" ci-artifacts/serial-q35.log
+          grep -Fq "[RustOS v2.33.0] Boot OK" ci-artifacts/serial-q35.log
           grep -Fq "ecam=true" ci-artifacts/serial-q35.log
           grep -Fq "[APIC] mode=true timer_hz=100" ci-artifacts/serial-q35.log
           grep -Fq "[NET] present=true" ci-artifacts/serial-q35.log
@@ -189,7 +190,10 @@ jobs:
           grep -Fq "FS_READ_OK" ci-artifacts/serial-ring3.log
           grep -Fq "FS_EOF_OK" ci-artifacts/serial-ring3.log
           grep -Fq "FSAPP_DONE" ci-artifacts/serial-ring3.log
-          grep -Fq "total_reaped=22" ci-artifacts/serial-ring3.log
+          grep -Fq "TCPAPP_START" ci-artifacts/serial-ring3.log
+          grep -Fq "TCP_ECHO_OK" ci-artifacts/serial-ring3.log
+          grep -Fq "TCP_CLOSE_OK" ci-artifacts/serial-ring3.log
+          grep -Fq "total_reaped=23" ci-artifacts/serial-ring3.log
 
       - name: Build & run read-only page fault test (isa-debug-exit)
         shell: bash

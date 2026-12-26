@@ -47,6 +47,10 @@ pub const SYS_FS_READ: u64 = 25;
 pub const SYS_FS_WRITE: u64 = 26;
 pub const SYS_FS_CLOSE: u64 = 27;
 pub const SYS_FS_SIZE: u64 = 28;
+pub const SYS_TCP_CONNECT: u64 = 29;
+pub const SYS_TCP_SEND: u64 = 30;
+pub const SYS_TCP_RECV: u64 = 31;
+pub const SYS_TCP_CLOSE: u64 = 32;
 
 // ---- File open flags (v2.32.0) ----
 pub const O_RDONLY: u64 = 0;
@@ -312,6 +316,8 @@ pub fn sigreturn() -> Result<(), i64> {
 pub const LOOPBACK_IP: u32 = 0x7F00_0001;
 /// UDP echo service port on the loopback address.
 pub const LOOPBACK_ECHO_PORT: u16 = 7777;
+/// TCP echo service port on the loopback address (v2.33.0).
+pub const LOOPBACK_TCP_PORT: u16 = 8080;
 
 /// Sends a UDP datagram from the per-process source port `50000 + PID` to
 /// `dst_ip:dst_port` (IPv4 address in network byte order as `u32`).
@@ -437,6 +443,52 @@ pub fn fs_size(path: &str) -> Result<usize, i64> {
         syscall2(SYS_FS_SIZE, bytes.as_ptr() as u64, bytes.len() as u64)
     }) {
         Ok(n) => Ok(n as usize),
+        Err(e) => Err(e),
+    }
+}
+
+// ---- TCP connections (v2.33.0) ----
+
+/// Active open to `dst_ip:dst_port` (currently supported for 127.0.0.1). Returns a
+/// connection handle on success.
+pub fn tcp_connect(dst_ip: u32, dst_port: u16) -> Result<usize, i64> {
+    match result(unsafe { syscall2(SYS_TCP_CONNECT, dst_ip as u64, dst_port as u64) }) {
+        Ok(h) => Ok(h as usize),
+        Err(e) => Err(e),
+    }
+}
+
+/// Sends up to 1400 bytes on an established TCP connection.
+pub fn tcp_send(handle: usize, data: &[u8]) -> Result<usize, i64> {
+    if data.is_empty() || data.len() > 1400 {
+        return Err(ERR_INVALID_LENGTH);
+    }
+    match result(unsafe {
+        syscall3(SYS_TCP_SEND, handle as u64, data.as_ptr() as u64, data.len() as u64)
+    }) {
+        Ok(n) => Ok(n as usize),
+        Err(e) => Err(e),
+    }
+}
+
+/// Receives up to `buf.len()` bytes from a TCP connection (returns 0 when the peer closed;
+/// `ERR_AGAIN` when nothing arrived within ~100 ms).
+pub fn tcp_recv(handle: usize, buf: &mut [u8]) -> Result<usize, i64> {
+    if buf.is_empty() || buf.len() > 1024 {
+        return Err(ERR_INVALID_LENGTH);
+    }
+    match result(unsafe {
+        syscall3(SYS_TCP_RECV, handle as u64, buf.as_mut_ptr() as u64, buf.len() as u64)
+    }) {
+        Ok(n) => Ok(n as usize),
+        Err(e) => Err(e),
+    }
+}
+
+/// Sends FIN|ACK and releases the TCP connection.
+pub fn tcp_close(handle: usize) -> Result<(), i64> {
+    match result(unsafe { syscall1(SYS_TCP_CLOSE, handle as u64) }) {
+        Ok(_) => Ok(()),
         Err(e) => Err(e),
     }
 }
