@@ -1,6 +1,6 @@
 use crate::{
-    allocator, cpu_security, initrd, ipc, keyboard, memory, pci, print, println, process, ramfs,
-    security_log, serial_print, serial_println, vga_buffer,
+    acpi, allocator, cpu_security, initrd, ipc, keyboard, memory, pci, print, println, process,
+    ramfs, security_log, serial_print, serial_println, vga_buffer,
 };
 use x86_64::instructions::port::Port;
 
@@ -107,6 +107,7 @@ fn cmd_help() {
     out_line("  layout [us|ar]    - Show or switch keyboard layout (Right Alt toggles too)");
     out_line("  crash             - Show last recorded crash/exception snapshot");
     out_line("  lspci             - Enumerate PCI/PCIe devices (config mechanism #1)");
+    out_line("  acpi              - Show ACPI tables (RSDP, FACP, MADT/APIC, HPET, MCFG)");
     out_line("  aslr              - Show CPU security flags & ASLR sample");
     out_line("  ipc               - Show IPC channel stats & run ping test");
     out_line("  clear             - Clear VGA screen");
@@ -427,6 +428,54 @@ fn cmd_lspci() {
     serial_println!("PCI devices: {}", count);
 }
 
+fn cmd_acpi() {
+    match acpi::info() {
+        Some(i) => {
+            println!(
+                "ACPI: RSDP=0x{:x} rev={} tables={}",
+                i.rsdp_address, i.revision, i.table_count
+            );
+            serial_println!(
+                "ACPI: RSDP=0x{:x} rev={} tables={}",
+                i.rsdp_address,
+                i.revision,
+                i.table_count
+            );
+            for idx in 0..i.table_count {
+                let t = &i.tables[idx];
+                let sig = core::str::from_utf8(&t.signature).unwrap_or("????");
+                println!("  {} @ 0x{:08x} len={}", sig, t.address, t.length);
+                serial_println!("  {} @ 0x{:08x} len={}", sig, t.address, t.length);
+            }
+            println!(
+                "MADT: cpus={} ioapics={} lapic=0x{:x} ioapic=0x{:x}",
+                i.local_apic_count, i.io_apic_count, i.local_apic_address, i.io_apic_address
+            );
+            serial_println!(
+                "MADT: cpus={} ioapics={} lapic=0x{:x} ioapic=0x{:x}",
+                i.local_apic_count,
+                i.io_apic_count,
+                i.local_apic_address,
+                i.io_apic_address
+            );
+            println!(
+                "HPET: present={} base=0x{:x} | MCFG: present={} ecam=0x{:x} buses={:02x}..={:02x}",
+                i.has_hpet, i.hpet_address, i.has_mcfg, i.ecam_base, i.ecam_start_bus, i.ecam_end_bus
+            );
+            serial_println!(
+                "HPET: present={} base=0x{:x} | MCFG: present={} ecam=0x{:x} buses={:02x}..={:02x}",
+                i.has_hpet,
+                i.hpet_address,
+                i.has_mcfg,
+                i.ecam_base,
+                i.ecam_start_bus,
+                i.ecam_end_bus
+            );
+        }
+        None => out_line("ACPI: no valid RSDP/table found."),
+    }
+}
+
 fn cmd_reboot() -> ! {
     out_line("Rebooting...");
     x86_64::instructions::interrupts::disable();
@@ -463,6 +512,7 @@ pub fn execute_line(line: &str) {
         "layout" => cmd_layout(arg),
         "crash" => cmd_crash(),
         "lspci" => cmd_lspci(),
+        "acpi" => cmd_acpi(),
         "spawn" => cmd_spawn(arg),
         "kill" => cmd_kill(arg),
         "reap" => cmd_reap(),

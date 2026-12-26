@@ -21,6 +21,7 @@ use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicBool, Ordering};
 use x86_64::VirtAddr;
 
+mod acpi;
 mod allocator;
 mod context;
 mod cpu_security;
@@ -88,7 +89,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     vga_buffer::clear_screen();
     vga_buffer::set_color(vga_buffer::Color::LightCyan, vga_buffer::Color::Black);
     println!("========================================");
-    println!("     Welcome to RustOS Kernel v2.5.0    ");
+    println!("     Welcome to RustOS Kernel v2.6.0    ");
     println!("========================================");
     println!();
 
@@ -102,7 +103,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         security_log::Severity::Info,
         security_log::EventKind::Boot,
         5,
-        "Kernel v2.5.0 boot started",
+        "Kernel v2.6.0 boot started",
     );
 
     let phys_mem_offset = VirtAddr::new(boot_info.physical_memory_offset);
@@ -112,6 +113,10 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     }
     let (usable_regions, usable_bytes) = memory::memory_stats(&boot_info.memory_map);
     let usable_mb = usable_bytes / (1024 * 1024);
+
+    // Discover ACPI tables (RSDP -> RSDT/XSDT -> FACP/MADT/HPET/MCFG) through the
+    // bootloader's physical memory mapping.
+    let acpi_found = acpi::init();
 
     let mem_report = memory::setup_memory_policies();
     let mem_all_ok = matches!(mem_report, Ok(ref r) if r.all_verified());
@@ -163,6 +168,8 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     let crash_record_ok = security_log::self_test_crash_record();
     // v2.5.0 additions: ET_DYN (PIE) ASLR self-test and PCI enumeration.
     let pci_ok = pci::self_test();
+    // v2.6.0 addition: ACPI table discovery (FADT + MADT with LAPIC/IOAPIC).
+    let acpi_ok = acpi_found && acpi::self_test();
     let hardening_ok = elf_hard_ok
         && vma_ok
         && ipc_safety_ok
@@ -170,7 +177,8 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         && keyboard_ok
         && heap_grow_ok
         && crash_record_ok
-        && pci_ok;
+        && pci_ok
+        && acpi_ok;
 
     match mem_report {
         Ok(r) if r.all_verified() => {
@@ -251,7 +259,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         syscall_msr_ok
     );
     println!(
-        "[{}] Hardening: ELF={} VMA={} IPC_safety={} SpawnCleanup={} Keyboard={} HeapGrow={} Crash={} PCI={}",
+        "[{}] Hardening: ELF={} VMA={} IPC_safety={} SpawnCleanup={} Keyboard={} HeapGrow={} Crash={} PCI={} ACPI={}",
         if hardening_ok { "OK" } else { "FAIL" },
         elf_hard_ok,
         vma_ok,
@@ -260,10 +268,11 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         keyboard_ok,
         heap_grow_ok,
         crash_record_ok,
-        pci_ok
+        pci_ok,
+        acpi_ok
     );
     serial_println!(
-        "[{}] Hardening: ELF={} VMA={} IPC_safety={} SpawnCleanup={} Keyboard={} HeapGrow={} Crash={} PCI={}",
+        "[{}] Hardening: ELF={} VMA={} IPC_safety={} SpawnCleanup={} Keyboard={} HeapGrow={} Crash={} PCI={} ACPI={}",
         if hardening_ok { "OK" } else { "FAIL" },
         elf_hard_ok,
         vma_ok,
@@ -272,7 +281,8 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         keyboard_ok,
         heap_grow_ok,
         crash_record_ok,
-        pci_ok
+        pci_ok,
+        acpi_ok
     );
     println!(
         "[OK] CPU sec: SMEP={} SMAP={} UMIP={} RDRAND={} SYSCALL={}",
@@ -300,7 +310,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     );
 
     serial_println!(
-        "[RustOS v2.5.0] Boot OK | mem_ok={} | heap_ok={} | ramfs_ok={} | kguard_ok={} | elf_wx_ok={} | ipc_ok={} | sc_ok={} | noncanon={} | ctx_ok={} | hash_ok={} | sha256_ok={} | hmac_ok={} | msr_ok={} | hardening_ok={} | pci_ok={} | smep={} | smap={} | umip={} | rdrand={}",
+        "[RustOS v2.6.0] Boot OK | mem_ok={} | heap_ok={} | ramfs_ok={} | kguard_ok={} | elf_wx_ok={} | ipc_ok={} | sc_ok={} | noncanon={} | ctx_ok={} | hash_ok={} | sha256_ok={} | hmac_ok={} | msr_ok={} | hardening_ok={} | pci_ok={} | acpi_ok={} | smep={} | smap={} | umip={} | rdrand={}",
         mem_all_ok,
         heap_ok,
         ramfs_ok,
@@ -316,6 +326,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         syscall_msr_ok,
         hardening_ok,
         pci_ok,
+        acpi_ok,
         sec_features.smep,
         sec_features.smap,
         sec_features.umip,
@@ -364,6 +375,22 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
 
     #[cfg(all(feature = "test-boot", not(feature = "test-ring3")))]
     {
+        if let Some(info) = acpi::info() {
+            serial_println!(
+                "[ACPI] rsdp=0x{:x} rev={} tables={} fadt={} madt={} hpet={} mcfg={} cpus={} ioapics={} lapic=0x{:x} ioapic=0x{:x}",
+                info.rsdp_address,
+                info.revision,
+                info.table_count,
+                info.has_fadt,
+                info.has_madt,
+                info.has_hpet,
+                info.has_mcfg,
+                info.local_apic_count,
+                info.io_apic_count,
+                info.local_apic_address,
+                info.io_apic_address
+            );
+        }
         for _ in 0..20 {
             if DEMO_WORKER_WOKE_FROM_HLT.load(Ordering::Acquire) {
                 break;

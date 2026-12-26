@@ -1,6 +1,13 @@
-# RustOS Secure Kernel (x86_64) — v2.5.0
+# RustOS Secure Kernel (x86_64) — v2.6.0
 
 نواة `no_std` مكتوبة بلغة Rust لمعمارية `x86_64`، تم التحقق من بنائها بدون تحذيرات (`RUSTFLAGS="-D warnings"`) وتشغيلها فعليًا على QEMU وGitHub Actions مع 6 حزم اختبار سريعة عبر `isa-debug-exit`.
+
+## جديد `v2.6.0` — أساس ACPI
+
+1. **اكتشاف جداول ACPI (`src/acpi.rs`)**: البحث عن `RSDP` في EBDA ومنطقة BIOS ROM (0xE0000–0x100000) مع فحص checksum، ثم قراءة `RSDT`/`XSDT` والتحقق من checksum كل جدول.
+2. **تحليل الجداول**: `FACP` (وجود)، `APIC/MADT` (عدد المعالجات LAPIC، عدد I/O APIC وعنوانه، وتجاوز عنوان LAPIC)، `HPET` (عنوان الـHPET block)، و`MCFG` (قاعدة ECAM ونطاق الـbuses عند وجودها).
+3. **أمر `acpi` في الـShell**: يعرض عنوان RSDP والإصدار وقائمة الجداول (التوقيع/العنوان/الطول) وملخص MADT/HPET/MCFG.
+4. **CI**: `acpi_ok=true` ضمن سطر الإقلاع و`hardening_ok` (`ACPI=true`)، مع طباعة ملخص ACPI على Serial في `test-boot` (`[ACPI] rsdp=… cpus=1 ioapics=1 lapic=0xfee00000 ioapic=0xfec00000`).
 
 ## جديد `v2.5.0` — PIE/ASLR وبداية دعم PCI
 

@@ -129,10 +129,10 @@ pub fn init() {
         let mut fs = RAMFS.lock();
         let _ = fs.write(
             "motd",
-            b"Welcome to RustOS v2.5.0 RamFS! Try 'ls', 'cat motd', 'write note hello', 'cat note'.\n",
+            b"Welcome to RustOS v2.6.0 RamFS! Try 'ls', 'cat motd', 'write note hello', 'cat note'.\n",
             true,
         );
-        let _ = fs.write("version", b"RustOS 2.5.0 x86_64\n", true);
+        let _ = fs.write("version", b"RustOS 2.6.0 x86_64\n", true);
     });
 }
 
