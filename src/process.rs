@@ -24,6 +24,7 @@ pub const CAP_IPC_RECV: u64 = 1 << 9;
 pub const CAP_IPC_CREATE: u64 = 1 << 10;
 pub const CAP_MUNMAP: u64 = 1 << 11;
 pub const CAP_CLONE: u64 = 1 << 12;
+pub const CAP_KILL: u64 = 1 << 13;
 
 pub const CAPS_ALL: u64 = u64::MAX;
 pub const CAPS_STANDARD_USER: u64 = CAP_WRITE
@@ -37,7 +38,8 @@ pub const CAPS_STANDARD_USER: u64 = CAP_WRITE
     | CAP_IPC_RECV
     | CAP_IPC_CREATE
     | CAP_MUNMAP
-    | CAP_CLONE;
+    | CAP_CLONE
+    | CAP_KILL;
 /// Restricted sandbox profile (deliberately denies mmap/brk/ipc/read).
 pub const CAPS_SANDBOX_USER: u64 = CAP_WRITE | CAP_GETPID | CAP_EXIT;
 
@@ -86,6 +88,8 @@ pub struct ProcessControlBlock {
     pub address_space: Option<UserAddressSpace>,
     /// Slot index of the PCB that owns the shared `UserAddressSpace` (self for processes).
     pub owner_slot: usize,
+    /// Pending signal bitmask (bit N = signal N, signals 1..=31).
+    pub pending_signals: u64,
 }
 
 pub struct Scheduler {
@@ -168,6 +172,7 @@ impl Scheduler {
             context: ctx,
             address_space: None,
             owner_slot: slot,
+            pending_signals: 0,
         });
 
         Ok(pid)
@@ -263,6 +268,7 @@ impl Scheduler {
             context: ctx,
             address_space: Some(space),
             owner_slot: slot,
+            pending_signals: 0,
         });
 
         Ok((pid, loaded.entry_point, user_rsp))
@@ -325,8 +331,51 @@ impl Scheduler {
             context: ctx,
             address_space: None,
             owner_slot,
+            pending_signals: 0,
         });
         Ok(pid)
+    }
+
+    /// Delivers signal `sig` (1..=31) to process `pid`. Default actions: terminate with exit
+    /// code `128 + sig` (SIGCHLD=17 is ignored). Returns `Ok(true)` if the target was
+    /// terminated, `Ok(false)` if the signal was queued without immediate termination.
+    pub fn send_signal(&mut self, pid: ProcessId, sig: u64) -> Result<bool, &'static str> {
+        if pid.0 == 0 {
+            return Err("cannot signal PID 0");
+        }
+        if sig == 0 || sig > 31 {
+            return Err("invalid signal number");
+        }
+        for entry in self.processes.iter_mut() {
+            if let Some(pcb) = entry {
+                if pcb.pid == pid {
+                    if pcb.state == ProcessState::Terminated {
+                        return Err("process not found");
+                    }
+                    pcb.pending_signals |= 1u64 << sig;
+                    if sig == 17 {
+                        return Ok(false); // SIGCHLD default: ignore
+                    }
+                    pcb.state = ProcessState::Terminated;
+                    pcb.exit_code = 128 + sig as i64;
+                    self.need_reschedule = true;
+                    crate::security_log::record(
+                        crate::security_log::Severity::Info,
+                        crate::security_log::EventKind::ProcessEvent,
+                        ((pid.0 as u64) << 32) | sig,
+                        "Signal delivered (default terminate)",
+                    );
+                    crate::serial::_print_panic(format_args!(
+                        "[SIGNAL] PID {} terminated by signal {} (exit={})\n",
+                        pid.0,
+                        sig,
+                        128 + sig
+                    ));
+                    return Ok(true);
+                }
+            }
+        }
+        Err("process not found")
     }
 
     pub fn terminate(&mut self, pid: ProcessId, exit_code: i64) -> Result<(), &'static str> {
@@ -590,6 +639,10 @@ pub fn spawn_user_elf(
 
 pub fn spawn_thread(entry: u64, stack_top: u64) -> Result<ProcessId, &'static str> {
     interrupts::without_interrupts(|| SCHEDULER.lock().spawn_thread(entry, stack_top))
+}
+
+pub fn send_signal(pid: ProcessId, sig: u64) -> Result<bool, &'static str> {
+    interrupts::without_interrupts(|| SCHEDULER.lock().send_signal(pid, sig))
 }
 
 pub fn terminate(pid: ProcessId, exit_code: i64) -> Result<(), &'static str> {

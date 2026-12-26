@@ -1,6 +1,14 @@
-# RustOS Secure Kernel (x86_64) — v2.20.0
+# RustOS Secure Kernel (x86_64) — v2.21.0
 
 نواة `no_std` مكتوبة بلغة Rust لمعمارية `x86_64`، تم التحقق من بنائها دون تحذيرات (`RUSTFLAGS="-D warnings"`) وتشغيلها فعليًا على QEMU وGitHub Actions مع 6 حزم اختبار سريعة عبر `isa-debug-exit`.
+
+## جديد `v2.21.0` — Signals أساسية (SYS_KILL)
+
+1. **`SYS_KILL` (رقم 13)**: `SYS_KILL(pid, sig)` — إرسال إشارة (1..=31) لعملية؛ PID 0 محمي. الإشارة تُسجَّل في `pending_signals` (bitmask) في الـPCB.
+2. **الإجراءات الافتراضية**: الإشارات تُنهي العملية الهدف بكود خروج `128 + sig` (SIGCHLD=17 يُتجاهل)، مع تسجيل الحدث في سجل التدقيق وطباعة `[SIGNAL] PID X terminated by signal N`؛ الإشارة الذاتية تُبدّل السياق فورًا عبر `exit_current`.
+3. **`CAP_KILL`** ضمن `CAPS_STANDARD_USER`، و`process::send_signal` موثّقة في `docs/SYSCALL-ABI.md`.
+4. **برنامج اختبار `signal.elf`**: يطبع `SIGNAL_SELF` ثم `SYS_KILL(getpid(), 15)`؛ النتيجة في `test-ring3`: `spawned=13 reaped_now=14 total_reaped=14` مع `[SIGNAL] PID 14 terminated by signal 15 (exit=143)`.
+5. **CI**: خطوة Ring 3 تتحقق من `SIGNAL_SELF` و`[SIGNAL] PID` و`total_reaped=14`؛ و`scripts/build_initrd.py` بقى يولّد `signal.elf`.
 
 ## جديد `v2.20.0` — إنشاء أسماء FAT32 الطويلة (LFN Write)
 

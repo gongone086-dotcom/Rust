@@ -1,4 +1,4 @@
-# RustOS Syscall ABI (v2.19.0)
+# RustOS Syscall ABI (v2.21.0)
 
 ## Calling convention
 Two entry points share the same dispatcher (`src/syscall.rs`):
@@ -43,6 +43,7 @@ The kernel shell (PID 0) runs with `CAPS_ALL`. Denied calls are recorded in the 
 | 10 | `SYS_IPC_CREATE` | – | channel id | `CAP_IPC_CREATE` |
 | 11 | `SYS_MUNMAP` | addr, len, – | pages unmapped | `CAP_MUNMAP` |
 | 12 | `SYS_CLONE` | entry, stack_top, – | new thread PID | `CAP_CLONE` |
+| 13 | `SYS_KILL` | pid, sig, – | 0 (or terminates caller) | `CAP_KILL` |
 
 ### Semantics
 - **Pointer validation:** every user buffer is validated page-by-page (`PRESENT|USER_ACCESSIBLE`,
@@ -65,6 +66,10 @@ The kernel shell (PID 0) runs with `CAPS_ALL`. Denied calls are recorded in the 
   inside user space. The thread has its own kernel stack and runs until `SYS_EXIT` (which
   terminates only that thread); the owner's address space is released only after all
   threads sharing it have terminated.
+- **`SYS_KILL`:** sends signal `sig` (`1..=31`) to `pid` (PID 0 cannot be signalled). Current
+  default actions: terminate the target with exit code `128 + sig` (SIGCHLD=17 is ignored);
+  self-signals with a terminating action switch away immediately. The signal bit is also
+  latched in `pending_signals` for future custom-handler delivery.
 - **PIE/ELF:** `ET_EXEC` loads at link addresses; `ET_DYN` loads at a randomized page-aligned
   base in `0x4110_0000..0x41C0_0000` (ChaCha20 DRBG). Entry must be inside a file-backed
   executable `PT_LOAD`; overlapping segments sharing a page are merged with strict W^X.

@@ -1,8 +1,8 @@
 # RustOS — خريطة التطوير (Roadmap)
 
-> الحالة الحالية: **v2.20.0** — نواة x86_64 أحادية النواة (Uniprocessor) بـ Ring 3 multi-process،
+> الحالة الحالية: **v2.21.0** — نواة x86_64 أحادية النواة (Uniprocessor) بـ Ring 3 multi-process،
 > إدارة ذاكرة افتراضية/فيزيائية، جدولة استباقية، IPC، RamFS، ELF64، وسجل تدقيق HMAC-SHA256،
-> مع توسيع ديناميكي للـKernel Heap وOOM handler وCrashRecord، ودعم ELF PIE (ET_DYN + ASLR)، تعداد PCI، واكتشاف جداول ACPI، وBARs/Capabilities لأجهزة PCI، ووصول ECAM عبر MCFG، وأول درايفر تخزين AHCI (قراءة أقراص SATA)، وFAT32 قراءة/كتابة فوقه، وطبقة VFS موحّدة، ومجلدات فرعية وحذف في FAT32، وتشغيل HPET وقراءة IOAPIC/LAPIC، وPartition Manager + Ext2 قراءة/كتابة، وإدارة طاقة ACPI (shutdown/reboot)، ودعم LFN وBlock Cache، وThreads أساسية عبر `SYS_CLONE`، وإنشاء أسماء FAT32 الطويلة.
+> مع توسيع ديناميكي للـKernel Heap وOOM handler وCrashRecord، ودعم ELF PIE (ET_DYN + ASLR)، تعداد PCI، واكتشاف جداول ACPI، وBARs/Capabilities لأجهزة PCI، ووصول ECAM عبر MCFG، وأول درايفر تخزين AHCI (قراءة أقراص SATA)، وFAT32 قراءة/كتابة فوقه، وطبقة VFS موحّدة، ومجلدات فرعية وحذف في FAT32، وتشغيل HPET وقراءة IOAPIC/LAPIC، وPartition Manager + Ext2 قراءة/كتابة، وإدارة طاقة ACPI (shutdown/reboot)، ودعم LFN وBlock Cache، وThreads أساسية عبر `SYS_CLONE`، وإنشاء أسماء FAT32 الطويلة، وSignals أساسية.
 >
 > الرموز: ✅ منفّذ ومغطّى باختبار — 🟡 جزئي/أساس موجود — ⛔ مخطط (لم يبدأ)
 
@@ -29,7 +29,7 @@
 | إنشاء وحذف العمليات | ✅ | `SYS_EXIT` + `kill` + `reap_terminated`. |
 | Threads وSynchronization | 🟡 | Threads مشتركة في الذاكرة + تزامن عبر atomics/yield (v2.19.0)؛ المطلوب futex/join/TLS وspinlocks للنواة. |
 | User/Kernel Mode Isolation | ✅ | GDT/TSS/Ring 3 + `iretq` trampoline + CR3 منفصل + اختبارات `iso_a/iso_b` وعزل الأخطاء. |
-| Signals | ⛔ | المطلوب: `SYS_KILL`/signal mask + تسليم عند العودة لـ Ring 3. |
+| Signals | 🟡 | `SYS_KILL` + pending bitmask + إجراءات افتراضية (terminate 128+sig، تجاهل SIGCHLD) (v2.21.0)؛ المطلوب signal handlers في user-space + signal mask + sigreturn. |
 | System Calls ABI مستقر | ✅ | 11 syscall عبر `int 0x80` و`SYSCALL/SYSRET` مع capability allowlist وأكواد أخطاء موحدة، موثّقة بالكامل في `docs/SYSCALL-ABI.md` (v2.17.0). |
 | Dynamic Linking | 🟡 | `ET_DYN` (PIE) مدعوم الآن مع قاعدة تحميل عشوائية (v2.5.0)؛ المطلوب `.so` + PLT/GOT + dynamic loader. |
 | ELF64 Loader متكامل | ✅ | تحقق كامل من الترويسة، نقطة الدخول داخل مقطع تنفيذي، `p_align`، دمج صلاحيات الصفحات المشتركة مع رفض `W+X`. |
@@ -137,7 +137,8 @@
 - ✅ إضافات v2.18.0: دعم أسماء FAT32 الطويلة (LFN قراءة) + كاش قطاعات write-through (64 سطر، LRU) + أمر `cache`.
 - ✅ إضافات v2.19.0: Threads عبر `SYS_CLONE` (ذاكرة مشتركة + مكدس خاص + جدولة/إعادة تدوير آمنة) + `thread.elf`.
 - ✅ إضافات v2.20.0: إنشاء أسماء FAT32 الطويلة (LFN write + short alias فريد + استبدال) + `lfn_write_ok`.
-- ⏭️ التالي: تحويل المؤقت/المقاطعات إلى LAPIC timer + IOAPIC، أو Signals، أو KPTI، أو futex/join.
+- ✅ إضافات v2.21.0: Signals أساسية — `SYS_KILL` + إجراءات افتراضية + `signal.elf` + `CAP_KILL`.
+- ⏭️ التالي: تحويل المؤقت/المقاطعات إلى LAPIC timer + IOAPIC، أو KPTI، أو futex/join، أو signal handlers.
 - **معيار القبول**: كل اختبارات `test-*` خضراء + اختبارات جديدة لـ threads/ELF PIE/OOM.
 
 ### Phase 2 — Hardware Foundation

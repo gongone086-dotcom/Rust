@@ -98,7 +98,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     vga_buffer::clear_screen();
     vga_buffer::set_color(vga_buffer::Color::LightCyan, vga_buffer::Color::Black);
     println!("========================================");
-    println!("     Welcome to RustOS Kernel v2.20.0    ");
+    println!("     Welcome to RustOS Kernel v2.21.0    ");
     println!("========================================");
     println!();
 
@@ -112,7 +112,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         security_log::Severity::Info,
         security_log::EventKind::Boot,
         5,
-        "Kernel v2.20.0 boot started",
+        "Kernel v2.21.0 boot started",
     );
 
     let phys_mem_offset = VirtAddr::new(boot_info.physical_memory_offset);
@@ -376,7 +376,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     );
 
     serial_println!(
-        "[RustOS v2.20.0] Boot OK | mem_ok={} | heap_ok={} | ramfs_ok={} | kguard_ok={} | elf_wx_ok={} | ipc_ok={} | sc_ok={} | noncanon={} | ctx_ok={} | hash_ok={} | sha256_ok={} | hmac_ok={} | msr_ok={} | hardening_ok={} | pci_ok={} | acpi_ok={} | ahci_ok={} | fat_ok={} | vfs_ok={} | hpet_ok={} | ioapic_ok={} | ext2_ok={} | power_ok={} | cache_ok={} | smep={} | smap={} | umip={} | rdrand={}",
+        "[RustOS v2.21.0] Boot OK | mem_ok={} | heap_ok={} | ramfs_ok={} | kguard_ok={} | elf_wx_ok={} | ipc_ok={} | sc_ok={} | noncanon={} | ctx_ok={} | hash_ok={} | sha256_ok={} | hmac_ok={} | msr_ok={} | hardening_ok={} | pci_ok={} | acpi_ok={} | ahci_ok={} | fat_ok={} | vfs_ok={} | hpet_ok={} | ioapic_ok={} | ext2_ok={} | power_ok={} | cache_ok={} | smep={} | smap={} | umip={} | rdrand={}",
         mem_all_ok,
         heap_ok,
         ramfs_ok,
@@ -657,7 +657,7 @@ fn run_ring3_test_suite() -> ! {
     let _ = process::terminate(process::ProcessId(1), 0);
     let _ = process::reap_terminated();
 
-    let spawn_list: [(&str, u64); 12] = [
+    let spawn_list: [(&str, u64); 13] = [
         ("hello", process::CAPS_STANDARD_USER),
         ("fast", process::CAPS_STANDARD_USER),
         ("rust_app", process::CAPS_STANDARD_USER),
@@ -670,6 +670,7 @@ fn run_ring3_test_suite() -> ! {
         ("fault_gp", process::CAPS_STANDARD_USER),
         ("pie", process::CAPS_STANDARD_USER),
         ("thread", process::CAPS_STANDARD_USER),
+        ("signal", process::CAPS_STANDARD_USER),
     ];
 
     let mut spawned = 0usize;

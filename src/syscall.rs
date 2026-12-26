@@ -13,6 +13,7 @@ pub const SYS_IPC_RECV: u64 = 9;
 pub const SYS_IPC_CREATE: u64 = 10;
 pub const SYS_MUNMAP: u64 = 11;
 pub const SYS_CLONE: u64 = 12;
+pub const SYS_KILL: u64 = 13;
 
 pub const MAX_WRITE_LEN: usize = 256;
 pub const MAX_READ_LEN: usize = 256;
@@ -60,6 +61,7 @@ pub fn dispatch(number: u64, arg1: u64, arg2: u64, arg3: u64) -> Result<u64, Sys
             | SYS_IPC_CREATE
             | SYS_MUNMAP
             | SYS_CLONE
+            | SYS_KILL
     ) {
         security_log::record(
             security_log::Severity::Warning,
@@ -182,6 +184,25 @@ pub fn dispatch(number: u64, arg1: u64, arg2: u64, arg3: u64) -> Result<u64, Sys
                     Err(SyscallError::PermissionDenied)
                 }
                 Err(_) => Err(SyscallError::OutOfMemory),
+            }
+        }
+        SYS_KILL => {
+            // SYS_KILL(pid, sig): send signal `sig` (1..=31) to process `pid`.
+            let target = arg1 as u32;
+            let sig = arg2;
+            if target == 0 || sig == 0 || sig > 31 {
+                return Err(SyscallError::InvalidLength);
+            }
+            let caller = process::current_pid().map(|p| p.0).unwrap_or(0);
+            match process::send_signal(process::ProcessId(target), sig) {
+                Ok(terminated) => {
+                    if terminated && target == caller {
+                        // Self-signal with terminate action: switch away immediately.
+                        process::exit_current(128 + sig as i64);
+                    }
+                    Ok(0)
+                }
+                Err(_) => Err(SyscallError::IoError),
             }
         }
         SYS_CLONE => {
