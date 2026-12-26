@@ -1,6 +1,14 @@
-# RustOS Secure Kernel (x86_64) — v2.37.0
+# RustOS Secure Kernel (x86_64) — v2.38.0
 
 نواة `no_std` مكتوبة بلغة Rust لمعمارية `x86_64`، تم التحقق من بنائها دون تحذيرات (`RUSTFLAGS="-D warnings"`) وتشغيلها فعليًا على QEMU وGitHub Actions مع 6 حزم اختبار سريعة عبر `isa-debug-exit`.
+
+## جديد `v2.38.0` — SMP: تشغيل المعالجات الإضافية (SIPI + per-CPU GS + LAPIC/IPI)
+
+1. **`src/acpi.rs`**: تسجيل LAPIC IDs لكل المعالجات المفعّلة من MADT.
+2. **`src/smp.rs`**: ترامبولين من Real Mode → 32-bit → 64-bit يُنسخ إلى 0x8000 (`lgdt`، PAE، CR3 = kernel PML4، EFER.LME|NXE، CR0.PG|PE، قفزات بعيدة عبر GDT 0x08/0x10/0x18، مكدس خاص ورقم CPU من منطقة 0x8f00، ثم `smp_ap_main`).
+3. **تسلسل INIT → SIPI → SIPI** عبر LAPIC ICR لكل AP مع مهلة انتظار وإعادة SIPI؛ كل AP يحصل على مكدس نواة خاص (خانات 29..31)، يفعّل LAPIC الخاص به، يضبط `IA32_GS_BASE` إلى `PerCpuArea` (مؤشر ذاتي، رقم CPU، LAPIC ID، عدّاد، علم online) ثم يبقى في `cli; hlt`.
+4. **النتيجة**: `[SMP] cpus=2 online=2 bsp_lapic=0 ap_lapics=[1]` و`smp_ok=true` (تم اختبار `-smp 2` و`-smp 4`)، وCI يشغّل خطوة boot بـ`-smp 2`.
+5. **ملاحظة**: هذه أساس SMP — المجدول ما زال على BSP؛ المتبقي: run queues لكل CPU + IPIs + TLB shootdown.
 
 ## جديد `v2.37.0` — طبقة Block Device موحّدة + Page Cache (256 سطرًا)
 

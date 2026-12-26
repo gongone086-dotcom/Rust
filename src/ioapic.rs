@@ -183,6 +183,35 @@ pub fn routed_irqs() -> u32 {
     ROUTED.load(Ordering::Acquire)
 }
 
+/// Reads this CPU's Local APIC ID (register 0x20 bits 31:24).
+pub fn lapic_id() -> u8 {
+    (lapic_read(0x20) >> 24) as u8
+}
+
+/// Enables the Local APIC on the calling CPU (TPR = 0, SVR software-enable + spurious 0xFF).
+pub fn lapic_enable_ap() {
+    lapic_write(0x80, 0);
+    lapic_write(0xF0, APIC_SOFTWARE_ENABLE | SPURIOUS_VECTOR as u32);
+}
+
+/// Sends an Inter-Processor Interrupt to `dest_lapic` (xAPIC ICR high/low).
+/// Waits for any previous IPI delivery to complete first.
+pub fn send_ipi(dest_lapic: u8, icr_low: u32) {
+    for _ in 0..1_000_000 {
+        if (lapic_read(0x300) & (1 << 12)) == 0 {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    lapic_write(0x310, (dest_lapic as u32) << 24);
+    lapic_write(0x300, icr_low);
+}
+
+/// ICR low dword: INIT IPI (delivery mode 101, level asserted).
+pub const ICR_INIT: u32 = 0x0000_4500;
+/// ICR low dword: Startup IPI (delivery mode 110, level asserted) | vector.
+pub const ICR_SIPI: u32 = 0x0000_4600;
+
 /// Snapshot for diagnostics: (apic_mode, timer_hz, ticks_per_ms, routed_mask, timer_vector).
 pub fn status() -> (bool, u32, u32, u32, u8) {
     (

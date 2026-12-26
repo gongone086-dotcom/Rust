@@ -26,6 +26,8 @@ pub struct AcpiInfo {
     pub has_hpet: bool,
     pub has_mcfg: bool,
     pub local_apic_count: usize,
+    /// Local APIC IDs of enabled processors from MADT entries (v2.38.0).
+    pub lapic_ids: [u8; 16],
     pub io_apic_count: usize,
     pub local_apic_address: u64,
     pub io_apic_address: u32,
@@ -57,6 +59,7 @@ const EMPTY_INFO: AcpiInfo = AcpiInfo {
     has_hpet: false,
     has_mcfg: false,
     local_apic_count: 0,
+    lapic_ids: [0; 16],
     io_apic_count: 0,
     local_apic_address: 0,
     io_apic_address: 0,
@@ -175,8 +178,14 @@ fn parse_madt(table: &[u8], info: &mut AcpiInfo) {
         }
         let rec = &table[pos..pos + rec_len];
         match rec_type {
-            // Processor Local APIC
+            // Processor Local APIC (type 0): APIC ID at +3, flags at +4 (bit 0 = enabled).
             0 if rec.len() >= 8 => {
+                let apic_id = rec[3];
+                let flags = rd_u32(rec, 4).unwrap_or(0);
+                let slot = info.local_apic_count;
+                if slot < info.lapic_ids.len() && (flags & 1) != 0 {
+                    info.lapic_ids[slot] = apic_id;
+                }
                 info.local_apic_count += 1;
             }
             // I/O APIC
