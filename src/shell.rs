@@ -2,7 +2,7 @@ extern crate alloc;
 
 use crate::{
     acpi, ahci, allocator, block_cache, cpu_security, ext2, fat, hpet, initrd, ioapic, ipc,
-    keyboard, memory, mouse, partition, pci, print, println, process, ramfs, security_log,
+    keyboard, memory, mouse, net, partition, pci, print, println, process, ramfs, security_log,
     serial_print, serial_println, vga_buffer, vfs,
 };
 
@@ -113,6 +113,7 @@ fn cmd_help() {
     out_line("  shutdown          - Power off via ACPI S5");
     out_line("  cache             - Show block cache statistics (hits/misses/entries)");
     out_line("  mouse             - Show PS/2 mouse state (position/buttons/packets)");
+    out_line("  net               - Show e1000 NIC + ARP/IPv4/ICMP stack status");
     out_line("  parts             - Show MBR/GPT partitions found on AHCI drives");
     out_line("  ext2ls [path]     - List files on the mounted read-only ext2 volume");
     out_line("  ext2cat <path>    - Print a file from ext2 (e.g. ext2cat SUB/NOTE.TXT)");
@@ -1127,6 +1128,35 @@ fn cmd_mouse() {
     );
 }
 
+fn cmd_net() {
+    let st = net::status();
+    let (_tx, _rx, tx_err, rx_err) = crate::e1000::stats();
+    if !st.present {
+        out_line("NET: no e1000 NIC present (run QEMU with -device e1000,netdev=n0 -netdev user,id=n0)");
+        return;
+    }
+    println!(
+        "NET: mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} link_up={} ip={}.{}.{}.{} gw={}.{}.{}.{}",
+        st.mac[0], st.mac[1], st.mac[2], st.mac[3], st.mac[4], st.mac[5], st.link_up,
+        (st.ip >> 24) & 0xFF, (st.ip >> 16) & 0xFF, (st.ip >> 8) & 0xFF, st.ip & 0xFF,
+        (st.gateway >> 24) & 0xFF, (st.gateway >> 16) & 0xFF, (st.gateway >> 8) & 0xFF, st.gateway & 0xFF
+    );
+    serial_println!(
+        "NET: mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} link_up={} ip={}.{}.{}.{} gw={}.{}.{}.{}",
+        st.mac[0], st.mac[1], st.mac[2], st.mac[3], st.mac[4], st.mac[5], st.link_up,
+        (st.ip >> 24) & 0xFF, (st.ip >> 16) & 0xFF, (st.ip >> 8) & 0xFF, st.ip & 0xFF,
+        (st.gateway >> 24) & 0xFF, (st.gateway >> 16) & 0xFF, (st.gateway >> 8) & 0xFF, st.gateway & 0xFF
+    );
+    println!(
+        "NET: arp_ok={} icmp_ok={} arp_req={} arp_rep={} icmp_tx={} icmp_rx={} frames_tx={} frames_rx={} tx_err={} rx_err={}",
+        st.arp_ok, st.icmp_ok, st.arp_requests, st.arp_replies, st.icmp_sent, st.icmp_replies, st.frames_tx, st.frames_rx, tx_err, rx_err
+    );
+    serial_println!(
+        "NET: arp_ok={} icmp_ok={} arp_req={} arp_rep={} icmp_tx={} icmp_rx={} frames_tx={} frames_rx={} tx_err={} rx_err={}",
+        st.arp_ok, st.icmp_ok, st.arp_requests, st.arp_replies, st.icmp_sent, st.icmp_replies, st.frames_tx, st.frames_rx, tx_err, rx_err
+    );
+}
+
 fn cmd_mkdir(path: &str) {
     let path = path.trim();
     if path.is_empty() {
@@ -1223,6 +1253,7 @@ pub fn execute_line(line: &str) {
         "shutdown" => cmd_shutdown(),
         "cache" => cmd_cache(),
         "mouse" => cmd_mouse(),
+        "net" => cmd_net(),
         "parts" => cmd_parts(),
         "ext2ls" => cmd_ext2ls(arg),
         "ext2cat" => cmd_ext2cat(arg),

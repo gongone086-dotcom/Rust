@@ -27,6 +27,7 @@ mod allocator;
 mod block_cache;
 mod context;
 mod cpu_security;
+mod e1000;
 mod elf;
 mod ext2;
 mod fat;
@@ -39,6 +40,7 @@ mod ipc;
 mod keyboard;
 mod memory;
 mod mouse;
+mod net;
 mod partition;
 mod pci;
 mod power;
@@ -100,7 +102,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     vga_buffer::clear_screen();
     vga_buffer::set_color(vga_buffer::Color::LightCyan, vga_buffer::Color::Black);
     println!("========================================");
-    println!("     Welcome to RustOS Kernel v2.27.0    ");
+    println!("     Welcome to RustOS Kernel v2.28.0    ");
     println!("========================================");
     println!();
 
@@ -116,7 +118,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         security_log::Severity::Info,
         security_log::EventKind::Boot,
         5,
-        "Kernel v2.27.0 boot started",
+        "Kernel v2.28.0 boot started",
     );
 
     let phys_mem_offset = VirtAddr::new(boot_info.physical_memory_offset);
@@ -158,7 +160,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     // Map and initialize HPET (high-resolution clock) and I/O APIC + Local APIC info.
     let hpet_init_ok = hpet::init();
     let ioapic_init_ok = ioapic::init();
-    // v2.27.0: move IRQ delivery from the 8259 PIC to APIC mode — enable the Local APIC,
+    // v2.28.0: move IRQ delivery from the 8259 PIC to APIC mode — enable the Local APIC,
     // calibrate/start its periodic timer at 100 Hz against the HPET, and route the keyboard,
     // COM1 and PS/2 mouse IRQs through the I/O APIC (falls back to the PIC if unsupported).
     let apic_timer_ok = hpet_init_ok && ioapic_init_ok && ioapic::enable_apic_mode(100);
@@ -170,6 +172,8 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     let fat_init_ok = fat::init();
     // Probe MBR/GPT partitions and mount a read-only ext2 volume if one is present.
     let ext2_init_ok = ext2::init();
+    // v2.28.0: e1000 NIC driver + Ethernet/ARP/IPv4/ICMP stack (QEMU user-mode networking).
+    let net_init_ok = net::init();
 
     // Initialize fast SYSCALL/SYSRET MSR path and IPC channels.
     let syscall_msr_ok = syscall_msr::init();
@@ -223,6 +227,8 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     let cache_ok = block_cache::self_test();
     // v2.23.0 addition: PS/2 mouse driver (i8042 aux + IRQ12 packet decoding).
     let mouse_ok = mouse_init_ok && mouse::self_test();
+    // v2.28.0 addition: e1000 NIC + ARP resolution + ICMP echo to the QEMU gateway.
+    let net_ok = net_init_ok && net::self_test();
     let hardening_ok = elf_hard_ok
         && vma_ok
         && ipc_safety_ok
@@ -241,7 +247,8 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         && power_ok
         && cache_ok
         && mouse_ok
-        && apic_ok;
+        && apic_ok
+        && net_ok;
 
     match mem_report {
         Ok(r) if r.all_verified() => {
@@ -322,7 +329,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         syscall_msr_ok
     );
     println!(
-        "[{}] Hardening: ELF={} VMA={} IPC_safety={} SpawnCleanup={} Keyboard={} HeapGrow={} Crash={} PCI={} ACPI={} AHCI={} FAT={} VFS={} HPET={} IOAPIC={} EXT2={} POWER={} CACHE={} MOUSE={}",
+        "[{}] Hardening: ELF={} VMA={} IPC_safety={} SpawnCleanup={} Keyboard={} HeapGrow={} Crash={} PCI={} ACPI={} AHCI={} FAT={} VFS={} HPET={} IOAPIC={} EXT2={} POWER={} CACHE={} MOUSE={} NET={}",
         if hardening_ok { "OK" } else { "FAIL" },
         elf_hard_ok,
         vma_ok,
@@ -341,10 +348,11 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         ext2_ok,
         power_ok,
         cache_ok,
-        mouse_ok
+        mouse_ok,
+        net_ok
     );
     serial_println!(
-        "[{}] Hardening: ELF={} VMA={} IPC_safety={} SpawnCleanup={} Keyboard={} HeapGrow={} Crash={} PCI={} ACPI={} AHCI={} FAT={} VFS={} HPET={} IOAPIC={} EXT2={} POWER={} CACHE={} MOUSE={}",
+        "[{}] Hardening: ELF={} VMA={} IPC_safety={} SpawnCleanup={} Keyboard={} HeapGrow={} Crash={} PCI={} ACPI={} AHCI={} FAT={} VFS={} HPET={} IOAPIC={} EXT2={} POWER={} CACHE={} MOUSE={} NET={}",
         if hardening_ok { "OK" } else { "FAIL" },
         elf_hard_ok,
         vma_ok,
@@ -363,7 +371,8 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         ext2_ok,
         power_ok,
         cache_ok,
-        mouse_ok
+        mouse_ok,
+        net_ok
     );
     println!(
         "[OK] CPU sec: SMEP={} SMAP={} UMIP={} RDRAND={} SYSCALL={}",
@@ -391,7 +400,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     );
 
     serial_println!(
-        "[RustOS v2.27.0] Boot OK | mem_ok={} | heap_ok={} | ramfs_ok={} | kguard_ok={} | elf_wx_ok={} | ipc_ok={} | sc_ok={} | noncanon={} | ctx_ok={} | hash_ok={} | sha256_ok={} | hmac_ok={} | msr_ok={} | hardening_ok={} | pci_ok={} | acpi_ok={} | ahci_ok={} | fat_ok={} | vfs_ok={} | hpet_ok={} | ioapic_ok={} | apic_ok={} | ext2_ok={} | power_ok={} | cache_ok={} | mouse_ok={} | smep={} | smap={} | umip={} | rdrand={}",
+        "[RustOS v2.28.0] Boot OK | mem_ok={} | heap_ok={} | ramfs_ok={} | kguard_ok={} | elf_wx_ok={} | ipc_ok={} | sc_ok={} | noncanon={} | ctx_ok={} | hash_ok={} | sha256_ok={} | hmac_ok={} | msr_ok={} | hardening_ok={} | pci_ok={} | acpi_ok={} | ahci_ok={} | fat_ok={} | vfs_ok={} | hpet_ok={} | ioapic_ok={} | apic_ok={} | ext2_ok={} | power_ok={} | cache_ok={} | mouse_ok={} | net_ok={} | smep={} | smap={} | umip={} | rdrand={}",
         mem_all_ok,
         heap_ok,
         ramfs_ok,
@@ -418,6 +427,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         power_ok,
         cache_ok,
         mouse_ok,
+        net_ok,
         sec_features.smep,
         sec_features.smap,
         sec_features.umip,
@@ -627,6 +637,34 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
             apic_vec,
             apic_routed
         );
+        let ns = net::status();
+        serial_println!(
+            "[NET] present={} mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} link_up={} ip={}.{}.{}.{} gw={}.{}.{}.{} arp_ok={} icmp_ok={} arp_req={} arp_rep={} icmp_tx={} icmp_rx={} frames_tx={} frames_rx={}",
+            ns.present,
+            ns.mac[0],
+            ns.mac[1],
+            ns.mac[2],
+            ns.mac[3],
+            ns.mac[4],
+            ns.mac[5],
+            ns.link_up,
+            (ns.ip >> 24) & 0xFF,
+            (ns.ip >> 16) & 0xFF,
+            (ns.ip >> 8) & 0xFF,
+            ns.ip & 0xFF,
+            (ns.gateway >> 24) & 0xFF,
+            (ns.gateway >> 16) & 0xFF,
+            (ns.gateway >> 8) & 0xFF,
+            ns.gateway & 0xFF,
+            ns.arp_ok,
+            ns.icmp_ok,
+            ns.arp_requests,
+            ns.arp_replies,
+            ns.icmp_sent,
+            ns.icmp_replies,
+            ns.frames_tx,
+            ns.frames_rx
+        );
         if let Some(info) = acpi::info() {
             serial_println!(
                 "[POWER] pm1a_cnt=0x{:x} pm1b_cnt=0x{:x} reset_reg={} addr=0x{:x} value=0x{:02x}",
@@ -673,6 +711,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
             && syscall_msr_ok
             && hardening_ok
             && apic_ok
+            && net_ok
             && woke;
         security_log::dump_to_serial_safe();
         qemu::exit_qemu(if all_ok {

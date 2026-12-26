@@ -1,8 +1,8 @@
 # RustOS — خريطة التطوير (Roadmap)
 
-> الحالة الحالية: **v2.27.0** — نواة x86_64 أحادية النواة (Uniprocessor) بـ Ring 3 multi-process،
+> الحالة الحالية: **v2.28.0** — نواة x86_64 أحادية النواة (Uniprocessor) بـ Ring 3 multi-process،
 > إدارة ذاكرة افتراضية/فيزيائية، جدولة استباقية، IPC، RamFS، ELF64، وسجل تدقيق HMAC-SHA256،
-> مع توسيع ديناميكي للـKernel Heap وOOM handler وCrashRecord، ودعم ELF PIE (ET_DYN + ASLR)، تعداد PCI، واكتشاف جداول ACPI، وBARs/Capabilities لأجهزة PCI، ووصول ECAM عبر MCFG، وأول درايفر تخزين AHCI (قراءة أقراص SATA)، وFAT32 قراءة/كتابة فوقه، وطبقة VFS موحّدة، ومجلدات فرعية وحذف في FAT32، وتشغيل HPET وقراءة IOAPIC/LAPIC، وPartition Manager + Ext2 قراءة/كتابة، وإدارة طاقة ACPI (shutdown/reboot)، ودعم LFN وBlock Cache، وThreads أساسية عبر `SYS_CLONE`، وإنشاء أسماء FAT32 الطويلة، وSignals أساسية، وFutex/Waitpid للـThreads، وماوس PS/2 (IRQ12)، وRust SDK للـRing 3، وTLS لكل Thread، ووضع APIC (مؤقت LAPIC بتردد 100Hz + توجيه IOAPIC للكيبورد/COM1/الماوس)، وSignal handlers في user-space عبر `SYS_SIGACTION`/`SYS_SIGRETURN`/`SYS_SIGPROCMASK`.
+> مع توسيع ديناميكي للـKernel Heap وOOM handler وCrashRecord، ودعم ELF PIE (ET_DYN + ASLR)، تعداد PCI، واكتشاف جداول ACPI، وBARs/Capabilities لأجهزة PCI، ووصول ECAM عبر MCFG، وأول درايفر تخزين AHCI (قراءة أقراص SATA)، وFAT32 قراءة/كتابة فوقه، وطبقة VFS موحّدة، ومجلدات فرعية وحذف في FAT32، وتشغيل HPET وقراءة IOAPIC/LAPIC، وPartition Manager + Ext2 قراءة/كتابة، وإدارة طاقة ACPI (shutdown/reboot)، ودعم LFN وBlock Cache، وThreads أساسية عبر `SYS_CLONE`، وإنشاء أسماء FAT32 الطويلة، وSignals أساسية، وFutex/Waitpid للـThreads، وماوس PS/2 (IRQ12)، وRust SDK للـRing 3، وTLS لكل Thread، ووضع APIC (مؤقت LAPIC بتردد 100Hz + توجيه IOAPIC للكيبورد/COM1/الماوس)، وSignal handlers في user-space عبر `SYS_SIGACTION`/`SYS_SIGRETURN`/`SYS_SIGPROCMASK`، وبداية الشبكات: درايفر e1000 + Ethernet/ARP/IPv4/ICMP echo.
 >
 > الرموز: ✅ منفّذ ومغطّى باختبار — 🟡 جزئي/أساس موجود — ⛔ مخطط (لم يبدأ)
 
@@ -64,16 +64,16 @@
 | AHCI / NVMe | ⛔ | تخزين (انظر القسم 3). |
 | Intel / AMD Audio | ⛔ | HDA controller + codec. |
 | GPU Driver | ⛔ | يبدأ بـ framebuffer بسيط ثم virtio-gpu/Bochs. |
-| Ethernet | ⛔ | e1000/virtio-net أولاً. |
+| Ethernet | 🟡 | درايفر e1000 (polling، QEMU user-mode net) (v2.28.0)؛ المتبقي: virtio-net + مقاطعات/MSI. |
 | Wi-Fi | ⛔ | لاحقاً (يتطلب 802.11 stack). |
 
 ## 5. الشبكات والإنترنت
 
 | البند | الحالة | ملاحظات |
 |---|---|---|
-| Ethernet Stack | ⛔ | NIC driver + frames. |
-| ARP / IPv4 / IPv6 | ⛔ | — |
-| ICMP / UDP / TCP | ⛔ | TCP يحتاج timers + retransmission. |
+| Ethernet Stack | 🟡 | درايفر e1000 (polling) + تأطير Ethernet II (v2.28.0)؛ المتبقي: مقاطعات/MSI + virtio-net. |
+| ARP / IPv4 / IPv6 | 🟡 | ARP (request/reply + كاش) + IPv4 + checksum (v2.28.0)؛ المتبقي: IPv6 + خيارات/تجزئة IPv4. |
+| ICMP / UDP / TCP | 🟡 | ICMP echo request/reply (ping) (v2.28.0)؛ المتبقي: UDP + TCP (timers + retransmission). |
 | DNS / DHCP | ⛔ | — |
 | Socket API | ⛔ | syscalls جديدة + fd table. |
 | TLS / Firewall | ⛔ | لاحقاً. |
@@ -144,7 +144,8 @@
 - ✅ إضافات v2.25.0: TLS لكل Thread (`SYS_SET_TLS` + حفظ/استعادة IA32_FS_BASE في تبديل السياق) + `tls.elf` + `set_tls` في الـSDK.
 - ✅ إضافات v2.26.0: وضع APIC — مؤقت LAPIC دوري 100Hz مُعاير عبر HPET + توجيه IOAPIC لـIRQ1/IRQ4/IRQ12 + EOI عبر LAPIC + `apic_ok`.
 - ✅ إضافات v2.27.0: Signal handlers في user-space — `SYS_SIGACTION`/`SYS_SIGRETURN`/`SYS_SIGPROCMASK` + تسليم عند العودة إلى Ring 3 ومن المؤقت + إطار إشارة 48 بايت + `sighandler.elf`.
-- ⏭️ التالي: KPTI، أو Networking (e1000/virtio-net + ARP/IPv4/ICMP/UDP)، أو SMP.
+- ✅ إضافات v2.28.0: الشبكات — درايفر e1000 (RX/TX rings + DMA) + Ethernet/ARP/IPv4/ICMP echo + أمر `net` + اختبار `net_ok` على QEMU user-mode net.
+- ⏭️ التالي: UDP + DHCP/DNS + Socket API، أو KPTI، أو SMP.
 - **معيار القبول**: كل اختبارات `test-*` خضراء + اختبارات جديدة لـ threads/ELF PIE/OOM.
 
 ### Phase 2 — Hardware Foundation

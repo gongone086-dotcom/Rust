@@ -53,7 +53,8 @@ jobs:
           RUSTFLAGS="-D warnings" cargo bootimage --features test-boot
           cp target/x86_64-rust_os/debug/bootimage-rust_os.bin ci-artifacts/bootimage-test-boot.bin
           status=0
-          timeout --signal=TERM 10s qemu-system-x86_64 \
+          timeout --signal=TERM 15s qemu-system-x86_64 \
+            -netdev user,id=n0 -device e1000,netdev=n0 \
             -drive format=raw,file=target/x86_64-rust_os/debug/bootimage-rust_os.bin \
             -display none -serial stdio -no-reboot \
             -cpu qemu64,+smep,+smap,+umip,+rdrand \
@@ -61,7 +62,7 @@ jobs:
             > ci-artifacts/serial-boot.log 2>&1 || status=$?
           cat ci-artifacts/serial-boot.log
           test "$status" -eq 33
-          grep -Fq "[RustOS v2.27.0] Boot OK" ci-artifacts/serial-boot.log
+          grep -Fq "[RustOS v2.28.0] Boot OK" ci-artifacts/serial-boot.log
           grep -Fq "mem_ok=true" ci-artifacts/serial-boot.log
           grep -Fq "heap_ok=true" ci-artifacts/serial-boot.log
           grep -Fq "ramfs_ok=true" ci-artifacts/serial-boot.log
@@ -82,6 +83,9 @@ jobs:
           grep -Fq "ioapic_ok=true" ci-artifacts/serial-boot.log
           grep -Fq "apic_ok=true" ci-artifacts/serial-boot.log
           grep -Fq "[APIC] mode=true timer_hz=100" ci-artifacts/serial-boot.log
+          grep -Fq "net_ok=true" ci-artifacts/serial-boot.log
+          grep -Fq "[NET] present=true" ci-artifacts/serial-boot.log
+          grep -Fq "arp_ok=true icmp_ok=true" ci-artifacts/serial-boot.log
           grep -Fq "power_ok=true" ci-artifacts/serial-boot.log
           grep -Fq "cache_ok=true" ci-artifacts/serial-boot.log
           grep -Fq "mouse_ok=true" ci-artifacts/serial-boot.log
@@ -95,8 +99,9 @@ jobs:
           python3 scripts/make_fat_image.py ci-artifacts/fat.img
           python3 scripts/make_ext2_image.py ci-artifacts/ext2.img
           status=0
-          timeout --signal=TERM 20s qemu-system-x86_64 \
+          timeout --signal=TERM 25s qemu-system-x86_64 \
             -machine q35 \
+            -netdev user,id=n0 -device e1000,netdev=n0 \
             -drive format=raw,file=target/x86_64-rust_os/debug/bootimage-rust_os.bin \
             -drive file=ci-artifacts/fat.img,format=raw,if=ide,index=1 \
             -drive file=ci-artifacts/ext2.img,format=raw,if=ide,index=2 \
@@ -106,9 +111,11 @@ jobs:
             > ci-artifacts/serial-q35.log 2>&1 || status=$?
           cat ci-artifacts/serial-q35.log
           test "$status" -eq 33
-          grep -Fq "[RustOS v2.27.0] Boot OK" ci-artifacts/serial-q35.log
+          grep -Fq "[RustOS v2.28.0] Boot OK" ci-artifacts/serial-q35.log
           grep -Fq "ecam=true" ci-artifacts/serial-q35.log
           grep -Fq "[APIC] mode=true timer_hz=100" ci-artifacts/serial-q35.log
+          grep -Fq "[NET] present=true" ci-artifacts/serial-q35.log
+          grep -Fq "arp_ok=true icmp_ok=true" ci-artifacts/serial-q35.log
           grep -Fq "mcfg=true" ci-artifacts/serial-q35.log
           grep -Fq "ahci_ok=true" ci-artifacts/serial-q35.log
           grep -Fq "model='QEMU HARDDISK'" ci-artifacts/serial-q35.log

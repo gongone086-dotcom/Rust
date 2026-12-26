@@ -1,6 +1,14 @@
-# RustOS Secure Kernel (x86_64) — v2.27.0
+# RustOS Secure Kernel (x86_64) — v2.28.0
 
 نواة `no_std` مكتوبة بلغة Rust لمعمارية `x86_64`، تم التحقق من بنائها دون تحذيرات (`RUSTFLAGS="-D warnings"`) وتشغيلها فعليًا على QEMU وGitHub Actions مع 6 حزم اختبار سريعة عبر `isa-debug-exit`.
+
+## جديد `v2.28.0` — الشبكات: e1000 + ARP + IPv4/ICMP (ping)
+
+1. **درايفر `e1000`** (`src/e1000.rs`): اكتشاف NIC عبر PCI (`8086:100E`)، تمكين Memory Space/Bus Master، تعيين BAR0 (128 KiB MMIO)، إعادة تعيين المتحكم، قراءة MAC من RAL/RAH (مع EEPROM fallback)، حلقات RX/TX وصفية (8 × 16 بايت) وذاكرة DMA متسقة، وبرمجة RCTL/TCTL/TIPG، مع `send_frame`/`poll_frame` واستطلاع محدود بمؤقت HPET.
+2. **مكدس الشبكة** (`src/net.rs`): تأطير Ethernet II، ARP request/reply مع كاش 8 مدخلات (ويرد على طلبات ARP الموجهة لعنواننا)، بناء ترويسة IPv4 مع checksum، وICMP echo request/reply (`ping`). الإعداد الافتراضي لشبكة QEMU user-mode: `10.0.2.15/24` والبواية `10.0.2.2`.
+3. **الاختبار**: `net::self_test()` يحل البواية عبر ARP ثم يرسل ICMP echo ويتحقق من الرد: `arp_ok=true icmp_ok=true`، مع `net_ok=true` في سطر الإقلاع و`[NET] present=true mac=52:54:00:12:34:56 ...`.
+4. **Shell**: أمر `net` يعرض MAC/Link/IP/Gateway وعدّادات ARP/ICMP وإحصاءات e1000.
+5. **CI**: خطوتا boot وq35 تضيفان `-netdev user,id=n0 -device e1000,netdev=n0` وتتحققان من `net_ok=true` و`[NET] present=true` و`arp_ok=true icmp_ok=true`.
 
 ## جديد `v2.27.0` — Signal Handlers في User-Space
 
