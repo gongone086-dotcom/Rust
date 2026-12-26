@@ -1,8 +1,8 @@
 # RustOS — خريطة التطوير (Roadmap)
 
-> الحالة الحالية: **v2.5.0** — نواة x86_64 أحادية النواة (Uniprocessor) بـ Ring 3 multi-process،
+> الحالة الحالية: **v2.6.0** — نواة x86_64 أحادية النواة (Uniprocessor) بـ Ring 3 multi-process،
 > إدارة ذاكرة افتراضية/فيزيائية، جدولة استباقية، IPC، RamFS، ELF64، وسجل تدقيق HMAC-SHA256،
-> مع توسيع ديناميكي للـKernel Heap وOOM handler وCrashRecord، ودعم ELF PIE (ET_DYN + ASLR) وبداية تعداد PCI.
+> مع توسيع ديناميكي للـKernel Heap وOOM handler وCrashRecord، ودعم ELF PIE (ET_DYN + ASLR)، تعداد PCI، واكتشاف جداول ACPI.
 >
 > الرموز: ✅ منفّذ ومغطّى باختبار — 🟡 جزئي/أساس موجود — ⛔ مخطط (لم يبدأ)
 
@@ -58,7 +58,7 @@
 | التعريف | الحالة | ملاحظات |
 |---|---|---|
 | PCIe | 🟡 | تعداد PCI عبر آلية #1 (`0xCF8/0xCFC`) + أمر `lspci` (v2.5.0)؛ المطلوب ECAM (MCFG من ACPI) + BARs + MSI/MSI-X. |
-| ACPI | ⛔ | جداول RSDP/RMADT/MADT، إدارة الطاقة والإطفاء. |
+| ACPI | 🟡 | اكتشاف RSDP/RSDT/XSDT وتحليل FACP/MADT/HPET/MCFG + أمر `acpi` (v2.6.0)؛ المطلوب تشغيل IOAPIC/HPET وإدارة الطاقة والإطفاء. |
 | USB / xHCI | ⛔ | يحتاج PCIe + مؤقت عالي الدقة. |
 | USB HID | ⛔ | ماوس/كيبورد فوق xHCI. |
 | AHCI / NVMe | ⛔ | تخزين (انظر القسم 3). |
@@ -122,7 +122,8 @@
 - ✅ إصلاحات المراجعة الأمنية في v2.3.0: MMAP/VMA، ELF، IPC، Kernel Heap، RamFS، CSPRNG، Kernel Stack leaks، Keyboard/Shell.
 - ✅ إضافات v2.4.0: Kernel Heap Expansion (ديناميكي) + OOM/`alloc_error_handler` + `CrashRecord`.
 - ✅ إضافات v2.5.0: ELF PIE (`ET_DYN` + ASLR base) + تعداد PCI وأمر `lspci`.
-- ⏭️ التالي: KPTI + Threads + Signals + ABI موثق + `.so` dynamic linker.
+- ✅ إضافات v2.6.0: اكتشاف وتحليل جداول ACPI (RSDP/RSDT/XSDT، MADT، HPET، MCFG) + أمر `acpi`.
+- ⏭️ التالي: تشغيل IOAPIC/HPET (بدل PIC/PIT) + ECAM/BARs + KPTI + Threads/Signals + `.so` dynamic linker.
 - **معيار القبول**: كل اختبارات `test-*` خضراء + اختبارات جديدة لـ threads/ELF PIE/OOM.
 
 ### Phase 2 — Hardware Foundation
