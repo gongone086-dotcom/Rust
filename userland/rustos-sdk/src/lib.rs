@@ -34,6 +34,7 @@ pub const SYS_CLONE: u64 = 12;
 pub const SYS_KILL: u64 = 13;
 pub const SYS_FUTEX: u64 = 14;
 pub const SYS_WAITPID: u64 = 15;
+pub const SYS_SET_TLS: u64 = 16;
 
 // ---- Error codes (negative return values) ----
 pub const ERR_INVALID_SYSCALL: i64 = -1;
@@ -219,6 +220,14 @@ pub fn futex_wait(addr: *const u32, expected: u32) -> Result<(), i64> {
     match result(unsafe { syscall3(SYS_FUTEX, addr as u64, FUTEX_WAIT, expected as u64) }) {
         Ok(_) => Ok(()),
         Err(ERR_AGAIN) => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Sets this thread's TLS base (`IA32_FS_BASE`), restored on every context switch.
+pub fn set_tls(base: u64) -> Result<(), i64> {
+    match result(unsafe { syscall3(SYS_SET_TLS, base, 0, 0) }) {
+        Ok(_) => Ok(()),
         Err(e) => Err(e),
     }
 }

@@ -27,6 +27,7 @@ pub const CAP_CLONE: u64 = 1 << 12;
 pub const CAP_KILL: u64 = 1 << 13;
 pub const CAP_FUTEX: u64 = 1 << 14;
 pub const CAP_WAITPID: u64 = 1 << 15;
+pub const CAP_SET_TLS: u64 = 1 << 16;
 
 pub const CAPS_ALL: u64 = u64::MAX;
 pub const CAPS_STANDARD_USER: u64 = CAP_WRITE
@@ -43,7 +44,8 @@ pub const CAPS_STANDARD_USER: u64 = CAP_WRITE
     | CAP_CLONE
     | CAP_KILL
     | CAP_FUTEX
-    | CAP_WAITPID;
+    | CAP_WAITPID
+    | CAP_SET_TLS;
 /// Restricted sandbox profile (deliberately denies mmap/brk/ipc/read).
 pub const CAPS_SANDBOX_USER: u64 = CAP_WRITE | CAP_GETPID | CAP_EXIT;
 
@@ -102,6 +104,8 @@ pub struct ProcessControlBlock {
     pub owner_slot: usize,
     /// Pending signal bitmask (bit N = signal N, signals 1..=31).
     pub pending_signals: u64,
+    /// Per-thread TLS base (IA32_FS_BASE), restored on every context switch.
+    pub fs_base: u64,
 }
 
 pub struct Scheduler {
@@ -185,6 +189,7 @@ impl Scheduler {
             address_space: None,
             owner_slot: slot,
             pending_signals: 0,
+            fs_base: 0,
         });
 
         Ok(pid)
@@ -281,6 +286,7 @@ impl Scheduler {
             address_space: Some(space),
             owner_slot: slot,
             pending_signals: 0,
+            fs_base: 0,
         });
 
         Ok((pid, loaded.entry_point, user_rsp))
@@ -344,6 +350,7 @@ impl Scheduler {
             address_space: None,
             owner_slot,
             pending_signals: 0,
+            fs_base: 0,
         });
         Ok(pid)
     }
@@ -410,6 +417,21 @@ impl Scheduler {
             self.need_reschedule = true;
         }
         woken
+    }
+
+    /// Sets the current thread's TLS base (IA32_FS_BASE) and programs the MSR immediately.
+    pub fn set_current_fs_base(&mut self, base: u64) -> bool {
+        let Some(idx) = self.current_index else {
+            return false;
+        };
+        let Some(pcb) = self.processes[idx].as_mut() else {
+            return false;
+        };
+        pcb.fs_base = base;
+        unsafe {
+            x86_64::registers::model_specific::Msr::new(0xC000_0100).write(base);
+        }
+        true
     }
 
     /// Returns `Some(Some(exit_code))` when `pid` is terminated, `Some(None)` while alive,
@@ -583,7 +605,7 @@ impl Scheduler {
         flag
     }
 
-    fn prepare_switch(&mut self) -> Option<(*mut CpuContext, *const CpuContext, u64, u64)> {
+    fn prepare_switch(&mut self) -> Option<(*mut CpuContext, *const CpuContext, u64, u64, u64)> {
         let curr_idx = self.current_index?;
         let start = (curr_idx + 1) % MAX_PROCESSES;
 
@@ -626,9 +648,10 @@ impl Scheduler {
         let next_pcb = self.processes[next_idx].as_ref()?;
         let next_kstack = next_pcb.kernel_stack_top;
         let next_cr3 = next_pcb.cr3_phys;
+        let next_fs_base = next_pcb.fs_base;
         let old_ctx = &mut self.processes[curr_idx].as_mut()?.context as *mut CpuContext;
         let new_ctx = &self.processes[next_idx].as_ref()?.context as *const CpuContext;
-        Some((old_ctx, new_ctx, next_kstack, next_cr3))
+        Some((old_ctx, new_ctx, next_kstack, next_cr3, next_fs_base))
     }
 
     pub fn stats(&self) -> (usize, usize, Option<ProcessId>) {
@@ -737,6 +760,10 @@ pub fn spawn_thread(entry: u64, stack_top: u64) -> Result<ProcessId, &'static st
     interrupts::without_interrupts(|| SCHEDULER.lock().spawn_thread(entry, stack_top))
 }
 
+pub fn set_current_fs_base(base: u64) -> bool {
+    interrupts::without_interrupts(|| SCHEDULER.lock().set_current_fs_base(base))
+}
+
 pub fn futex_block(addr: u64) -> bool {
     interrupts::without_interrupts(|| SCHEDULER.lock().block_current_futex(addr))
 }
@@ -802,7 +829,7 @@ pub fn reschedule_if_needed() {
 }
 
 #[inline]
-fn apply_switch_hardware(next_kstack: u64, next_cr3: u64) {
+fn apply_switch_hardware(next_kstack: u64, next_cr3: u64, next_fs_base: u64) {
     if next_kstack != 0 {
         gdt::set_ring0_stack(VirtAddr::new(next_kstack));
         syscall_msr::set_kernel_stack(next_kstack);
@@ -811,6 +838,10 @@ fn apply_switch_hardware(next_kstack: u64, next_cr3: u64) {
         unsafe {
             memory::switch_address_space(x86_64::PhysAddr::new(next_cr3));
         }
+    }
+    // Restore the per-thread TLS base (IA32_FS_BASE) for the incoming context.
+    unsafe {
+        x86_64::registers::model_specific::Msr::new(0xC000_0100).write(next_fs_base);
     }
 }
 
@@ -825,8 +856,8 @@ pub fn yield_now() {
         sched.prepare_switch()
     };
 
-    if let Some((old_ctx, new_ctx, next_kstack, next_cr3)) = switch_pair {
-        apply_switch_hardware(next_kstack, next_cr3);
+    if let Some((old_ctx, new_ctx, next_kstack, next_cr3, next_fs_base)) = switch_pair {
+        apply_switch_hardware(next_kstack, next_cr3, next_fs_base);
         unsafe {
             context::switch_context(old_ctx, new_ctx);
         }
@@ -850,8 +881,8 @@ pub fn exit_current(exit_code: i64) -> ! {
         sched.prepare_switch()
     };
 
-    if let Some((old_ctx, new_ctx, next_kstack, next_cr3)) = switch_pair {
-        apply_switch_hardware(next_kstack, next_cr3);
+    if let Some((old_ctx, new_ctx, next_kstack, next_cr3, next_fs_base)) = switch_pair {
+        apply_switch_hardware(next_kstack, next_cr3, next_fs_base);
         unsafe {
             context::switch_context(old_ctx, new_ctx);
         }
@@ -872,8 +903,8 @@ pub fn preempt_from_timer() {
         None
     };
 
-    if let Some((old_ctx, new_ctx, next_kstack, next_cr3)) = switch_pair {
-        apply_switch_hardware(next_kstack, next_cr3);
+    if let Some((old_ctx, new_ctx, next_kstack, next_cr3, next_fs_base)) = switch_pair {
+        apply_switch_hardware(next_kstack, next_cr3, next_fs_base);
         unsafe {
             context::switch_context(old_ctx, new_ctx);
         }

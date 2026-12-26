@@ -1,4 +1,4 @@
-# RustOS Syscall ABI (v2.22.0)
+# RustOS Syscall ABI (v2.25.0)
 
 ## Calling convention
 Two entry points share the same dispatcher (`src/syscall.rs`):
@@ -47,6 +47,7 @@ The kernel shell (PID 0) runs with `CAPS_ALL`. Denied calls are recorded in the 
 | 13 | `SYS_KILL` | pid, sig, – | 0 (or terminates caller) | `CAP_KILL` |
 | 14 | `SYS_FUTEX` | addr, op, val | 0 / woken count / -7 Again | `CAP_FUTEX` |
 | 15 | `SYS_WAITPID` | pid, –, – | exit code of terminated target | `CAP_WAITPID` |
+| 16 | `SYS_SET_TLS` | base, –, – | 0 | `CAP_SET_TLS` |
 
 ### Semantics
 - **Pointer validation:** every user buffer is validated page-by-page (`PRESENT|USER_ACCESSIBLE`,
@@ -78,6 +79,9 @@ The kernel shell (PID 0) runs with `CAPS_ALL`. Denied calls are recorded in the 
   `op=1` WAKE marks up to `val` blocked waiters on `addr` as `Ready` and returns the count.
 - **`SYS_WAITPID`:** yields until process/thread `pid` is `Terminated`, then returns its exit
   code (used for thread join before the target is reaped).
+- **`SYS_SET_TLS`:** sets the calling thread's `IA32_FS_BASE` (must be 0 or inside user space).
+  The scheduler saves the value per PCB and reloads the MSR on every context switch, giving
+  each thread an isolated TLS pointer (`fs:[0]` in user space).
 - **PIE/ELF:** `ET_EXEC` loads at link addresses; `ET_DYN` loads at a randomized page-aligned
   base in `0x4110_0000..0x41C0_0000` (ChaCha20 DRBG). Entry must be inside a file-backed
   executable `PT_LOAD`; overlapping segments sharing a page are merged with strict W^X.

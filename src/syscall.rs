@@ -16,6 +16,7 @@ pub const SYS_CLONE: u64 = 12;
 pub const SYS_KILL: u64 = 13;
 pub const SYS_FUTEX: u64 = 14;
 pub const SYS_WAITPID: u64 = 15;
+pub const SYS_SET_TLS: u64 = 16;
 
 pub const MAX_WRITE_LEN: usize = 256;
 pub const MAX_READ_LEN: usize = 256;
@@ -67,6 +68,7 @@ pub fn dispatch(number: u64, arg1: u64, arg2: u64, arg3: u64) -> Result<u64, Sys
             | SYS_KILL
             | SYS_FUTEX
             | SYS_WAITPID
+            | SYS_SET_TLS
     ) {
         security_log::record(
             security_log::Severity::Warning,
@@ -218,6 +220,19 @@ pub fn dispatch(number: u64, arg1: u64, arg2: u64, arg3: u64) -> Result<u64, Sys
                 }
                 _ => Err(SyscallError::InvalidLength),
             }
+        }
+        SYS_SET_TLS => {
+            // SYS_SET_TLS(base): set this thread's IA32_FS_BASE (TLS pointer).
+            let base = arg1;
+            if base != 0
+                && (base < memory::USER_SPACE_START || base >= memory::USER_SPACE_END)
+            {
+                return Err(SyscallError::InvalidAddress);
+            }
+            if !process::set_current_fs_base(base) {
+                return Err(SyscallError::PermissionDenied);
+            }
+            Ok(0)
         }
         SYS_WAITPID => {
             let pid = arg1 as u32;

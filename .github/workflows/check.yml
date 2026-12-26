@@ -61,7 +61,7 @@ jobs:
             > ci-artifacts/serial-boot.log 2>&1 || status=$?
           cat ci-artifacts/serial-boot.log
           test "$status" -eq 33
-          grep -Fq "[RustOS v2.24.0] Boot OK" ci-artifacts/serial-boot.log
+          grep -Fq "[RustOS v2.25.0] Boot OK" ci-artifacts/serial-boot.log
           grep -Fq "mem_ok=true" ci-artifacts/serial-boot.log
           grep -Fq "heap_ok=true" ci-artifacts/serial-boot.log
           grep -Fq "ramfs_ok=true" ci-artifacts/serial-boot.log
@@ -104,7 +104,7 @@ jobs:
             > ci-artifacts/serial-q35.log 2>&1 || status=$?
           cat ci-artifacts/serial-q35.log
           test "$status" -eq 33
-          grep -Fq "[RustOS v2.24.0] Boot OK" ci-artifacts/serial-q35.log
+          grep -Fq "[RustOS v2.25.0] Boot OK" ci-artifacts/serial-q35.log
           grep -Fq "ecam=true" ci-artifacts/serial-q35.log
           grep -Fq "mcfg=true" ci-artifacts/serial-q35.log
           grep -Fq "ahci_ok=true" ci-artifacts/serial-q35.log
@@ -153,8 +153,9 @@ jobs:
           grep -Fq "SIGNAL_SELF" ci-artifacts/serial-ring3.log
           grep -Fq "FUTEX_OK" ci-artifacts/serial-ring3.log
           grep -Fq "JOIN_OK" ci-artifacts/serial-ring3.log
+          grep -Fq "TLS_OK" ci-artifacts/serial-ring3.log
           grep -Fq "[SIGNAL] PID" ci-artifacts/serial-ring3.log
-          grep -Fq "total_reaped=17" ci-artifacts/serial-ring3.log
+          grep -Fq "total_reaped=19" ci-artifacts/serial-ring3.log
 
       - name: Build & run read-only page fault test (isa-debug-exit)
         shell: bash

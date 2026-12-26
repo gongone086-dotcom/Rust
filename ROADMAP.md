@@ -1,8 +1,8 @@
 # RustOS — خريطة التطوير (Roadmap)
 
-> الحالة الحالية: **v2.24.0** — نواة x86_64 أحادية النواة (Uniprocessor) بـ Ring 3 multi-process،
+> الحالة الحالية: **v2.25.0** — نواة x86_64 أحادية النواة (Uniprocessor) بـ Ring 3 multi-process،
 > إدارة ذاكرة افتراضية/فيزيائية، جدولة استباقية، IPC، RamFS، ELF64، وسجل تدقيق HMAC-SHA256،
-> مع توسيع ديناميكي للـKernel Heap وOOM handler وCrashRecord، ودعم ELF PIE (ET_DYN + ASLR)، تعداد PCI، واكتشاف جداول ACPI، وBARs/Capabilities لأجهزة PCI، ووصول ECAM عبر MCFG، وأول درايفر تخزين AHCI (قراءة أقراص SATA)، وFAT32 قراءة/كتابة فوقه، وطبقة VFS موحّدة، ومجلدات فرعية وحذف في FAT32، وتشغيل HPET وقراءة IOAPIC/LAPIC، وPartition Manager + Ext2 قراءة/كتابة، وإدارة طاقة ACPI (shutdown/reboot)، ودعم LFN وBlock Cache، وThreads أساسية عبر `SYS_CLONE`، وإنشاء أسماء FAT32 الطويلة، وSignals أساسية، وFutex/Waitpid للـThreads، وماوس PS/2 (IRQ12)، وRust SDK للـRing 3.
+> مع توسيع ديناميكي للـKernel Heap وOOM handler وCrashRecord، ودعم ELF PIE (ET_DYN + ASLR)، تعداد PCI، واكتشاف جداول ACPI، وBARs/Capabilities لأجهزة PCI، ووصول ECAM عبر MCFG، وأول درايفر تخزين AHCI (قراءة أقراص SATA)، وFAT32 قراءة/كتابة فوقه، وطبقة VFS موحّدة، ومجلدات فرعية وحذف في FAT32، وتشغيل HPET وقراءة IOAPIC/LAPIC، وPartition Manager + Ext2 قراءة/كتابة، وإدارة طاقة ACPI (shutdown/reboot)، ودعم LFN وBlock Cache، وThreads أساسية عبر `SYS_CLONE`، وإنشاء أسماء FAT32 الطويلة، وSignals أساسية، وFutex/Waitpid للـThreads، وماوس PS/2 (IRQ12)، وRust SDK للـRing 3، وTLS لكل Thread.
 >
 > الرموز: ✅ منفّذ ومغطّى باختبار — 🟡 جزئي/أساس موجود — ⛔ مخطط (لم يبدأ)
 
@@ -14,7 +14,7 @@
 |---|---|---|
 | SMP Support | ⛔ | النواة أحادية المعالج حالياً (PIC 8259 + PIT). المطلوب: APIC/IOAPIC + SIPI + per-CPU GS/`swapgs` + spinlocks مع تعطيل المقاطعات + TLB shootdown. |
 | Preemptive Scheduler | ✅ | جدولة Round-Robin استباقية عبر مؤقت PIT (`TIME_SLICE_TICKS = 5`) مع تبديل CR3/TSS.RSP0/SYSCALL stack. |
-| Thread Management | 🟡 | Threads (v2.19.0) + futex wait/wake + join عبر `SYS_WAITPID` (v2.22.0)؛ المطلوب TLS وdetach/إدارة مكدسات ديناميكية. |
+| Thread Management | 🟡 | Threads (v2.19.0) + futex + join (`SYS_WAITPID`) + TLS لكل Thread عبر `SYS_SET_TLS`/IA32_FS_BASE (v2.22.0–v2.25.0)؛ المطلوب detach/إدارة مكدسات ديناميكية. |
 | Virtual Memory Manager | ✅ | Page tables لكل عملية (`CR3` خاص + `PDPT[1]` معزول)، VMA registry لـ `mmap/munmap`، W^X، guard pages، SMEP/SMAP/UMIP، NX. |
 | Physical Memory Manager | ✅ | Bitmap frames (حتى 512 MiB) مع حماية double-free، إحصاءات دقيقة، وإعادة كل الإطارات عند `reap`. |
 | Kernel Heap Expansion | ✅ | Heap ابتدائي 2 MiB ينمو تلقائياً بكتل 256 KiB حتى 16 MiB عند OOM (`grow_kernel_heap` + `extend_region`) مع rollback ودمج كتل، ومُختبر بـ`self_test_heap_growth`. |
@@ -141,7 +141,8 @@
 - ✅ إضافات v2.22.0: Futex (WAIT/Wake مع جدول منتظِرين) + `SYS_WAITPID` (join) + `futex.elf` + إعادة تدوير عمليات النواة + `MAX_PROCESSES=20`.
 - ✅ إضافات v2.23.0: درايفر ماوس PS/2 (i8042 + IRQ12 + فك حزم 3 بايت) + أمر `mouse` + `mouse_ok`.
 - ✅ إضافات v2.24.0: Rust SDK (`userland/rustos-sdk`) + إعادة بناء `rust_app` عليه (2232 بايت) وتضمينه في `initrd`.
-- ⏭️ التالي: تحويل المؤقت/المقاطعات إلى LAPIC timer + IOAPIC، أو KPTI، أو signal handlers، أو TLS.
+- ✅ إضافات v2.25.0: TLS لكل Thread (`SYS_SET_TLS` + حفظ/استعادة IA32_FS_BASE في تبديل السياق) + `tls.elf` + `set_tls` في الـSDK.
+- ⏭️ التالي: تحويل المؤقت/المقاطعات إلى LAPIC timer + IOAPIC، أو KPTI، أو signal handlers، أو Networking.
 - **معيار القبول**: كل اختبارات `test-*` خضراء + اختبارات جديدة لـ threads/ELF PIE/OOM.
 
 ### Phase 2 — Hardware Foundation

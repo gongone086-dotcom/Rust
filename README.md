@@ -1,6 +1,14 @@
-# RustOS Secure Kernel (x86_64) — v2.24.0
+# RustOS Secure Kernel (x86_64) — v2.25.0
 
 نواة `no_std` مكتوبة بلغة Rust لمعمارية `x86_64`، تم التحقق من بنائها دون تحذيرات (`RUSTFLAGS="-D warnings"`) وتشغيلها فعليًا على QEMU وGitHub Actions مع 6 حزم اختبار سريعة عبر `isa-debug-exit`.
+
+## جديد `v2.25.0` — TLS لكل Thread (`SYS_SET_TLS` + IA32_FS_BASE)
+
+1. **`SYS_SET_TLS` (رقم 16)**: يضبط `IA32_FS_BASE` للـThread الحالي (0 أو عنوان داخل مساحة المستخدم)، مع `CAP_SET_TLS` ضمن `CAPS_STANDARD_USER` وعنوان TLS محفوظ في الـPCB.
+2. **تبديل السياق**: `prepare_switch`/`apply_switch_hardware` يحفظان/يعيدان `fs_base` عبر MSR `0xC0000100` عند كل تبديل، فيحصل كل Thread على مؤشر TLS مستقل (`fs:[0]`).
+3. **`tls.elf`**: الـleader يضبط TLS على `0x40002000` (قيمة 0x1111) ثم `SYS_CLONE`؛ الـThread يضبط TLS على `0x40002010` (0x2222) ويتحقق من `fs:[0]` ثم يضع علامة؛ الـleader بعد `SYS_WAITPID` يتحقق أن `fs:[0]` ما زال 0x1111 والعلامة=1 ثم يطبع `TLS_OK`.
+4. **SDK**: `rustos_sdk::set_tls(base)` + `SYS_SET_TLS`.
+5. **النتيجة في `test-ring3`**: `TLS_OK` مع `spawned=15 reaped_now=18 total_reaped=19` (و`THREAD_OK`, `SIGNAL_SELF`, `FUTEX_OK`, `JOIN_OK`).
 
 ## جديد `v2.24.0` — Rust SDK للـRing 3 (`rustos-sdk`)
 
