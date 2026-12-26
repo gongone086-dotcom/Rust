@@ -29,6 +29,8 @@ pub struct FatVolume {
     pub bytes_per_sector: u16,
     pub sectors_per_cluster: u8,
     pub fat_start_lba: u32,
+    pub fat_size_sectors: u32,
+    pub num_fats: u8,
     pub data_start_lba: u32,
     pub root_cluster: u32,
     pub cluster_count: u32,
@@ -40,6 +42,7 @@ struct FatStatus {
     volume: FatVolume,
     root_entries: usize,
     hello_ok: bool,
+    write_ok: bool,
 }
 
 static FAT_VOLUME: Mutex<Option<FatStatus>> = Mutex::new(None);
@@ -245,11 +248,269 @@ pub fn mount(drive_index: usize) -> Option<FatVolume> {
         bytes_per_sector,
         sectors_per_cluster,
         fat_start_lba,
+        fat_size_sectors: fat32_size,
+        num_fats,
         data_start_lba,
         root_cluster,
         cluster_count,
         label,
     })
+}
+
+#[derive(Clone, Copy)]
+struct DirSlot {
+    lba: u32,
+    offset: usize,
+}
+
+fn write_fat_entry(volume: &FatVolume, cluster: u32, value: u32) -> Option<()> {
+    let fat_offset = cluster.checked_mul(4)?;
+    let fat_sector_rel = fat_offset / volume.bytes_per_sector as u32;
+    let ent_off = (fat_offset % volume.bytes_per_sector as u32) as usize;
+    for copy in 0..volume.num_fats as u32 {
+        let lba = volume
+            .fat_start_lba
+            .checked_add(copy.checked_mul(volume.fat_size_sectors)?)?
+            .checked_add(fat_sector_rel)?;
+        let mut sec = [0u8; SECTOR_SIZE];
+        ahci::read_sector_at(volume.drive_index, lba as u64, &mut sec)?;
+        let old = u32::from_le_bytes([
+            sec[ent_off],
+            sec[ent_off + 1],
+            sec[ent_off + 2],
+            sec[ent_off + 3],
+        ]);
+        let new = (old & 0xF000_0000) | (value & 0x0FFF_FFFF);
+        sec[ent_off..ent_off + 4].copy_from_slice(&new.to_le_bytes());
+        ahci::write_sector_at(volume.drive_index, lba as u64, &sec)?;
+    }
+    Some(())
+}
+
+fn fat_entry(volume: &FatVolume, cluster: u32) -> Option<u32> {
+    let fat_offset = cluster.checked_mul(4)?;
+    let fat_sector = volume
+        .fat_start_lba
+        .checked_add(fat_offset / volume.bytes_per_sector as u32)?;
+    let ent_off = (fat_offset % volume.bytes_per_sector as u32) as usize;
+    let mut sec = [0u8; SECTOR_SIZE];
+    ahci::read_sector_at(volume.drive_index, fat_sector as u64, &mut sec)?;
+    Some(
+        u32::from_le_bytes([
+            sec[ent_off],
+            sec[ent_off + 1],
+            sec[ent_off + 2],
+            sec[ent_off + 3],
+        ]) & 0x0FFF_FFFF,
+    )
+}
+
+fn free_chain(volume: &FatVolume, start: u32) -> Option<()> {
+    let mut cluster = start;
+    let mut guard = 0usize;
+    while cluster >= 2 && guard < 65536 {
+        guard += 1;
+        let next = volume.next_cluster(cluster);
+        write_fat_entry(volume, cluster, 0)?;
+        match next {
+            Some(n) => cluster = n,
+            None => break,
+        }
+    }
+    Some(())
+}
+
+fn allocate_chain(volume: &FatVolume, clusters_needed: usize) -> Option<Vec<u32>> {
+    let mut chain: Vec<u32> = Vec::new();
+    if clusters_needed == 0 {
+        return Some(chain);
+    }
+    let max_cluster = volume.cluster_count.checked_add(2)?;
+    let mut cluster = 2u32;
+    while cluster < max_cluster && chain.len() < clusters_needed {
+        if fat_entry(volume, cluster)? == 0 {
+            chain.push(cluster);
+        }
+        cluster += 1;
+    }
+    if chain.len() < clusters_needed {
+        return None;
+    }
+    for i in 0..chain.len() {
+        let next = if i + 1 < chain.len() {
+            chain[i + 1]
+        } else {
+            0x0FFF_FFFF
+        };
+        write_fat_entry(volume, chain[i], next)?;
+    }
+    Some(chain)
+}
+
+fn write_chain_data(volume: &FatVolume, chain: &[u32], data: &[u8]) -> Option<()> {
+    let mut offset = 0usize;
+    for &cluster in chain {
+        let lba = volume.cluster_to_lba(cluster)?;
+        for s in 0..volume.sectors_per_cluster as u32 {
+            let mut sec = [0u8; SECTOR_SIZE];
+            if offset < data.len() {
+                let take = (data.len() - offset).min(SECTOR_SIZE);
+                sec[..take].copy_from_slice(&data[offset..offset + take]);
+                offset += take;
+            }
+            ahci::write_sector_at(volume.drive_index, (lba + s) as u64, &sec)?;
+        }
+    }
+    Some(())
+}
+
+fn parse_83(name: &str) -> Option<[u8; 11]> {
+    if name.is_empty() || name == "." || name == ".." {
+        return None;
+    }
+    let mut parts = name.split('.');
+    let base = parts.next()?.to_ascii_uppercase();
+    let ext = parts.next().unwrap_or("").to_ascii_uppercase();
+    if parts.next().is_some() || base.is_empty() || base.len() > 8 || ext.len() > 3 {
+        return None;
+    }
+    let valid = |c: char| {
+        c.is_ascii_uppercase() || c.is_ascii_digit() || "!#$%&'()-@^_`{}~".contains(c)
+    };
+    if !base.chars().all(valid) || !ext.chars().all(valid) {
+        return None;
+    }
+    let mut out = [b' '; 11];
+    for (i, b) in base.bytes().enumerate() {
+        out[i] = b;
+    }
+    for (i, b) in ext.bytes().enumerate() {
+        out[8 + i] = b;
+    }
+    Some(out)
+}
+
+fn scan_root_slots(volume: &FatVolume, raw: &[u8; 11]) -> (Option<DirSlot>, Option<DirSlot>) {
+    let mut existing = None;
+    let mut free = None;
+    let mut cluster = volume.root_cluster;
+    let mut guard = 0usize;
+    while cluster >= 2 && guard < 64 {
+        guard += 1;
+        let Some(lba) = volume.cluster_to_lba(cluster) else {
+            break;
+        };
+        for s in 0..volume.sectors_per_cluster as u32 {
+            let mut sec = [0u8; SECTOR_SIZE];
+            if ahci::read_sector_at(volume.drive_index, (lba + s) as u64, &mut sec).is_none() {
+                return (existing, free);
+            }
+            for i in 0..16usize {
+                let off = i * 32;
+                let first = sec[off];
+                if first == 0x00 {
+                    if free.is_none() {
+                        free = Some(DirSlot {
+                            lba: lba + s,
+                            offset: off,
+                        });
+                    }
+                    return (existing, free);
+                }
+                if first == 0xE5 {
+                    if free.is_none() {
+                        free = Some(DirSlot {
+                            lba: lba + s,
+                            offset: off,
+                        });
+                    }
+                    continue;
+                }
+                let attr = sec[off + 11];
+                if attr == ATTR_LFN {
+                    continue;
+                }
+                if &sec[off..off + 11] == raw {
+                    existing = Some(DirSlot {
+                        lba: lba + s,
+                        offset: off,
+                    });
+                }
+            }
+        }
+        match volume.next_cluster(cluster) {
+            Some(next) => cluster = next,
+            None => break,
+        }
+    }
+    (existing, free)
+}
+
+fn build_dir_entry(raw: &[u8; 11], first_cluster: u32, size: u32) -> [u8; 32] {
+    let mut ent = [0u8; 32];
+    ent[0..11].copy_from_slice(raw);
+    ent[11] = 0x20; // archive attribute
+    ent[20..22].copy_from_slice(&((first_cluster >> 16) as u16).to_le_bytes());
+    ent[26..28].copy_from_slice(&((first_cluster & 0xFFFF) as u16).to_le_bytes());
+    ent[28..32].copy_from_slice(&size.to_le_bytes());
+    ent
+}
+
+/// Creates or overwrites a file in the root directory of a writable FAT32 volume.
+/// Supports 8.3 names and multi-cluster files; updates every FAT copy and the directory
+/// entry, and frees the previous cluster chain when overwriting.
+pub fn write_file(volume: &FatVolume, name: &str, data: &[u8]) -> Result<usize, &'static str> {
+    let raw = parse_83(name).ok_or("invalid 8.3 file name")?;
+    if data.len() > 1024 * 1024 {
+        return Err("file too large (max 1 MiB)");
+    }
+    let cluster_bytes = volume.cluster_bytes();
+    let clusters_needed = (data.len() + cluster_bytes - 1) / cluster_bytes;
+    let chain = allocate_chain(volume, clusters_needed).ok_or("no free clusters")?;
+    if write_chain_data(volume, &chain, data).is_none() {
+        if let Some(&first) = chain.first() {
+            let _ = free_chain(volume, first);
+        }
+        return Err("disk write failed");
+    }
+    let first_cluster = chain.first().copied().unwrap_or(0);
+    let (existing, free_slot) = scan_root_slots(volume, &raw);
+    if let Some(slot) = existing {
+        let mut sec = [0u8; SECTOR_SIZE];
+        ahci::read_sector_at(volume.drive_index, slot.lba as u64, &mut sec)
+            .ok_or("directory read failed")?;
+        let old_hi = u16::from_le_bytes([sec[slot.offset + 20], sec[slot.offset + 21]]) as u32;
+        let old_lo = u16::from_le_bytes([sec[slot.offset + 26], sec[slot.offset + 27]]) as u32;
+        let old_cluster = (old_hi << 16) | old_lo;
+        if (sec[slot.offset + 11] & ATTR_DIRECTORY) != 0 {
+            if let Some(&first) = chain.first() {
+                let _ = free_chain(volume, first);
+            }
+            return Err("target is a directory");
+        }
+        let ent = build_dir_entry(&raw, first_cluster, data.len() as u32);
+        sec[slot.offset..slot.offset + 32].copy_from_slice(&ent);
+        ahci::write_sector_at(volume.drive_index, slot.lba as u64, &sec)
+            .ok_or("directory write failed")?;
+        if old_cluster >= 2 {
+            let _ = free_chain(volume, old_cluster);
+        }
+        Ok(data.len())
+    } else if let Some(slot) = free_slot {
+        let mut sec = [0u8; SECTOR_SIZE];
+        ahci::read_sector_at(volume.drive_index, slot.lba as u64, &mut sec)
+            .ok_or("directory read failed")?;
+        let ent = build_dir_entry(&raw, first_cluster, data.len() as u32);
+        sec[slot.offset..slot.offset + 32].copy_from_slice(&ent);
+        ahci::write_sector_at(volume.drive_index, slot.lba as u64, &sec)
+            .ok_or("directory write failed")?;
+        Ok(data.len())
+    } else {
+        if let Some(&first) = chain.first() {
+            let _ = free_chain(volume, first);
+        }
+        Err("root directory full")
+    }
 }
 
 /// Mounts the first FAT32 volume found on any initialized AHCI drive and runs a quick
@@ -261,7 +522,6 @@ pub fn init() -> bool {
     });
     for drive in 0..drives {
         if let Some(volume) = mount(drive) {
-            let entries = list_dir(&volume, volume.root_cluster);
             let hello_ok = match find_entry(&volume, volume.root_cluster, "HELLO.TXT") {
                 Some(entry) => {
                     let mut buf = [0u8; 64];
@@ -272,11 +532,28 @@ pub fn init() -> bool {
                 }
                 None => false,
             };
+            // Write self-check: create/overwrite KWRITE.TXT and verify it reads back.
+            let probe = b"Written by RustOS FAT32!\n";
+            let mut write_ok = write_file(&volume, "KWRITE.TXT", probe).is_ok();
+            if write_ok {
+                write_ok = match find_entry(&volume, volume.root_cluster, "KWRITE.TXT") {
+                    Some(entry) => {
+                        let mut buf = [0u8; 64];
+                        match read_entry(&volume, &entry, &mut buf) {
+                            Some(n) => &buf[..n] == probe,
+                            None => false,
+                        }
+                    }
+                    None => false,
+                };
+            }
+            let entries = list_dir(&volume, volume.root_cluster);
             interrupts::without_interrupts(|| {
                 *FAT_VOLUME.lock() = Some(FatStatus {
                     volume,
                     root_entries: entries.len(),
                     hello_ok,
+                    write_ok,
                 });
             });
             return true;
@@ -290,20 +567,20 @@ pub fn volume() -> Option<FatVolume> {
     interrupts::without_interrupts(|| FAT_VOLUME.lock().map(|s| s.volume))
 }
 
-/// Returns `(root_entries, hello_ok)` for the mounted volume.
-pub fn status() -> (bool, usize, bool) {
+/// Returns `(mounted, root_entries, hello_ok, write_ok)` for the mounted volume.
+pub fn status() -> (bool, usize, bool, bool) {
     interrupts::without_interrupts(|| match *FAT_VOLUME.lock() {
-        Some(s) => (true, s.root_entries, s.hello_ok),
-        None => (false, 0, false),
+        Some(s) => (true, s.root_entries, s.hello_ok, s.write_ok),
+        None => (false, 0, false, false),
     })
 }
 
 /// Self-test: passes when no FAT32 disk is attached; otherwise requires a mounted volume
-/// with at least one root entry and a valid `HELLO.TXT` read.
+/// with a valid `HELLO.TXT` read and a successful write/read-back of `KWRITE.TXT`.
 pub fn self_test() -> bool {
-    let (mounted, root_entries, hello_ok) = status();
+    let (mounted, root_entries, hello_ok, write_ok) = status();
     if !mounted {
         return true;
     }
-    root_entries > 0 && hello_ok
+    root_entries >= 3 && hello_ok && write_ok
 }

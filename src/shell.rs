@@ -113,6 +113,7 @@ fn cmd_help() {
     out_line("  ahci              - Show AHCI/SATA device info and test a DMA sector read");
     out_line("  fatls             - List files on the mounted FAT32 volume");
     out_line("  fatcat <file>     - Print a file from the mounted FAT32 volume (8.3 name)");
+    out_line("  fatwrite <f> <t>  - Create/overwrite a file on the FAT32 volume (8.3 name)");
     out_line("  aslr              - Show CPU security flags & ASLR sample");
     out_line("  ipc               - Show IPC channel stats & run ping test");
     out_line("  clear             - Clear VGA screen");
@@ -635,6 +636,30 @@ fn cmd_fatcat(name: &str) {
     }
 }
 
+fn cmd_fatwrite(arg: &str) {
+    let mut parts = arg.splitn(2, ' ');
+    let name = parts.next().unwrap_or("").trim();
+    let content = parts.next().unwrap_or("");
+    if name.is_empty() || content.is_empty() {
+        out_line("Usage: fatwrite <file> <text>");
+        return;
+    }
+    let Some(vol) = fat::volume() else {
+        out_line("FAT32: no volume mounted.");
+        return;
+    };
+    match fat::write_file(&vol, name, content.as_bytes()) {
+        Ok(n) => {
+            println!("FAT32: wrote {} bytes to '{}'", n, name);
+            serial_println!("FAT32: wrote {} bytes to '{}'", n, name);
+        }
+        Err(e) => {
+            println!("FAT32 write failed: {}", e);
+            serial_println!("FAT32 write failed: {}", e);
+        }
+    }
+}
+
 fn cmd_reboot() -> ! {
     out_line("Rebooting...");
     x86_64::instructions::interrupts::disable();
@@ -675,6 +700,7 @@ pub fn execute_line(line: &str) {
         "ahci" => cmd_ahci(),
         "fatls" => cmd_fatls(),
         "fatcat" => cmd_fatcat(arg),
+        "fatwrite" => cmd_fatwrite(arg),
         "spawn" => cmd_spawn(arg),
         "kill" => cmd_kill(arg),
         "reap" => cmd_reap(),

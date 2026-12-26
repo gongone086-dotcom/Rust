@@ -36,6 +36,7 @@ const PX_CI: u64 = 0x38;
 const SATA_SIG_ATA: u32 = 0x0000_0101;
 
 const ATA_CMD_READ_DMA_EXT: u8 = 0x25;
+const ATA_CMD_WRITE_DMA_EXT: u8 = 0x35;
 const ATA_CMD_IDENTIFY: u8 = 0xEC;
 
 const DMA_FIS_OFFSET: u64 = 0x400;
@@ -126,7 +127,10 @@ fn ata_string(raw: &[u8], out: &mut [u8]) -> usize {
 }
 
 /// Builds and issues a single-slot AHCI command (non-queued, one PRDT entry of 512 bytes).
-fn issue_command(
+/// When `write` is true the DMA data buffer is sent to the drive (must be filled by the
+/// caller beforehand) and the command-header W bit is set; otherwise the buffer is zeroed
+/// and filled by the drive.
+fn issue_command_ex(
     mmio_va: u64,
     port: u8,
     dma_va: u64,
@@ -135,6 +139,7 @@ fn issue_command(
     command: u8,
     lba: u64,
     count: u16,
+    write: bool,
 ) -> bool {
     let p = port_base(mmio_va, port);
     let clb = dma_va;
@@ -144,13 +149,15 @@ fn issue_command(
     unsafe {
         core::ptr::write_bytes(clb as *mut u8, 0, 32);
         core::ptr::write_bytes(table as *mut u8, 0, 160);
-        core::ptr::write_bytes(buf as *mut u8, 0, 512);
+        if !write {
+            core::ptr::write_bytes(buf as *mut u8, 0, 512);
+        }
 
         let cfis = table as *mut u8;
         core::ptr::write_volatile(cfis.add(0), 0x27); // FIS_TYPE_REG_H2D
         core::ptr::write_volatile(cfis.add(1), 0x80); // C = 1 (command)
         core::ptr::write_volatile(cfis.add(2), command);
-        if command == ATA_CMD_READ_DMA_EXT {
+        if command == ATA_CMD_READ_DMA_EXT || command == ATA_CMD_WRITE_DMA_EXT {
             core::ptr::write_volatile(cfis.add(4), (lba & 0xFF) as u8);
             core::ptr::write_volatile(cfis.add(5), ((lba >> 8) & 0xFF) as u8);
             core::ptr::write_volatile(cfis.add(6), ((lba >> 16) & 0xFF) as u8);
@@ -173,7 +180,8 @@ fn issue_command(
         core::ptr::write_volatile((prdt + 12) as *mut u32, dbc);
 
         let table_phys = dma_phys0 + DMA_TABLE_OFFSET;
-        core::ptr::write_volatile(clb as *mut u32, 5 | (1 << 16));
+        let dw0: u32 = 5 | (1 << 16) | if write { 1 << 6 } else { 0 };
+        core::ptr::write_volatile(clb as *mut u32, dw0);
         core::ptr::write_volatile((clb + 4) as *mut u32, 0);
         core::ptr::write_volatile((clb + 8) as *mut u32, (table_phys & 0xFFFF_FFFF) as u32);
         core::ptr::write_volatile((clb + 12) as *mut u32, (table_phys >> 32) as u32);
@@ -203,6 +211,21 @@ fn issue_command(
         return false;
     }
     true
+}
+
+fn issue_command(
+    mmio_va: u64,
+    port: u8,
+    dma_va: u64,
+    dma_phys0: u64,
+    dma_phys1: u64,
+    command: u8,
+    lba: u64,
+    count: u16,
+) -> bool {
+    issue_command_ex(
+        mmio_va, port, dma_va, dma_phys0, dma_phys1, command, lba, count, false,
+    )
 }
 
 fn configure_port(mmio_va: u64, port: u8, dma_phys0: u64) -> bool {
@@ -428,6 +451,33 @@ pub fn read_sector_at(index: usize, lba: u64, out: &mut [u8; 512]) -> Option<()>
 pub fn read_sector(lba: u64, out: &mut [u8; 512]) -> Option<()> {
     read_sector_at(0, lba, out)
 }
+
+/// Writes one 512-byte sector to drive slot `index` using ATA WRITE DMA EXT.
+pub fn write_sector_at(index: usize, lba: u64, data: &[u8; 512]) -> Option<()> {
+    interrupts::without_interrupts(|| {
+        let state = (*AHCI.lock())?;
+        let runtime = state.ports.get(index).copied().flatten()?;
+        let dst = runtime.dma_va + DMA_DATA_OFFSET;
+        unsafe {
+            core::ptr::copy_nonoverlapping(data.as_ptr(), dst as *mut u8, 512);
+        }
+        if !issue_command_ex(
+            AHCI_MMIO_VA,
+            runtime.port,
+            runtime.dma_va,
+            runtime.dma_phys0,
+            runtime.dma_phys1,
+            ATA_CMD_WRITE_DMA_EXT,
+            lba,
+            1,
+            true,
+        ) {
+            return None;
+        }
+        Some(())
+    })
+}
+
 
 /// Number of initialized SATA drives.
 pub fn port_count() -> usize {

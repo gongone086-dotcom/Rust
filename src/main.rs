@@ -91,7 +91,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     vga_buffer::clear_screen();
     vga_buffer::set_color(vga_buffer::Color::LightCyan, vga_buffer::Color::Black);
     println!("========================================");
-    println!("     Welcome to RustOS Kernel v2.10.0    ");
+    println!("     Welcome to RustOS Kernel v2.11.0    ");
     println!("========================================");
     println!();
 
@@ -105,7 +105,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         security_log::Severity::Info,
         security_log::EventKind::Boot,
         5,
-        "Kernel v2.10.0 boot started",
+        "Kernel v2.11.0 boot started",
     );
 
     let phys_mem_offset = VirtAddr::new(boot_info.physical_memory_offset);
@@ -334,7 +334,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     );
 
     serial_println!(
-        "[RustOS v2.10.0] Boot OK | mem_ok={} | heap_ok={} | ramfs_ok={} | kguard_ok={} | elf_wx_ok={} | ipc_ok={} | sc_ok={} | noncanon={} | ctx_ok={} | hash_ok={} | sha256_ok={} | hmac_ok={} | msr_ok={} | hardening_ok={} | pci_ok={} | acpi_ok={} | ahci_ok={} | fat_ok={} | smep={} | smap={} | umip={} | rdrand={}",
+        "[RustOS v2.11.0] Boot OK | mem_ok={} | heap_ok={} | ramfs_ok={} | kguard_ok={} | elf_wx_ok={} | ipc_ok={} | sc_ok={} | noncanon={} | ctx_ok={} | hash_ok={} | sha256_ok={} | hmac_ok={} | msr_ok={} | hardening_ok={} | pci_ok={} | acpi_ok={} | ahci_ok={} | fat_ok={} | smep={} | smap={} | umip={} | rdrand={}",
         mem_all_ok,
         heap_ok,
         ramfs_ok,
@@ -457,16 +457,17 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
                 ahci::controller_seen()
             );
         }
-        let (fat_mounted, fat_entries, fat_hello_ok) = fat::status();
+        let (fat_mounted, fat_entries, fat_hello_ok, fat_write_ok) = fat::status();
         match fat::volume() {
             Some(vol) => serial_println!(
-                "[FAT] mounted={} drive={} label='{}' clusters={} root_entries={} hello_ok={}",
+                "[FAT] mounted={} drive={} label='{}' clusters={} root_entries={} hello_ok={} write_ok={}",
                 fat_mounted,
                 vol.drive_index,
                 core::str::from_utf8(&vol.label).unwrap_or("?").trim(),
                 vol.cluster_count,
                 fat_entries,
-                fat_hello_ok
+                fat_hello_ok,
+                fat_write_ok
             ),
             None => serial_println!("[FAT] mounted=false (no FAT32 volume found)"),
         }
