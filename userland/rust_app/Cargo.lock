@@ -4,4 +4,11 @@ version = 4
 
 [[package]]
 name = "rust_app"
+version = "0.2.0"
+dependencies = [
+ "rustos-sdk",
+]
+
+[[package]]
+name = "rustos-sdk"
 version = "0.1.0"

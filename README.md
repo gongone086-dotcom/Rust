@@ -1,6 +1,14 @@
-# RustOS Secure Kernel (x86_64) — v2.23.0
+# RustOS Secure Kernel (x86_64) — v2.24.0
 
 نواة `no_std` مكتوبة بلغة Rust لمعمارية `x86_64`، تم التحقق من بنائها دون تحذيرات (`RUSTFLAGS="-D warnings"`) وتشغيلها فعليًا على QEMU وGitHub Actions مع 6 حزم اختبار سريعة عبر `isa-debug-exit`.
+
+## جديد `v2.24.0` — Rust SDK للـRing 3 (`rustos-sdk`)
+
+1. **crate جديد `userland/rustos-sdk`** (`#![no_std]` بدون اعتماديات): ثوابت كل الـsyscalls (1..=15) وأكواد الأخطاء (`ERR_*`) و`PROT_*` وحدود الـIPC/الذاكرة.
+2. **أغلفة آمنة**: `write`/`print`/`read`/`getpid`/`yield_now`/`exit`/`brk`/`mmap`/`munmap`/`ipc_create`/`ipc_send`/`ipc_recv`/`clone_thread`/`kill`/`waitpid`/`futex_wait`/`futex_wake` + `syscall1/2/3` الخام.
+3. **`userland/rust_app` اتحدّث ليستخدم الـSDK** (v0.2.0، 2232 بايت): يستدعي `getpid`, `brk` (كتابة/قراءة 8 بايت في الـheap)، `write` للتحية، `yield_now`, `exit` — وتم إعادة بناء الـELF وتضمينه في `src/initrd.rs`.
+4. **تحقق Ring 3**: البرنامج المبني بالـSDK يعمل ويطبع `Hello from REAL Rust Ring3 ELF (PID=4)!` ضمن `test-ring3` (spawned=14 reaped=16 total_reaped=17).
+5. **طريقة البناء**: `cd userland/rust_app && cargo build --release` (يستخدم `x86_64-rust_os.json` + `linker.ld` + `build-std`)، ثم `python scripts/build_initrd.py` لتحديث `initrd.rs`.
 
 ## جديد `v2.23.0` — درايفر ماوس PS/2 (IRQ12)
 

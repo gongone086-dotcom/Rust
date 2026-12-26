@@ -1,0 +1,232 @@
+//! RustOS Ring 3 SDK: safe wrappers around the kernel syscall ABI.
+//!
+//! `#![no_std]`, zero dependencies. Link your program as an x86_64 ELF64
+//! (`x86_64-rust_os.json` + linker script) and call the functions below.
+//!
+//! ```ignore
+//! #![no_std]
+//! #![no_main]
+//! use rustos_sdk::{print, exit};
+//! #[no_mangle]
+//! pub extern "C" fn _start() -> ! {
+//!     print("Hello from Ring 3!\n");
+//!     exit(0);
+//! }
+//! ```
+
+#![no_std]
+
+use core::arch::asm;
+
+// ---- Syscall numbers (see docs/SYSCALL-ABI.md) ----
+pub const SYS_WRITE: u64 = 1;
+pub const SYS_GETPID: u64 = 2;
+pub const SYS_YIELD: u64 = 3;
+pub const SYS_EXIT: u64 = 4;
+pub const SYS_READ: u64 = 5;
+pub const SYS_BRK: u64 = 6;
+pub const SYS_MMAP: u64 = 7;
+pub const SYS_IPC_SEND: u64 = 8;
+pub const SYS_IPC_RECV: u64 = 9;
+pub const SYS_IPC_CREATE: u64 = 10;
+pub const SYS_MUNMAP: u64 = 11;
+pub const SYS_CLONE: u64 = 12;
+pub const SYS_KILL: u64 = 13;
+pub const SYS_FUTEX: u64 = 14;
+pub const SYS_WAITPID: u64 = 15;
+
+// ---- Error codes (negative return values) ----
+pub const ERR_INVALID_SYSCALL: i64 = -1;
+pub const ERR_INVALID_ADDRESS: i64 = -2;
+pub const ERR_INVALID_LENGTH: i64 = -3;
+pub const ERR_PERMISSION_DENIED: i64 = -4;
+pub const ERR_IO: i64 = -5;
+pub const ERR_OUT_OF_MEMORY: i64 = -6;
+pub const ERR_AGAIN: i64 = -7;
+
+// ---- mmap protection bits ----
+pub const PROT_READ: u64 = 0x1;
+pub const PROT_WRITE: u64 = 0x2;
+pub const PROT_EXEC: u64 = 0x4;
+
+// ---- Futex operations ----
+pub const FUTEX_WAIT: u64 = 0;
+pub const FUTEX_WAKE: u64 = 1;
+
+// ---- Limits / constants ----
+pub const MAX_WRITE_LEN: usize = 256;
+pub const MAX_READ_LEN: usize = 256;
+pub const MAX_IPC_MSG: usize = 128;
+pub const USER_HEAP_BASE: u64 = 0x4020_0000;
+pub const USER_HEAP_LIMIT: u64 = 0x4040_0000;
+pub const USER_MMAP_BASE: u64 = 0x4050_0000;
+pub const USER_MMAP_LIMIT: u64 = 0x4100_0000;
+
+/// Raw 3-argument syscall.
+#[inline(always)]
+pub unsafe fn syscall3(num: u64, a1: u64, a2: u64, a3: u64) -> i64 {
+    let ret: i64;
+    unsafe {
+        asm!(
+            "syscall",
+            inlateout("rax") num as i64 => ret,
+            in("rdi") a1,
+            in("rsi") a2,
+            in("rdx") a3,
+            lateout("rcx") _,
+            lateout("r11") _,
+            options(nostack)
+        );
+    }
+    ret
+}
+
+#[inline(always)]
+pub unsafe fn syscall1(num: u64, a1: u64) -> i64 {
+    unsafe { syscall3(num, a1, 0, 0) }
+}
+
+#[inline(always)]
+pub unsafe fn syscall2(num: u64, a1: u64, a2: u64) -> i64 {
+    unsafe { syscall3(num, a1, a2, 0) }
+}
+
+#[inline(always)]
+fn result(value: i64) -> Result<u64, i64> {
+    if value < 0 {
+        Err(value)
+    } else {
+        Ok(value as u64)
+    }
+}
+
+/// Writes a byte slice to the kernel serial console (`SYS_WRITE`, max 256 bytes).
+pub fn write(bytes: &[u8]) -> Result<usize, i64> {
+    let len = bytes.len().min(MAX_WRITE_LEN);
+    if len == 0 {
+        return Ok(0);
+    }
+    match result(unsafe { syscall3(SYS_WRITE, bytes.as_ptr() as u64, len as u64, 0) }) {
+        Ok(n) => Ok(n as usize),
+        Err(e) => Err(e),
+    }
+}
+
+/// Convenience: writes a string, ignoring errors.
+pub fn print(s: &str) {
+    let _ = write(s.as_bytes());
+}
+
+/// Reads up to `buf.len()` bytes of keyboard/serial input (non-blocking, `SYS_READ`).
+pub fn read(buf: &mut [u8]) -> Result<usize, i64> {
+    let len = buf.len().min(MAX_READ_LEN);
+    if len == 0 {
+        return Ok(0);
+    }
+    match result(unsafe { syscall3(SYS_READ, buf.as_mut_ptr() as u64, len as u64, 0) }) {
+        Ok(n) => Ok(n as usize),
+        Err(e) => Err(e),
+    }
+}
+
+/// Returns the current process/thread ID.
+pub fn getpid() -> u64 {
+    unsafe { syscall3(SYS_GETPID, 0, 0, 0) as u64 }
+}
+
+/// Cooperatively yields the CPU to the scheduler.
+pub fn yield_now() {
+    let _ = unsafe { syscall3(SYS_YIELD, 0, 0, 0) };
+}
+
+/// Terminates the current thread/process with `code`.
+pub fn exit(code: i64) -> ! {
+    let _ = unsafe { syscall3(SYS_EXIT, code as u64, 0, 0) };
+    loop {
+        core::hint::spin_loop();
+    }
+}
+
+/// Adjusts the program break (heap). `end == 0` queries the current break.
+pub fn brk(end: u64) -> Result<u64, i64> {
+    result(unsafe { syscall3(SYS_BRK, end, 0, 0) })
+}
+
+/// Maps anonymous memory with `prot` (`PROT_READ|PROT_WRITE|PROT_EXEC`, W^X enforced).
+pub fn mmap(addr_hint: u64, len: usize, prot: u64) -> Result<u64, i64> {
+    result(unsafe { syscall3(SYS_MMAP, addr_hint, len as u64, prot) })
+}
+
+/// Unmaps previously mapped pages.
+pub fn munmap(addr: u64, len: usize) -> Result<usize, i64> {
+    match result(unsafe { syscall3(SYS_MUNMAP, addr, len as u64, 0) }) {
+        Ok(n) => Ok(n as usize),
+        Err(e) => Err(e),
+    }
+}
+
+/// Creates a new private IPC channel owned by this process.
+pub fn ipc_create() -> Result<u64, i64> {
+    result(unsafe { syscall3(SYS_IPC_CREATE, 0, 0, 0) })
+}
+
+/// Sends a message on an IPC channel.
+pub fn ipc_send(channel: u64, data: &[u8]) -> Result<usize, i64> {
+    let len = data.len().min(MAX_IPC_MSG);
+    if len == 0 {
+        return Err(ERR_INVALID_LENGTH);
+    }
+    match result(unsafe { syscall3(SYS_IPC_SEND, channel, data.as_ptr() as u64, len as u64) }) {
+        Ok(n) => Ok(n as usize),
+        Err(e) => Err(e),
+    }
+}
+
+/// Receives a message into `buf` (`Ok(None)` when the channel is empty).
+pub fn ipc_recv(channel: u64, buf: &mut [u8]) -> Result<Option<usize>, i64> {
+    let len = buf.len().min(MAX_IPC_MSG);
+    if len == 0 {
+        return Err(ERR_INVALID_LENGTH);
+    }
+    match result(unsafe { syscall3(SYS_IPC_RECV, channel, buf.as_mut_ptr() as u64, len as u64) }) {
+        Ok(0) => Ok(None),
+        Ok(n) => Ok(Some(n as usize)),
+        Err(e) => Err(e),
+    }
+}
+
+/// Creates a new thread sharing this address space, starting at `entry` with stack `stack_top`.
+pub fn clone_thread(entry: u64, stack_top: u64) -> Result<u64, i64> {
+    result(unsafe { syscall3(SYS_CLONE, entry, stack_top, 0) })
+}
+
+/// Sends signal `sig` (1..=31) to `pid`.
+pub fn kill(pid: u64, sig: u64) -> Result<u64, i64> {
+    result(unsafe { syscall3(SYS_KILL, pid, sig, 0) })
+}
+
+/// Waits until `pid` terminates and returns its exit code.
+pub fn waitpid(pid: u64) -> Result<i64, i64> {
+    match result(unsafe { syscall3(SYS_WAITPID, pid, 0, 0) }) {
+        Ok(code) => Ok(code as i64),
+        Err(e) => Err(e),
+    }
+}
+
+/// Blocks while the `u32` at `addr` equals `expected`. Returns `Ok(())` once woken (or if the
+/// value already changed, i.e. `-EAGAIN`).
+pub fn futex_wait(addr: *const u32, expected: u32) -> Result<(), i64> {
+    match result(unsafe { syscall3(SYS_FUTEX, addr as u64, FUTEX_WAIT, expected as u64) }) {
+        Ok(_) => Ok(()),
+        Err(ERR_AGAIN) => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Wakes up to `count` waiters blocked on the futex word at `addr`.
+pub fn futex_wake(addr: *const u32, count: u32) -> Result<usize, i64> {
+    match result(unsafe { syscall3(SYS_FUTEX, addr as u64, FUTEX_WAKE, count as u64) }) {
+        Ok(n) => Ok(n as usize),
+        Err(e) => Err(e),
+    }
+}

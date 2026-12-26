@@ -1,0 +1,9 @@
+[package]
+name = "rustos-sdk"
+version = "0.1.0"
+edition = "2021"
+description = "Rust no_std SDK for Ring 3 applications on RustOS"
+
+[lib]
+name = "rustos_sdk"
+path = "src/lib.rs"

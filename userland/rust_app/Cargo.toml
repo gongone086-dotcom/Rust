@@ -1,6 +1,6 @@
 [package]
 name = "rust_app"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 
 [[bin]]
@@ -8,6 +8,9 @@ name = "rust_app"
 path = "src/main.rs"
 test = false
 bench = false
+
+[dependencies]
+rustos-sdk = { path = "../rustos-sdk" }
 
 [profile.release]
 opt-level = "s"

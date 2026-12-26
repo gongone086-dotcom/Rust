@@ -1,8 +1,8 @@
 # RustOS — خريطة التطوير (Roadmap)
 
-> الحالة الحالية: **v2.23.0** — نواة x86_64 أحادية النواة (Uniprocessor) بـ Ring 3 multi-process،
+> الحالة الحالية: **v2.24.0** — نواة x86_64 أحادية النواة (Uniprocessor) بـ Ring 3 multi-process،
 > إدارة ذاكرة افتراضية/فيزيائية، جدولة استباقية، IPC، RamFS، ELF64، وسجل تدقيق HMAC-SHA256،
-> مع توسيع ديناميكي للـKernel Heap وOOM handler وCrashRecord، ودعم ELF PIE (ET_DYN + ASLR)، تعداد PCI، واكتشاف جداول ACPI، وBARs/Capabilities لأجهزة PCI، ووصول ECAM عبر MCFG، وأول درايفر تخزين AHCI (قراءة أقراص SATA)، وFAT32 قراءة/كتابة فوقه، وطبقة VFS موحّدة، ومجلدات فرعية وحذف في FAT32، وتشغيل HPET وقراءة IOAPIC/LAPIC، وPartition Manager + Ext2 قراءة/كتابة، وإدارة طاقة ACPI (shutdown/reboot)، ودعم LFN وBlock Cache، وThreads أساسية عبر `SYS_CLONE`، وإنشاء أسماء FAT32 الطويلة، وSignals أساسية، وFutex/Waitpid للـThreads، وماوس PS/2 (IRQ12).
+> مع توسيع ديناميكي للـKernel Heap وOOM handler وCrashRecord، ودعم ELF PIE (ET_DYN + ASLR)، تعداد PCI، واكتشاف جداول ACPI، وBARs/Capabilities لأجهزة PCI، ووصول ECAM عبر MCFG، وأول درايفر تخزين AHCI (قراءة أقراص SATA)، وFAT32 قراءة/كتابة فوقه، وطبقة VFS موحّدة، ومجلدات فرعية وحذف في FAT32، وتشغيل HPET وقراءة IOAPIC/LAPIC، وPartition Manager + Ext2 قراءة/كتابة، وإدارة طاقة ACPI (shutdown/reboot)، ودعم LFN وBlock Cache، وThreads أساسية عبر `SYS_CLONE`، وإنشاء أسماء FAT32 الطويلة، وSignals أساسية، وFutex/Waitpid للـThreads، وماوس PS/2 (IRQ12)، وRust SDK للـRing 3.
 >
 > الرموز: ✅ منفّذ ومغطّى باختبار — 🟡 جزئي/أساس موجود — ⛔ مخطط (لم يبدأ)
 
@@ -107,7 +107,7 @@
 
 | البند | الحالة | ملاحظات |
 |---|---|---|
-| Rust SDK | 🟡 | مثال `userland/rust_app` + `linker.ld`؛ المطلوب crate مكتبة (`syscall` wrappers). |
+| Rust SDK | ✅ | crate `userland/rustos-sdk` (`no_std`): أغلفة آمنة لكل الـ15 syscall + ثوابت الأخطاء/الحماية، و`rust_app` مبني عليه (v2.24.0)؛ المطلوب توزيع/توثيق أوسع. |
 | C/C++ SDK | ⛔ | — |
 | System Libraries | ⛔ | — |
 | POSIX Compatibility Layer | ⛔ | — |
@@ -140,6 +140,7 @@
 - ✅ إضافات v2.21.0: Signals أساسية — `SYS_KILL` + إجراءات افتراضية + `signal.elf` + `CAP_KILL`.
 - ✅ إضافات v2.22.0: Futex (WAIT/Wake مع جدول منتظِرين) + `SYS_WAITPID` (join) + `futex.elf` + إعادة تدوير عمليات النواة + `MAX_PROCESSES=20`.
 - ✅ إضافات v2.23.0: درايفر ماوس PS/2 (i8042 + IRQ12 + فك حزم 3 بايت) + أمر `mouse` + `mouse_ok`.
+- ✅ إضافات v2.24.0: Rust SDK (`userland/rustos-sdk`) + إعادة بناء `rust_app` عليه (2232 بايت) وتضمينه في `initrd`.
 - ⏭️ التالي: تحويل المؤقت/المقاطعات إلى LAPIC timer + IOAPIC، أو KPTI، أو signal handlers، أو TLS.
 - **معيار القبول**: كل اختبارات `test-*` خضراء + اختبارات جديدة لـ threads/ELF PIE/OOM.
 
