@@ -194,6 +194,15 @@ pub fn lapic_enable_ap() {
     lapic_write(0xF0, APIC_SOFTWARE_ENABLE | SPURIOUS_VECTOR as u32);
 }
 
+/// True when `vector` is pending in this CPU's Local APIC In-Service/Interrupt-Request
+/// register (IRR): set when an interrupt (e.g. an MSI) has been accepted by the LAPIC but not
+/// yet delivered to the CPU because interrupts are disabled (v2.43.0).
+pub fn lapic_irr_pending(vector: u8) -> bool {
+    let reg: u64 = 0x200 + ((vector as u64) / 32) * 0x10;
+    let bit = 1u32 << ((vector % 32) as u32);
+    (lapic_read(reg) & bit) != 0
+}
+
 /// Sends an Inter-Processor Interrupt to `dest_lapic` (xAPIC ICR high/low).
 /// Waits for any previous IPI delivery to complete first.
 pub fn send_ipi(dest_lapic: u8, icr_low: u32) {

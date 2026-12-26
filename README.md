@@ -1,6 +1,13 @@
-# RustOS Secure Kernel (x86_64) — v2.42.0
+# RustOS Secure Kernel (x86_64) — v2.43.0
 
 نواة `no_std` مكتوبة بلغة Rust لمعمارية `x86_64`، تم التحقق من بنائها دون تحذيرات (`RUSTFLAGS="-D warnings"`) وتشغيلها فعليًا على QEMU وGitHub Actions مع 6 حزم اختبار سريعة عبر `isa-debug-exit`.
+
+## جديد `v2.43.0` — PCI MSI (Message Signaled Interrupts) + اختبار تسليم حقيقي
+
+1. **`src/pci.rs`**: `find_capability` يمشي قائمة الـcapabilities، `msi_info` يعيد `(MSI, MSI-X, addr64)`، `enable_msi(bus,dev,func, vector, lapic_id)` يبرمج عنوان الرسالة `0xFEE0_0000 | (lapic_id << 12)` وبيانات المتجه مع دعم العنوان 64-bit وتمكين MSI، و`disable_msi` يطفئه.
+2. **`src/msi.rs`**: اختبار على كارت e1000e (`8086:10D3` الذي يدعم MSI وMSI-X): تعيين BAR0، تمكين MSI بالمتجه `0x50`، فتح الأسباب (`IMS`)، إطلاق مقاطعة تغيّر حالة الرابط عبر `ICS`، والتحقق من التسليم — إما عبر معالج IDT أو عبر بت LAPIC IRR (`ioapic::lapic_irr_pending`) لأن اختبارات الإقلاع تعمل والمقاطعات معطلة. ثم قناع الجهاز (`IMC`) وتعطيل MSI.
+3. **`src/ioapic.rs`**: `lapic_irr_pending(vector)` لقراءة سجل IRR في Local APIC.
+4. **النتيجة**: `[MSI] present=true msi=true msix=true addr64=true vector=0x50 delivered=1 ok=true` مع `msi_ok=true`؛ أمر Shell جديد `msi`؛ وCI يضيف جهاز `e1000e` ويتحقق من الفحوصات الجديدة.
 
 ## جديد `v2.42.0` — VFS Dentry Cache + أرقام Inode
 

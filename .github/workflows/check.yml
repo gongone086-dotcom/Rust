@@ -56,6 +56,7 @@ jobs:
           timeout --signal=TERM 25s qemu-system-x86_64 \
             -smp 2 \
             -netdev user,id=n0 -device e1000,netdev=n0 \
+            -netdev user,id=n1 -device e1000e,netdev=n1 \
             -drive format=raw,file=target/x86_64-rust_os/debug/bootimage-rust_os.bin \
             -display none -serial stdio -no-reboot \
             -cpu qemu64,+smep,+smap,+umip,+rdrand \
@@ -63,7 +64,7 @@ jobs:
             > ci-artifacts/serial-boot.log 2>&1 || status=$?
           cat ci-artifacts/serial-boot.log
           test "$status" -eq 33
-          grep -Fq "[RustOS v2.42.0] Boot OK" ci-artifacts/serial-boot.log
+          grep -Fq "[RustOS v2.43.0] Boot OK" ci-artifacts/serial-boot.log
           grep -Fq "mem_ok=true" ci-artifacts/serial-boot.log
           grep -Fq "heap_ok=true" ci-artifacts/serial-boot.log
           grep -Fq "ramfs_ok=true" ci-artifacts/serial-boot.log
@@ -88,6 +89,9 @@ jobs:
           grep -Fq "fd_ok=true" ci-artifacts/serial-boot.log
           grep -Fq "tcp_ok=true" ci-artifacts/serial-boot.log
           grep -Fq "dentry_ok=true" ci-artifacts/serial-boot.log
+          grep -Fq "msi_ok=true" ci-artifacts/serial-boot.log
+          grep -Fq "[MSI] present=true msi=true" ci-artifacts/serial-boot.log
+          grep -Fq "vector=0x50 delivered=1 ok=true" ci-artifacts/serial-boot.log
           grep -Fq "kpti_ok=true" ci-artifacts/serial-boot.log
           grep -Fq "perm_ok=true" ci-artifacts/serial-boot.log
           grep -Fq "users_ok=true" ci-artifacts/serial-boot.log
@@ -120,6 +124,7 @@ jobs:
           timeout --signal=TERM 30s qemu-system-x86_64 \
             -machine q35 \
             -netdev user,id=n0 -device e1000,netdev=n0 \
+            -netdev user,id=n1 -device e1000e,netdev=n1 \
             -drive format=raw,file=target/x86_64-rust_os/debug/bootimage-rust_os.bin \
             -drive file=ci-artifacts/fat.img,format=raw,if=ide,index=1 \
             -drive file=ci-artifacts/ext2.img,format=raw,if=ide,index=2 \
@@ -131,7 +136,7 @@ jobs:
             > ci-artifacts/serial-q35.log 2>&1 || status=$?
           cat ci-artifacts/serial-q35.log
           test "$status" -eq 33
-          grep -Fq "[RustOS v2.42.0] Boot OK" ci-artifacts/serial-q35.log
+          grep -Fq "[RustOS v2.43.0] Boot OK" ci-artifacts/serial-q35.log
           grep -Fq "ecam=true" ci-artifacts/serial-q35.log
           grep -Fq "[APIC] mode=true timer_hz=100" ci-artifacts/serial-q35.log
           grep -Fq "[NET] present=true" ci-artifacts/serial-q35.log

@@ -2,7 +2,7 @@ extern crate alloc;
 
 use crate::{
     acpi, ahci, allocator, block_cache, blockdev, cpu_security, ext2, fat, hpet, initrd, ioapic, ipc,
-    keyboard, memory, mouse, net, nvme, partition, pci, print, println, process, ramfs, security_log, users,
+    keyboard, memory, mouse, msi, net, nvme, partition, pci, print, println, process, ramfs, security_log, users,
     serial_print, serial_println, vga_buffer, vfs,
 };
 
@@ -1125,6 +1125,29 @@ fn cmd_blk() {
     }
 }
 
+fn cmd_msi() {
+    match msi::report() {
+        Some(r) => {
+            println!(
+                "MSI: present={} msi={} msix={} addr64={} vector=0x{:x} delivered={} ok={} total_irqs={}",
+                r.present, r.msi, r.msix, r.addr64, r.vector, r.delivered, r.ok, msi::count()
+            );
+            serial_println!(
+                "MSI: present={} msi={} msix={} addr64={} vector=0x{:x} delivered={} ok={} total_irqs={}",
+                r.present,
+                r.msi,
+                r.msix,
+                r.addr64,
+                r.vector,
+                r.delivered,
+                r.ok,
+                msi::count()
+            );
+        }
+        None => out_line("MSI: no report (self-test did not run)"),
+    }
+}
+
 fn cmd_vfs() {
     let (hits, misses, inv, live) = vfs::cache_stats();
     println!(
@@ -1371,6 +1394,7 @@ pub fn execute_line(line: &str) {
         "rm" => cmd_rm(arg),
         "mounts" => cmd_mounts(),
         "vfs" => cmd_vfs(),
+        "msi" => cmd_msi(),
         "layout" => cmd_layout(arg),
         "crash" => cmd_crash(),
         "lspci" => cmd_lspci(),

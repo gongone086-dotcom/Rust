@@ -385,6 +385,103 @@ pub fn capability_name(id: u8) -> &'static str {
     }
 }
 
+/// Finds the first capability with `cap_id` in the linked list and returns its config offset.
+pub fn find_capability(bus: u8, device: u8, function: u8, cap_id: u8) -> Option<u8> {
+    if (status(bus, device, function) & 0x10) == 0 {
+        return None;
+    }
+    let mut ptr = (read_config_u32(bus, device, function, 0x34) & 0xFF) as u8;
+    let mut visited = [0u8; 32];
+    let mut visited_len = 0usize;
+    while ptr >= 0x40 && (ptr as usize) < 0x100 {
+        if visited[..visited_len].contains(&ptr) {
+            break;
+        }
+        if visited_len >= visited.len() {
+            break;
+        }
+        visited[visited_len] = ptr;
+        visited_len += 1;
+        let cap = read_config_u32(bus, device, function, ptr & 0xFC);
+        let id = (cap & 0xFF) as u8;
+        if id == cap_id {
+            return Some(ptr);
+        }
+        ptr = ((cap >> 8) & 0xFF) as u8;
+    }
+    None
+}
+
+fn read_cfg16(bus: u8, device: u8, function: u8, offset: u8) -> u16 {
+    let dword = read_config_u32(bus, device, function, offset & 0xFC);
+    if (offset & 2) == 0 {
+        (dword & 0xFFFF) as u16
+    } else {
+        (dword >> 16) as u16
+    }
+}
+
+fn write_cfg16(bus: u8, device: u8, function: u8, offset: u8, value: u16) {
+    let dword = read_config_u32(bus, device, function, offset & 0xFC);
+    let updated = if (offset & 2) == 0 {
+        (dword & 0xFFFF_0000) | value as u32
+    } else {
+        (dword & 0xFFFF) | ((value as u32) << 16)
+    };
+    write_config_u32(bus, device, function, offset & 0xFC, updated);
+}
+
+/// Returns `(has_msi, has_msix, msi_addr64)` for a PCI function (v2.43.0).
+pub fn msi_info(bus: u8, device: u8, function: u8) -> (bool, bool, bool) {
+    let msi = find_capability(bus, device, function, 0x05);
+    let msix = find_capability(bus, device, function, 0x11).is_some();
+    let addr64 = match msi {
+        Some(cap) => (read_cfg16(bus, device, function, cap + 2) & (1 << 7)) != 0,
+        None => false,
+    };
+    (msi.is_some(), msix, addr64)
+}
+
+/// Enables MSI on `(bus, device, function)` with a single vector delivered to
+/// `lapic_id`'s Local APIC (`0xFEE0_0000 | (lapic_id << 12)`, fixed delivery).
+pub fn enable_msi(
+    bus: u8,
+    device: u8,
+    function: u8,
+    vector: u8,
+    lapic_id: u8,
+) -> bool {
+    let Some(cap) = find_capability(bus, device, function, 0x05) else {
+        return false;
+    };
+    let mut ctl = read_cfg16(bus, device, function, cap + 2);
+    let addr64 = (ctl & (1 << 7)) != 0;
+    let addr = 0xFEE0_0000u32 | ((lapic_id as u32) << 12);
+    write_config_u32(bus, device, function, cap + 4, addr);
+    let data_off = if addr64 {
+        write_config_u32(bus, device, function, cap + 8, 0);
+        cap + 12
+    } else {
+        cap + 8
+    };
+    write_cfg16(bus, device, function, data_off, vector as u16);
+    // Multiple-message enable = 000 (one vector), then set the MSI enable bit.
+    ctl &= !(0b111 << 4);
+    ctl |= 1;
+    write_cfg16(bus, device, function, cap + 2, ctl);
+    true
+}
+
+/// Clears the MSI enable bit of `(bus, device, function)`.
+pub fn disable_msi(bus: u8, device: u8, function: u8) -> bool {
+    let Some(cap) = find_capability(bus, device, function, 0x05) else {
+        return false;
+    };
+    let ctl = read_cfg16(bus, device, function, cap + 2);
+    write_cfg16(bus, device, function, cap + 2, ctl & !1);
+    true
+}
+
 /// Self-test: on QEMU (i440fx/q35) enumeration must find the Intel host bridge, the ISA
 /// bridge, and the VGA device with at least one memory BAR decoded from configuration space.
 pub fn self_test() -> bool {

@@ -160,6 +160,8 @@ lazy_static! {
         idt[usize::from(crate::smp::IPI_VECTOR_RESCHEDULE)]
             .set_handler_fn(ipi_reschedule_handler);
         idt[usize::from(crate::smp::IPI_VECTOR_TLB)].set_handler_fn(ipi_tlb_shootdown_handler);
+        // PCI MSI delivery vector (programmed by pci::enable_msi; v2.43.0).
+        idt[usize::from(crate::msi::MSI_TEST_VECTOR)].set_handler_fn(msi_interrupt_handler);
 
         // Legacy Ring 3 syscall gate (int 0x80)
         unsafe {
@@ -553,6 +555,10 @@ extern "x86-interrupt" fn ipi_reschedule_handler(_stack_frame: InterruptStackFra
 
 extern "x86-interrupt" fn ipi_tlb_shootdown_handler(_stack_frame: InterruptStackFrame) {
     crate::smp::handle_ipi(crate::smp::IPI_VECTOR_TLB);
+}
+
+extern "x86-interrupt" fn msi_interrupt_handler(_stack_frame: InterruptStackFrame) {
+    crate::msi::on_interrupt();
 }
 
 extern "x86-interrupt" fn timer_interrupt_handler(mut stack_frame: InterruptStackFrame) {
