@@ -2,8 +2,8 @@ extern crate alloc;
 
 use crate::{
     acpi, ahci, allocator, block_cache, cpu_security, ext2, fat, hpet, initrd, ioapic, ipc,
-    keyboard, memory, partition, pci, print, println, process, ramfs, security_log, serial_print,
-    serial_println, vga_buffer, vfs,
+    keyboard, memory, mouse, partition, pci, print, println, process, ramfs, security_log,
+    serial_print, serial_println, vga_buffer, vfs,
 };
 
 const MAX_LINE: usize = 128;
@@ -112,6 +112,7 @@ fn cmd_help() {
     out_line("  power             - Show ACPI power management (PM1a_CNT / reset register)");
     out_line("  shutdown          - Power off via ACPI S5");
     out_line("  cache             - Show block cache statistics (hits/misses/entries)");
+    out_line("  mouse             - Show PS/2 mouse state (position/buttons/packets)");
     out_line("  parts             - Show MBR/GPT partitions found on AHCI drives");
     out_line("  ext2ls [path]     - List files on the mounted read-only ext2 volume");
     out_line("  ext2cat <path>    - Print a file from ext2 (e.g. ext2cat SUB/NOTE.TXT)");
@@ -1096,6 +1097,23 @@ fn cmd_cache() {
     );
 }
 
+fn cmd_mouse() {
+    let m = mouse::state();
+    println!(
+        "Mouse: enabled={} x={} y={} buttons=0x{:x} packets={} resyncs={}",
+        m.enabled, m.x, m.y, m.buttons, m.packets, m.resyncs
+    );
+    serial_println!(
+        "Mouse: enabled={} x={} y={} buttons=0x{:x} packets={} resyncs={}",
+        m.enabled,
+        m.x,
+        m.y,
+        m.buttons,
+        m.packets,
+        m.resyncs
+    );
+}
+
 fn cmd_mkdir(path: &str) {
     let path = path.trim();
     if path.is_empty() {
@@ -1191,6 +1209,7 @@ pub fn execute_line(line: &str) {
         "power" => cmd_power(),
         "shutdown" => cmd_shutdown(),
         "cache" => cmd_cache(),
+        "mouse" => cmd_mouse(),
         "parts" => cmd_parts(),
         "ext2ls" => cmd_ext2ls(arg),
         "ext2cat" => cmd_ext2cat(arg),

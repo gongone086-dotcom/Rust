@@ -38,6 +38,7 @@ mod ioapic;
 mod ipc;
 mod keyboard;
 mod memory;
+mod mouse;
 mod partition;
 mod pci;
 mod power;
@@ -98,12 +99,14 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     vga_buffer::clear_screen();
     vga_buffer::set_color(vga_buffer::Color::LightCyan, vga_buffer::Color::Black);
     println!("========================================");
-    println!("     Welcome to RustOS Kernel v2.22.0    ");
+    println!("     Welcome to RustOS Kernel v2.23.0    ");
     println!("========================================");
     println!();
 
     gdt::init();
     interrupts::init();
+    // Initialize the PS/2 mouse (i8042 auxiliary port + IRQ12) if present.
+    let mouse_init_ok = mouse::init();
     memory::enable_memory_protections();
     let sec_features = cpu_security::init();
     security_log::init_hmac_key();
@@ -112,7 +115,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         security_log::Severity::Info,
         security_log::EventKind::Boot,
         5,
-        "Kernel v2.22.0 boot started",
+        "Kernel v2.23.0 boot started",
     );
 
     let phys_mem_offset = VirtAddr::new(boot_info.physical_memory_offset);
@@ -212,6 +215,8 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     let power_ok = power::self_test();
     // v2.18.0 addition: shared write-through block cache (FAT32/ext2 reads go through it).
     let cache_ok = block_cache::self_test();
+    // v2.23.0 addition: PS/2 mouse driver (i8042 aux + IRQ12 packet decoding).
+    let mouse_ok = mouse_init_ok && mouse::self_test();
     let hardening_ok = elf_hard_ok
         && vma_ok
         && ipc_safety_ok
@@ -228,7 +233,8 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         && ioapic_ok
         && ext2_ok
         && power_ok
-        && cache_ok;
+        && cache_ok
+        && mouse_ok;
 
     match mem_report {
         Ok(r) if r.all_verified() => {
@@ -309,7 +315,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         syscall_msr_ok
     );
     println!(
-        "[{}] Hardening: ELF={} VMA={} IPC_safety={} SpawnCleanup={} Keyboard={} HeapGrow={} Crash={} PCI={} ACPI={} AHCI={} FAT={} VFS={} HPET={} IOAPIC={} EXT2={} POWER={} CACHE={}",
+        "[{}] Hardening: ELF={} VMA={} IPC_safety={} SpawnCleanup={} Keyboard={} HeapGrow={} Crash={} PCI={} ACPI={} AHCI={} FAT={} VFS={} HPET={} IOAPIC={} EXT2={} POWER={} CACHE={} MOUSE={}",
         if hardening_ok { "OK" } else { "FAIL" },
         elf_hard_ok,
         vma_ok,
@@ -327,10 +333,11 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         ioapic_ok,
         ext2_ok,
         power_ok,
-        cache_ok
+        cache_ok,
+        mouse_ok
     );
     serial_println!(
-        "[{}] Hardening: ELF={} VMA={} IPC_safety={} SpawnCleanup={} Keyboard={} HeapGrow={} Crash={} PCI={} ACPI={} AHCI={} FAT={} VFS={} HPET={} IOAPIC={} EXT2={} POWER={} CACHE={}",
+        "[{}] Hardening: ELF={} VMA={} IPC_safety={} SpawnCleanup={} Keyboard={} HeapGrow={} Crash={} PCI={} ACPI={} AHCI={} FAT={} VFS={} HPET={} IOAPIC={} EXT2={} POWER={} CACHE={} MOUSE={}",
         if hardening_ok { "OK" } else { "FAIL" },
         elf_hard_ok,
         vma_ok,
@@ -348,7 +355,8 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         ioapic_ok,
         ext2_ok,
         power_ok,
-        cache_ok
+        cache_ok,
+        mouse_ok
     );
     println!(
         "[OK] CPU sec: SMEP={} SMAP={} UMIP={} RDRAND={} SYSCALL={}",
@@ -376,7 +384,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     );
 
     serial_println!(
-        "[RustOS v2.22.0] Boot OK | mem_ok={} | heap_ok={} | ramfs_ok={} | kguard_ok={} | elf_wx_ok={} | ipc_ok={} | sc_ok={} | noncanon={} | ctx_ok={} | hash_ok={} | sha256_ok={} | hmac_ok={} | msr_ok={} | hardening_ok={} | pci_ok={} | acpi_ok={} | ahci_ok={} | fat_ok={} | vfs_ok={} | hpet_ok={} | ioapic_ok={} | ext2_ok={} | power_ok={} | cache_ok={} | smep={} | smap={} | umip={} | rdrand={}",
+        "[RustOS v2.23.0] Boot OK | mem_ok={} | heap_ok={} | ramfs_ok={} | kguard_ok={} | elf_wx_ok={} | ipc_ok={} | sc_ok={} | noncanon={} | ctx_ok={} | hash_ok={} | sha256_ok={} | hmac_ok={} | msr_ok={} | hardening_ok={} | pci_ok={} | acpi_ok={} | ahci_ok={} | fat_ok={} | vfs_ok={} | hpet_ok={} | ioapic_ok={} | ext2_ok={} | power_ok={} | cache_ok={} | mouse_ok={} | smep={} | smap={} | umip={} | rdrand={}",
         mem_all_ok,
         heap_ok,
         ramfs_ok,
@@ -401,6 +409,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         ext2_ok,
         power_ok,
         cache_ok,
+        mouse_ok,
         sec_features.smep,
         sec_features.smap,
         sec_features.umip,
@@ -483,6 +492,16 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
             }
         });
         serial_println!("[PCI] devices={} ecam={}", pci_count, pci::using_ecam());
+        let ms = mouse::state();
+        serial_println!(
+            "[MOUSE] enabled={} x={} y={} buttons=0x{:x} packets={} resyncs={}",
+            ms.enabled,
+            ms.x,
+            ms.y,
+            ms.buttons,
+            ms.packets,
+            ms.resyncs
+        );
         let (cache_hits, cache_misses, cache_entries) = block_cache::stats();
         serial_println!(
             "[CACHE] hits={} misses={} entries={}",

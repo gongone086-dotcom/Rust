@@ -1,6 +1,14 @@
-# RustOS Secure Kernel (x86_64) — v2.22.0
+# RustOS Secure Kernel (x86_64) — v2.23.0
 
 نواة `no_std` مكتوبة بلغة Rust لمعمارية `x86_64`، تم التحقق من بنائها دون تحذيرات (`RUSTFLAGS="-D warnings"`) وتشغيلها فعليًا على QEMU وGitHub Actions مع 6 حزم اختبار سريعة عبر `isa-debug-exit`.
+
+## جديد `v2.23.0` — درايفر ماوس PS/2 (IRQ12)
+
+1. **`src/mouse.rs`**: تهيئة منفذ i8042 المساعد (0xA8)، تمكين IRQ12 في بايت الإعداد (0x20/0x60) وتشغيل الساعة، ثم `Set Defaults (0xF6)` و`Enable Data Reporting (0xF4)` مع انتظار ACK (0xFA) لكل أمر.
+2. **فك حزم 3 بايت** في IRQ12: إعادة مزامنة عند فقد البت 3 في البايت الأول، إشارات X/Y التسع بت، تحديث الموضع (`x`,`y`) والأزرار وعدّادات `packets`/`resyncs`.
+3. **IDT/PIC**: إضافة `InterruptIndex::Mouse = PIC_2_OFFSET + 4` (متجه 44) ومعالج `mouse_interrupt_handler`، وفتح IRQ2 (cascade) على الـmaster وIRQ4 (ماوس) على الـslave.
+4. **أمر Shell `mouse`** يعرض الحالة، وسطر `[MOUSE]` على Serial في `test-boot`، واختبار `mouse_ok` ضمن `hardening_ok` وCI.
+5. **قيمة QEMU**: `[MOUSE] enabled=true x=0 y=0 buttons=0x0 packets=0 resyncs=0` و`mouse_ok=true`.
 
 ## جديد `v2.22.0` — Futex (حجب/إيقاظ) + Waitpid (Thread Join)
 

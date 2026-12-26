@@ -57,6 +57,7 @@ pub enum InterruptIndex {
     Timer = PIC_1_OFFSET,
     Keyboard,
     Serial1 = PIC_1_OFFSET + 4,
+    Mouse = PIC_2_OFFSET + 4,
 }
 
 impl InterruptIndex {
@@ -114,6 +115,7 @@ lazy_static! {
         idt[InterruptIndex::Timer.as_usize()].set_handler_fn(timer_interrupt_handler);
         idt[InterruptIndex::Keyboard.as_usize()].set_handler_fn(keyboard_interrupt_handler);
         idt[InterruptIndex::Serial1.as_usize()].set_handler_fn(serial1_interrupt_handler);
+        idt[InterruptIndex::Mouse.as_usize()].set_handler_fn(mouse_interrupt_handler);
 
         // Legacy Ring 3 syscall gate (int 0x80)
         unsafe {
@@ -133,8 +135,9 @@ pub fn init() {
         let mut pics = PICS.lock();
         pics.initialize();
         let [m1, m2] = pics.read_masks();
-        // Ensure IRQ0 (timer), IRQ1 (keyboard), and IRQ4 (COM1 RX) are unmasked.
-        pics.write_masks(m1 & !((1 << 0) | (1 << 1) | (1 << 4)), m2);
+        // Unmask IRQ0 (timer), IRQ1 (keyboard), IRQ2 (cascade for IRQ12 mouse), IRQ4 (COM1 RX)
+        // on the master PIC, and IRQ4 (PS/2 mouse, IRQ12) on the slave PIC.
+        pics.write_masks(m1 & !((1 << 0) | (1 << 1) | (1 << 2) | (1 << 4)), m2 & !(1 << 4));
     }
     serial::enable_rx_interrupt();
 }
@@ -508,5 +511,13 @@ extern "x86-interrupt" fn serial1_interrupt_handler(_stack_frame: InterruptStack
     unsafe {
         PICS.lock()
             .notify_end_of_interrupt(InterruptIndex::Serial1.as_u8());
+    }
+}
+
+extern "x86-interrupt" fn mouse_interrupt_handler(_stack_frame: InterruptStackFrame) {
+    crate::mouse::on_irq();
+    unsafe {
+        PICS.lock()
+            .notify_end_of_interrupt(InterruptIndex::Mouse.as_u8());
     }
 }

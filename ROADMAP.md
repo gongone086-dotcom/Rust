@@ -1,8 +1,8 @@
 # RustOS — خريطة التطوير (Roadmap)
 
-> الحالة الحالية: **v2.22.0** — نواة x86_64 أحادية النواة (Uniprocessor) بـ Ring 3 multi-process،
+> الحالة الحالية: **v2.23.0** — نواة x86_64 أحادية النواة (Uniprocessor) بـ Ring 3 multi-process،
 > إدارة ذاكرة افتراضية/فيزيائية، جدولة استباقية، IPC، RamFS، ELF64، وسجل تدقيق HMAC-SHA256،
-> مع توسيع ديناميكي للـKernel Heap وOOM handler وCrashRecord، ودعم ELF PIE (ET_DYN + ASLR)، تعداد PCI، واكتشاف جداول ACPI، وBARs/Capabilities لأجهزة PCI، ووصول ECAM عبر MCFG، وأول درايفر تخزين AHCI (قراءة أقراص SATA)، وFAT32 قراءة/كتابة فوقه، وطبقة VFS موحّدة، ومجلدات فرعية وحذف في FAT32، وتشغيل HPET وقراءة IOAPIC/LAPIC، وPartition Manager + Ext2 قراءة/كتابة، وإدارة طاقة ACPI (shutdown/reboot)، ودعم LFN وBlock Cache، وThreads أساسية عبر `SYS_CLONE`، وإنشاء أسماء FAT32 الطويلة، وSignals أساسية، وFutex/Waitpid للـThreads.
+> مع توسيع ديناميكي للـKernel Heap وOOM handler وCrashRecord، ودعم ELF PIE (ET_DYN + ASLR)، تعداد PCI، واكتشاف جداول ACPI، وBARs/Capabilities لأجهزة PCI، ووصول ECAM عبر MCFG، وأول درايفر تخزين AHCI (قراءة أقراص SATA)، وFAT32 قراءة/كتابة فوقه، وطبقة VFS موحّدة، ومجلدات فرعية وحذف في FAT32، وتشغيل HPET وقراءة IOAPIC/LAPIC، وPartition Manager + Ext2 قراءة/كتابة، وإدارة طاقة ACPI (shutdown/reboot)، ودعم LFN وBlock Cache، وThreads أساسية عبر `SYS_CLONE`، وإنشاء أسماء FAT32 الطويلة، وSignals أساسية، وFutex/Waitpid للـThreads، وماوس PS/2 (IRQ12).
 >
 > الرموز: ✅ منفّذ ومغطّى باختبار — 🟡 جزئي/أساس موجود — ⛔ مخطط (لم يبدأ)
 
@@ -60,7 +60,7 @@
 | PCIe | 🟡 | تعداد PCI + `lspci` (v2.5.0)، BARs/capabilities/command (v2.7.0)، وECAM من MCFG مع fallback لآلية #1 (v2.8.0)؛ المطلوب MSI/MSI-X + تشغيل درايفرات (AHCI/NVMe/xHCI). |
 | ACPI | 🟡 | اكتشاف RSDP/RSDT/XSDT وتحليل FACP/MADT/HPET/MCFG (v2.6.0)، تشغيل HPET وقراءة IOAPIC/LAPIC (v2.14.0)، وإدارة الطاقة S5 shutdown/reboot عبر FADT (v2.17.0)؛ المطلوب تحويل المقاطعات لـIOAPIC/APIC timer ونوم S3. |
 | USB / xHCI | ⛔ | يحتاج PCIe + مؤقت عالي الدقة. |
-| USB HID | ⛔ | ماوس/كيبورد فوق xHCI. |
+| USB HID | ⛔ | ماوس/كيبورد فوق xHCI (يوجد حالياً PS/2 mouse عبر i8042/IRQ12 في v2.23.0). |
 | AHCI / NVMe | ⛔ | تخزين (انظر القسم 3). |
 | Intel / AMD Audio | ⛔ | HDA controller + codec. |
 | GPU Driver | ⛔ | يبدأ بـ framebuffer بسيط ثم virtio-gpu/Bochs. |
@@ -139,6 +139,7 @@
 - ✅ إضافات v2.20.0: إنشاء أسماء FAT32 الطويلة (LFN write + short alias فريد + استبدال) + `lfn_write_ok`.
 - ✅ إضافات v2.21.0: Signals أساسية — `SYS_KILL` + إجراءات افتراضية + `signal.elf` + `CAP_KILL`.
 - ✅ إضافات v2.22.0: Futex (WAIT/Wake مع جدول منتظِرين) + `SYS_WAITPID` (join) + `futex.elf` + إعادة تدوير عمليات النواة + `MAX_PROCESSES=20`.
+- ✅ إضافات v2.23.0: درايفر ماوس PS/2 (i8042 + IRQ12 + فك حزم 3 بايت) + أمر `mouse` + `mouse_ok`.
 - ⏭️ التالي: تحويل المؤقت/المقاطعات إلى LAPIC timer + IOAPIC، أو KPTI، أو signal handlers، أو TLS.
 - **معيار القبول**: كل اختبارات `test-*` خضراء + اختبارات جديدة لـ threads/ELF PIE/OOM.
 
