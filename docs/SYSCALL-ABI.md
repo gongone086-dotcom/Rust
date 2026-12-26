@@ -1,4 +1,4 @@
-# RustOS Syscall ABI (v2.36.0)
+# RustOS Syscall ABI (v2.40.0)
 
 ## Calling convention
 Two entry points share the same dispatcher (`src/syscall.rs`):
@@ -74,6 +74,8 @@ The kernel shell (PID 0) runs with `CAPS_ALL`. Denied calls are recorded in the 
 | 39 | `SYS_FS_SYMLINK` | target_ptr, target_len, link_ptr (arg4 = link_len) | 0 | `CAP_FS_SYMLINK` |
 | 40 | `SYS_FS_READLINK` | path_ptr, path_len, out_ptr (arg4 = out_len) | bytes written | `CAP_FS_READLINK` |
 | 41 | `SYS_LOGIN` | name_ptr, name_len, pass_ptr (arg4 = pass_len) | uid (or `-4` on failure) | `CAP_LOGIN` |
+| 42 | `SYS_SPAWN` | name_ptr, name_len, flags | child PID | `CAP_SPAWN` |
+| 43 | `SYS_DETACH` | tid (0 = self), –, – | 0 | `CAP_DETACH` |
 
 ### Semantics
 - **Pointer validation:** every user buffer is validated page-by-page (`PRESENT|USER_ACCESSIBLE`,
@@ -160,6 +162,16 @@ The kernel shell (PID 0) runs with `CAPS_ALL`. Denied calls are recorded in the 
   constant time. On success the calling process's UID/GID are switched to the account and
   the UID is returned; failures return `-4 (PermissionDenied)` and are recorded in the audit
   log. The shell provides `login <name> <password>` and `whoami`.
+- **`SYS_CLONE` (v2.40.0):** `stack_top == 0` asks the kernel to allocate a private 16 KiB
+  user stack with an unmapped guard page inside the caller's address space (per-slot arena
+  at `0x5000_0000 + (slot + 1) * 0x1_0000`); the thread inherits the caller's UID/GID.
+- **`SYS_SPAWN`:** spawns an initrd ELF (`"hello"`, `"fast"`, ...) as a new child process
+  with its own address space, inheriting the caller's capabilities and UID/GID. `flags` bit 0
+  (`SPAWN_DETACHED`) marks the child as a background daemon that cannot be joined and is
+  reaped automatically. Returns the child PID (join with `SYS_WAITPID` when not detached).
+- **`SYS_DETACH`:** detaches a thread (`tid`, or 0 for the calling thread); the owner, a
+  thread of the same address space, or root may detach. A detached thread can no longer be
+  joined (`SYS_WAITPID` returns `IoError`) and is reaped automatically when it exits.
 - **PIE/ELF:** `ET_EXEC` loads at link addresses; `ET_DYN` loads at a randomized page-aligned
   base in `0x4110_0000..0x41C0_0000` (ChaCha20 DRBG). Entry must be inside a file-backed
   executable `PT_LOAD`; overlapping segments sharing a page are merged with strict W^X.

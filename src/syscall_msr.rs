@@ -27,9 +27,11 @@ global_asm!(
     // is preserved across the call, so all of them are saved on the kernel stack.
     "mov [rip + SAVED_USER_RSP], rsp",
     "mov rsp, [rip + CURRENT_KERNEL_RSP]",
+    // Saved user RSP is pushed FIRST so it sits deepest and is restored last with `pop rsp`
+    // (no user register may be clobbered by the exit path, v2.40.0).
+    "push qword ptr [rip + SAVED_USER_RSP]",
     "push r11",
     "push rcx",
-    "push qword ptr [rip + SAVED_USER_RSP]",
     "push rbx",
     "push rbp",
     "push r12",
@@ -83,8 +85,6 @@ global_asm!(
     "pop r12",
     "pop rbp",
     "pop rbx",
-    "pop r9",
-    "mov r9, [rip + RET_RSP]",
     "pop rcx",
     "mov rcx, [rip + RET_RIP]",
     "pop r11",
@@ -109,7 +109,8 @@ global_asm!(
     "mov cr3, rax",
     "4:",
     "pop rax",
-    "mov rsp, r9",
+    // Restore the user RSP directly from the deepest kernel-stack slot (keeps r9 intact).
+    "pop rsp",
     "sysretq",
     // Fallback safe path if user supplied non-canonical RCX: terminate via kernel trap.
     "2:",

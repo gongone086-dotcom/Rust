@@ -33,9 +33,9 @@ pub const NX_DATA_PAGE: u64 = 0x4444_0001_0000;
 /// Kernel stack arena with unmapped guard pages between slots.
 /// Each slot occupies 32 KiB: [guard 4KiB | mapped stack 16KiB | guard 12KiB].
 pub const KERNEL_STACK_ARENA_BASE: u64 = 0x4444_8000_0000;
-pub const KERNEL_STACK_SLOT_STRIDE: u64 = 0x8000;
+pub const KERNEL_STACK_SLOT_STRIDE: u64 = 0x1_0000; // 64 KiB slot: 4 KiB guard + 32 KiB stack
 pub const KERNEL_STACK_GUARD_SIZE: u64 = 0x1000;
-pub const KERNEL_STACK_MAPPED_PAGES: usize = 4; // 16 KiB per process kernel stack
+pub const KERNEL_STACK_MAPPED_PAGES: usize = 8; // 32 KiB per process kernel stack (v2.40.0: SYS_SPAWN → ELF loader needs >16 KiB)
 pub const KERNEL_STACK_SIZE: u64 = (KERNEL_STACK_MAPPED_PAGES as u64) * PAGE_SIZE;
 
 /// Legacy kernel-PML4 user demo pages (used for self-test policy verification).
@@ -55,6 +55,15 @@ pub const USER_PIE_BASE: u64 = 0x0000_4110_0000;
 pub const USER_PIE_LIMIT: u64 = 0x0000_41C0_0000;
 pub const USER_PROC_STACK_TOP_BASE: u64 = 0x0000_41FF_0000;
 pub const USER_PROC_STACK_PAGES: usize = 4; // 16 KiB user stack per process
+/// Region for kernel-allocated thread stacks (v2.40.0): one 64 KiB slot per process-table
+/// slot; the 16 KiB stack sits at the top of the slot with an unmapped guard page below.
+pub const USER_THREAD_STACK_BASE: u64 = 0x0000_5000_0000;
+pub const USER_THREAD_STACK_STRIDE: u64 = 0x0001_0000;
+
+/// Top of the kernel-managed thread stack belonging to process-table `slot`.
+pub fn thread_stack_top(slot: usize) -> u64 {
+    USER_THREAD_STACK_BASE + ((slot as u64) + 1) * USER_THREAD_STACK_STRIDE
+}
 
 /// PML4/PDPT indices of the kernel image, heap, stack arena and MMIO arenas (all under
 /// 0x4444_0000_0000). Used to build the restricted Ring 3 page tables (KPTI-lite).

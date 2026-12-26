@@ -1,6 +1,14 @@
-# RustOS Secure Kernel (x86_64) — v2.39.0
+# RustOS Secure Kernel (x86_64) — v2.40.0
 
 نواة `no_std` مكتوبة بلغة Rust لمعمارية `x86_64`، تم التحقق من بنائها دون تحذيرات (`RUSTFLAGS="-D warnings"`) وتشغيلها فعليًا على QEMU وGitHub Actions مع 6 حزم اختبار سريعة عبر `isa-debug-exit`.
+
+## جديد `v2.40.0` — إنشاء عمليات من user-space + daemons + Threads detach + مكدسات Threads من النواة
+
+1. **`SYS_SPAWN (42)`** (`CAP_SPAWN`): ينشئ عملية ابن من برنامج initrd (مساحة عنوان مستقلة، ترث صلاحيات وUID/GID الأب)؛ العلم `SPAWN_DETACHED` يجعلها daemon خلفي يُعاد تدويره تلقائيًا.
+2. **`SYS_DETACH (43)`** (`CAP_DETACH`): يفصل Thread (أو النفس) فلا يمكن ضمه بـ`SYS_WAITPID` ويُعاد تدويره تلقائيًا عند الخروج.
+3. **مكدس Thread من النواة**: `SYS_CLONE(entry, 0)` يخصص مكدس مستخدم 16 KiB (4 صفحات + صفحة guard) في منطقة مخصصة (`0x5000_0000`، خطوة 64 KiB) داخل مساحة العنوان المشتركة.
+4. **إصلاحان مهمان**: مسار `SYSCALL/SYSRET` كان يستخدم `r9` كمساحة مؤقتة لعنوان مكدس المستخدم فيُتلف `r9` بعد كل syscall — الآن يُستعاد RSP بـ`pop rsp` من أعمق خانة في مكدس النواة؛ ومكدسات النواة رُفعت من 16 KiB إلى 32 KiB لأن `SYS_SPAWN` → `load_elf64_at` كان يطفح فوق صفحة الـguard (double fault).
+5. **تطبيق Ring 3 جديد `spawn_app.elf`**: spawn + wait (`SPAWN_WAIT_OK`)، daemon (`SPAWN_DAEMON_OK`)، Thread بمكدس من النواة + join (`KSTACK_JOIN_OK`)، detach + رفض waitpid (`DETACH_OK`) → `test-ring3`: `spawned=22 total_reaped=31`.
 
 ## جديد `v2.39.0` — SMP: IPIs + TLB Shootdown + مقاطعات لكل CPU
 

@@ -42,6 +42,8 @@ pub const SYS_FS_CHMOD: u64 = 38;
 pub const SYS_FS_SYMLINK: u64 = 39;
 pub const SYS_FS_READLINK: u64 = 40;
 pub const SYS_LOGIN: u64 = 41;
+pub const SYS_SPAWN: u64 = 42;
+pub const SYS_DETACH: u64 = 43;
 
 pub const MAX_WRITE_LEN: usize = 256;
 pub const MAX_READ_LEN: usize = 256;
@@ -143,6 +145,8 @@ pub fn dispatch(
             | SYS_FS_SYMLINK
             | SYS_FS_READLINK
             | SYS_LOGIN
+            | SYS_SPAWN
+            | SYS_DETACH
     ) {
         security_log::record(
             security_log::Severity::Warning,
@@ -718,6 +722,60 @@ pub fn dispatch(
                 }
             }
         }
+        SYS_SPAWN => {
+            // SYS_SPAWN(name_ptr, name_len, flags): spawn an initrd ELF as a child process
+            // that inherits the caller's capabilities and UID/GID. flags bit 0 = detached
+            // daemon (no waitpid needed; reaped automatically). Returns the child PID.
+            let name_len = arg2 as usize;
+            if name_len == 0 || name_len > 32 {
+                return Err(SyscallError::InvalidLength);
+            }
+            let mut kbuf = [0u8; 32];
+            if memory::copy_from_user(arg1, &mut kbuf[..name_len]).is_err() {
+                return Err(SyscallError::InvalidAddress);
+            }
+            let Ok(name) = core::str::from_utf8(&kbuf[..name_len]) else {
+                return Err(SyscallError::InvalidAddress);
+            };
+            let Some((fname, bytes)) = crate::initrd::lookup(name) else {
+                return Err(SyscallError::InvalidLength);
+            };
+            let caps = process::current_caps();
+            let uid = process::current_uid();
+            let gid = process::current_gid();
+            let detached = (arg3 & 1) != 0;
+            match process::spawn_user_elf_owned(fname, bytes, caps, true, uid, gid) {
+                Ok((pid, _entry, _rsp)) => {
+                    if detached {
+                        let _ = process::detach(pid);
+                    }
+                    let parent = process::current_pid().map(|p| p.0).unwrap_or(0);
+                    serial::_print_panic(format_args!(
+                        "[SPAWN] parent={} spawned '{}' pid={} detached={}\n",
+                        parent, name, pid.0, detached
+                    ));
+                    Ok(pid.0 as u64)
+                }
+                Err(_) => Err(SyscallError::OutOfMemory),
+            }
+        }
+        SYS_DETACH => {
+            // SYS_DETACH(tid): detach a thread (tid 0 = self) so it cannot be joined and is
+            // reaped automatically when it exits.
+            let tid = arg1 as u32;
+            let target = if tid == 0 {
+                process::current_pid().map(|p| p.0).unwrap_or(0)
+            } else {
+                tid
+            };
+            if target == 0 {
+                return Err(SyscallError::InvalidLength);
+            }
+            match process::detach(process::ProcessId(target)) {
+                Ok(()) => Ok(0),
+                Err(_) => Err(SyscallError::PermissionDenied),
+            }
+        }
         SYS_WAITPID => {
             let pid = arg1 as u32;
             if pid == 0 {
@@ -749,14 +807,14 @@ pub fn dispatch(
         }
         SYS_CLONE => {
             // SYS_CLONE(entry, stack_top): create a Ring 3 thread sharing this address space.
+            // stack_top == 0 lets the kernel allocate a 16 KiB thread stack with guard page.
             let entry = arg1;
             let stack_top = arg2;
-            if entry < memory::USER_SPACE_START
-                || entry >= memory::USER_SPACE_END
-                || stack_top <= memory::USER_SPACE_START
-                || stack_top > memory::USER_SPACE_END
-                || (stack_top & 0xF) != 0
-            {
+            let bad_stack = stack_top != 0
+                && (stack_top <= memory::USER_SPACE_START
+                    || stack_top > memory::USER_SPACE_END
+                    || (stack_top & 0xF) != 0);
+            if entry < memory::USER_SPACE_START || entry >= memory::USER_SPACE_END || bad_stack {
                 return Err(SyscallError::InvalidAddress);
             }
             // The entry page must be mapped in the caller's address space.

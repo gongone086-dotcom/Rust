@@ -60,6 +60,12 @@ pub const SYS_FS_CHMOD: u64 = 38;
 pub const SYS_FS_SYMLINK: u64 = 39;
 pub const SYS_FS_READLINK: u64 = 40;
 pub const SYS_LOGIN: u64 = 41;
+pub const SYS_SPAWN: u64 = 42;
+pub const SYS_DETACH: u64 = 43;
+
+// ---- Spawn flags (v2.40.0) ----
+/// Detached daemon: parent does not need to `waitpid`; the child is reaped automatically.
+pub const SPAWN_DETACHED: u64 = 1;
 
 // ---- File open flags (v2.32.0) ----
 pub const O_RDONLY: u64 = 0;
@@ -638,6 +644,33 @@ pub fn login(name: &str, password: &str) -> Result<u32, i64> {
         )
     }) {
         Ok(uid) => Ok(uid as u32),
+        Err(e) => Err(e),
+    }
+}
+
+// ---- Process creation, detached threads and kernel-allocated stacks (v2.40.0) ----
+
+/// Spawns an initrd ELF (`"hello"`, `"fast"`, ...) as a child process that inherits the
+/// caller's capabilities and UID/GID. `flags` bit 0 (`SPAWN_DETACHED`) makes the child a
+/// background daemon that cannot be joined. Returns the child PID.
+pub fn spawn(name: &str, flags: u64) -> Result<u64, i64> {
+    let nb = name.as_bytes();
+    if nb.is_empty() || nb.len() > 32 {
+        return Err(ERR_INVALID_LENGTH);
+    }
+    match result(unsafe {
+        syscall3(SYS_SPAWN, nb.as_ptr() as u64, nb.len() as u64, flags)
+    }) {
+        Ok(pid) => Ok(pid),
+        Err(e) => Err(e),
+    }
+}
+
+/// Detaches a thread (`tid`, or 0 for the calling thread): it cannot be joined with
+/// [`waitpid`] and is reaped automatically when it exits.
+pub fn detach(tid: u64) -> Result<(), i64> {
+    match result(unsafe { syscall1(SYS_DETACH, tid) }) {
+        Ok(_) => Ok(()),
         Err(e) => Err(e),
     }
 }

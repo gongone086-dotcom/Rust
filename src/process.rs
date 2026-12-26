@@ -53,6 +53,8 @@ pub const CAP_FS_CHMOD: u64 = 1 << 38;
 pub const CAP_FS_SYMLINK: u64 = 1 << 39;
 pub const CAP_FS_READLINK: u64 = 1 << 40;
 pub const CAP_LOGIN: u64 = 1 << 41;
+pub const CAP_SPAWN: u64 = 1 << 42;
+pub const CAP_DETACH: u64 = 1 << 43;
 
 pub const CAPS_ALL: u64 = u64::MAX;
 pub const CAPS_STANDARD_USER: u64 = CAP_WRITE
@@ -95,7 +97,9 @@ pub const CAPS_STANDARD_USER: u64 = CAP_WRITE
     | CAP_FS_CHMOD
     | CAP_FS_SYMLINK
     | CAP_FS_READLINK
-    | CAP_LOGIN;
+    | CAP_LOGIN
+    | CAP_SPAWN
+    | CAP_DETACH;
 /// Restricted sandbox profile (deliberately denies mmap/brk/ipc/read).
 pub const CAPS_SANDBOX_USER: u64 = CAP_WRITE | CAP_GETPID | CAP_EXIT;
 
@@ -165,6 +169,8 @@ pub struct ProcessControlBlock {
     /// Process credentials (v2.35.0): 0 = root, 1000+ = regular users.
     pub uid: u32,
     pub gid: u32,
+    /// Detached thread/daemon (v2.40.0): cannot be joined and is reaped automatically.
+    pub detached: bool,
 }
 
 pub struct Scheduler {
@@ -254,6 +260,7 @@ impl Scheduler {
             sig_mask: 0,
             uid: 0,
             gid: 0,
+            detached: false,
         });
 
         Ok(pid)
@@ -265,6 +272,20 @@ impl Scheduler {
         elf_bytes: &[u8],
         caps: u64,
         use_aslr: bool,
+    ) -> Result<(ProcessId, u64, u64), &'static str> {
+        self.spawn_user_elf_ex(name, elf_bytes, caps, use_aslr, 0, 0)
+    }
+
+    /// Spawns a Ring 3 ELF with explicit credentials (used by `SYS_SPAWN`, which makes the
+    /// child inherit its parent's UID/GID).
+    pub fn spawn_user_elf_ex(
+        &mut self,
+        name: &'static str,
+        elf_bytes: &[u8],
+        caps: u64,
+        use_aslr: bool,
+        uid: u32,
+        gid: u32,
     ) -> Result<(ProcessId, u64, u64), &'static str> {
         let slot = self.find_free_slot().ok_or("process table full")?;
         let pid = ProcessId(self.next_pid);
@@ -355,8 +376,9 @@ impl Scheduler {
             fs_base: 0,
             sig_handlers: [0u64; 32],
             sig_mask: 0,
-            uid: 0,
-            gid: 0,
+            uid,
+            gid,
+            detached: false,
         });
 
         Ok((pid, loaded.entry_point, user_rsp))
@@ -367,14 +389,14 @@ impl Scheduler {
     /// and shares the owner's `CR3`, memory, capabilities and open IPC access.
     pub fn spawn_thread(&mut self, entry: u64, stack_top: u64) -> Result<ProcessId, &'static str> {
         let cur = self.current_index.ok_or("no current process")?;
-        let (owner_slot, cr3_phys, caps, user_cr3_phys) = {
+        let (owner_slot, cr3_phys, caps, user_cr3_phys, uid, gid) = {
             let pcb = self.processes[cur].as_ref().ok_or("missing current PCB")?;
             let owner = if pcb.address_space.is_some() {
                 cur
             } else {
                 pcb.owner_slot
             };
-            (owner, pcb.cr3_phys, pcb.caps, pcb.user_cr3_phys)
+            (owner, pcb.cr3_phys, pcb.caps, pcb.user_cr3_phys, pcb.uid, pcb.gid)
         };
         {
             let owner = self.processes[owner_slot].as_ref().ok_or("missing owner PCB")?;
@@ -386,6 +408,22 @@ impl Scheduler {
         let pid = ProcessId(self.next_pid);
         self.next_pid = self.next_pid.wrapping_add(1);
         let kstack_top = memory::map_kernel_stack(slot)?;
+
+        // stack_top == 0: the kernel allocates a fresh 16 KiB user stack (with guard page)
+        // for this thread in the shared address space (v2.40.0).
+        let stack_top = if stack_top == 0 {
+            let owner = self.processes[owner_slot].as_mut().ok_or("missing owner PCB")?;
+            let space = owner.address_space.as_mut().ok_or("owner has no user address space")?;
+            match memory::map_user_stack_in_space(space, memory::thread_stack_top(slot)) {
+                Ok(rsp) => rsp,
+                Err(e) => {
+                    let _ = memory::unmap_kernel_stack(slot);
+                    return Err(e);
+                }
+            }
+        } else {
+            stack_top
+        };
 
         let sel = gdt::selectors();
         let mut ctx = CpuContext::empty();
@@ -424,10 +462,55 @@ impl Scheduler {
             fs_base: 0,
             sig_handlers: [0u64; 32],
             sig_mask: 0,
-            uid: 0,
-            gid: 0,
+            uid,
+            gid,
+            detached: false,
         });
         Ok(pid)
+    }
+
+    /// Marks `pid` as detached (cannot be joined with `SYS_WAITPID`; reaped automatically).
+    /// The address-space owner, a thread in the same address space, or the kernel may detach.
+    pub fn detach(&mut self, pid: ProcessId) -> Result<(), &'static str> {
+        let cur = self.current_index.ok_or("no current process")?;
+        let (cur_owner, cur_caps) = {
+            let p = self.processes[cur].as_ref().ok_or("no current process")?;
+            let owner = if p.address_space.is_some() {
+                cur
+            } else {
+                p.owner_slot
+            };
+            (owner, p.caps)
+        };
+        for entry in self.processes.iter_mut() {
+            if let Some(pcb) = entry {
+                if pcb.pid == pid {
+                    if pcb.detached {
+                        return Ok(());
+                    }
+                    if cur_caps != CAPS_ALL && pcb.owner_slot != cur_owner {
+                        return Err("not owner of thread");
+                    }
+                    pcb.detached = true;
+                    return Ok(());
+                }
+            }
+        }
+        Err("process not found")
+    }
+
+    pub fn is_detached(&self, pid: ProcessId) -> bool {
+        self.processes
+            .iter()
+            .flatten()
+            .any(|p| p.pid == pid && p.detached)
+    }
+
+    pub fn current_caps(&self) -> u64 {
+        self.current_index
+            .and_then(|idx| self.processes[idx].as_ref())
+            .map(|p| p.caps)
+            .unwrap_or(0)
     }
 
     /// Blocks the current thread on futex word at `addr` (state -> Blocked) and registers
@@ -1020,6 +1103,34 @@ pub fn spawn_thread(entry: u64, stack_top: u64) -> Result<ProcessId, &'static st
     interrupts::without_interrupts(|| SCHEDULER.lock().spawn_thread(entry, stack_top))
 }
 
+/// Spawns a Ring 3 ELF with explicit credentials (used by `SYS_SPAWN`).
+pub fn spawn_user_elf_owned(
+    name: &'static str,
+    elf_bytes: &[u8],
+    caps: u64,
+    use_aslr: bool,
+    uid: u32,
+    gid: u32,
+) -> Result<(ProcessId, u64, u64), &'static str> {
+    interrupts::without_interrupts(|| {
+        SCHEDULER
+            .lock()
+            .spawn_user_elf_ex(name, elf_bytes, caps, use_aslr, uid, gid)
+    })
+}
+
+pub fn detach(pid: ProcessId) -> Result<(), &'static str> {
+    interrupts::without_interrupts(|| SCHEDULER.lock().detach(pid))
+}
+
+pub fn is_detached(pid: ProcessId) -> bool {
+    interrupts::without_interrupts(|| SCHEDULER.lock().is_detached(pid))
+}
+
+pub fn current_caps() -> u64 {
+    interrupts::without_interrupts(|| SCHEDULER.lock().current_caps())
+}
+
 pub fn set_current_fs_base(base: u64) -> bool {
     interrupts::without_interrupts(|| SCHEDULER.lock().set_current_fs_base(base))
 }
@@ -1035,6 +1146,9 @@ pub fn futex_wake(addr: u64, count: u32) -> usize {
 /// Waits until process/thread `pid` terminates and returns its exit code (yields while the
 /// target is still alive). Used by `SYS_WAITPID` for thread join.
 pub fn wait_pid(pid: ProcessId) -> Result<i64, &'static str> {
+    if is_detached(pid) {
+        return Err("detached thread cannot be joined");
+    }
     loop {
         let status = interrupts::without_interrupts(|| SCHEDULER.lock().process_exit_status(pid));
         match status {
@@ -1270,4 +1384,25 @@ pub fn self_test_spawn_cleanup() -> bool {
         && stats().0 == baseline_procs;
 
     failures_clean && grew && reclaimed
+}
+
+/// Self-test for detached processes (v2.40.0): a detached process rejects `wait_pid`, is
+/// reaped without being joined, and returns all of its frames.
+pub fn self_test_detach() -> bool {
+    let baseline_frames = memory::frame_stats().allocated_live;
+    let baseline_procs = stats().0;
+    let Some((fname, bytes)) = crate::initrd::lookup("hello") else {
+        return false;
+    };
+    let Ok((pid, _entry, _rsp)) = spawn_user_elf(fname, bytes, CAPS_STANDARD_USER, false) else {
+        return false;
+    };
+    let detached_ok = detach(pid).is_ok() && is_detached(pid);
+    let wait_rejected = wait_pid(pid).is_err();
+    let _ = terminate(pid, 0);
+    let (reaped, _) = reap_terminated();
+    let reclaimed = reaped == 1
+        && memory::frame_stats().allocated_live == baseline_frames
+        && stats().0 == baseline_procs;
+    detached_ok && wait_rejected && reclaimed
 }

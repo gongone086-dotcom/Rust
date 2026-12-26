@@ -63,7 +63,7 @@ jobs:
             > ci-artifacts/serial-boot.log 2>&1 || status=$?
           cat ci-artifacts/serial-boot.log
           test "$status" -eq 33
-          grep -Fq "[RustOS v2.39.0] Boot OK" ci-artifacts/serial-boot.log
+          grep -Fq "[RustOS v2.40.0] Boot OK" ci-artifacts/serial-boot.log
           grep -Fq "mem_ok=true" ci-artifacts/serial-boot.log
           grep -Fq "heap_ok=true" ci-artifacts/serial-boot.log
           grep -Fq "ramfs_ok=true" ci-artifacts/serial-boot.log
@@ -92,6 +92,7 @@ jobs:
           grep -Fq "users_ok=true" ci-artifacts/serial-boot.log
           grep -Fq "blk_ok=true" ci-artifacts/serial-boot.log
           grep -Fq "smp_ok=true" ci-artifacts/serial-boot.log
+          grep -Fq "spawn_ok=true" ci-artifacts/serial-boot.log
           grep -Fq "[SMP] cpus=2 online=2" ci-artifacts/serial-boot.log
           grep -Fq "ipi_acks=1 shootdown_acks=1" ci-artifacts/serial-boot.log
           grep -Fq "[NET] present=true" ci-artifacts/serial-boot.log
@@ -127,7 +128,7 @@ jobs:
             > ci-artifacts/serial-q35.log 2>&1 || status=$?
           cat ci-artifacts/serial-q35.log
           test "$status" -eq 33
-          grep -Fq "[RustOS v2.39.0] Boot OK" ci-artifacts/serial-q35.log
+          grep -Fq "[RustOS v2.40.0] Boot OK" ci-artifacts/serial-q35.log
           grep -Fq "ecam=true" ci-artifacts/serial-q35.log
           grep -Fq "[APIC] mode=true timer_hz=100" ci-artifacts/serial-q35.log
           grep -Fq "[NET] present=true" ci-artifacts/serial-q35.log
@@ -215,7 +216,12 @@ jobs:
           grep -Fq "LOGIN_USER_OK" ci-artifacts/serial-ring3.log
           grep -Fq "LOGIN_ROOT_OK" ci-artifacts/serial-ring3.log
           grep -Fq "LOGIN_UNKNOWN_OK" ci-artifacts/serial-ring3.log
-          grep -Fq "total_reaped=25" ci-artifacts/serial-ring3.log
+          grep -Fq "SPAWNAPP_START" ci-artifacts/serial-ring3.log
+          grep -Fq "SPAWN_WAIT_OK" ci-artifacts/serial-ring3.log
+          grep -Fq "SPAWN_DAEMON_OK" ci-artifacts/serial-ring3.log
+          grep -Fq "KSTACK_JOIN_OK" ci-artifacts/serial-ring3.log
+          grep -Fq "DETACH_OK" ci-artifacts/serial-ring3.log
+          grep -Fq "total_reaped=31" ci-artifacts/serial-ring3.log
 
       - name: Build & run read-only page fault test (isa-debug-exit)
         shell: bash
