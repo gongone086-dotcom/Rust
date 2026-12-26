@@ -1,6 +1,14 @@
-# RustOS Secure Kernel (x86_64) — v2.25.0
+# RustOS Secure Kernel (x86_64) — v2.26.0
 
 نواة `no_std` مكتوبة بلغة Rust لمعمارية `x86_64`، تم التحقق من بنائها دون تحذيرات (`RUSTFLAGS="-D warnings"`) وتشغيلها فعليًا على QEMU وGitHub Actions مع 6 حزم اختبار سريعة عبر `isa-debug-exit`.
+
+## جديد `v2.26.0` — وضع APIC: مؤقت LAPIC + توجيه IOAPIC
+
+1. **مؤقت LAPIC**: `ioapic::enable_apic_mode(timer_hz)` يفعّل Local APIC (تمكين برمجي + متجه spurious 0xFF، TPR=0)، ويخفي كل مصادر LVT، ثم يعاير المؤقت (قسمة على 16) مقابل HPET لمدة ~10ms ويبرمجه دوريًا على المتجه 32 بتردد 100Hz.
+2. **توجيه IOAPIC**: تُخفى كل مدخلات إعادة التوجيه أولًا، ثم تُوجَّه IRQ1 (كيبورد، متجه 33) وIRQ4 (COM1، متجه 36) وIRQ12 (ماوس PS/2، متجه 44) إلى Local APIC الخاص بهذا المعالج (Fixed delivery، Physical destination، Active-High، Edge). ويُخفى 8259 PIC بالكامل بعد التبديل.
+3. **EOI**: معالجات المقاطعات تُرسل EOI إلى Local APIC (سجل 0xB0) في وضع APIC، وإلى PIC في الوضع القديم؛ مع معالج IDT مخصص لمتجه spurious 0xFF (بدون EOI).
+4. **رجوع آمن**: إذا لم يتوفر APIC أو HPET للمعايرة ترجع الدالة `false` وتبقى النواة على PIC/PIT.
+5. **المراقبة والاختبار**: `ioapic::status()` + أمر `ioapic` يعرضان `mode/timer_hz/ticks_per_ms/timer_vector/routed`؛ `self_test` يتحقق من تمكين LAPIC، دورية المؤقت، تقدّم عدّاد المؤقت، وقراءة مدخلات IRQ1/4/12 غير مخفية بالمتجه والوجهة الصحيحين؛ وسطر `[APIC] mode=true timer_hz=100 ticks_per_ms=... timer_vector=32 routed=0x1012 eoi=lapic` في `test-boot` مع `apic_ok=true`.
 
 ## جديد `v2.25.0` — TLS لكل Thread (`SYS_SET_TLS` + IA32_FS_BASE)
 

@@ -99,7 +99,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     vga_buffer::clear_screen();
     vga_buffer::set_color(vga_buffer::Color::LightCyan, vga_buffer::Color::Black);
     println!("========================================");
-    println!("     Welcome to RustOS Kernel v2.25.0    ");
+    println!("     Welcome to RustOS Kernel v2.26.0    ");
     println!("========================================");
     println!();
 
@@ -115,7 +115,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         security_log::Severity::Info,
         security_log::EventKind::Boot,
         5,
-        "Kernel v2.25.0 boot started",
+        "Kernel v2.26.0 boot started",
     );
 
     let phys_mem_offset = VirtAddr::new(boot_info.physical_memory_offset);
@@ -157,6 +157,10 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     // Map and initialize HPET (high-resolution clock) and I/O APIC + Local APIC info.
     let hpet_init_ok = hpet::init();
     let ioapic_init_ok = ioapic::init();
+    // v2.26.0: move IRQ delivery from the 8259 PIC to APIC mode — enable the Local APIC,
+    // calibrate/start its periodic timer at 100 Hz against the HPET, and route the keyboard,
+    // COM1 and PS/2 mouse IRQs through the I/O APIC (falls back to the PIC if unsupported).
+    let apic_timer_ok = hpet_init_ok && ioapic_init_ok && ioapic::enable_apic_mode(100);
 
     // Initialize the AHCI (SATA) controller if present (no-op on platforms without AHCI),
     // then mount a read-only FAT32 volume from the first AHCI drive that contains one.
@@ -209,6 +213,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     // v2.14.0 additions: HPET monotonic clock and IOAPIC/LAPIC readback.
     let hpet_ok = hpet_init_ok && hpet::self_test();
     let ioapic_ok = ioapic_init_ok && ioapic::self_test();
+    let apic_ok = apic_timer_ok && ioapic_ok;
     // v2.15.0 additions: partition tables (MBR/GPT) and ext2 volume.
     let ext2_ok = ext2_init_ok && ext2::self_test();
     // v2.17.0 addition: ACPI power management (FADT PM1a_CNT / reset register).
@@ -234,7 +239,8 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         && ext2_ok
         && power_ok
         && cache_ok
-        && mouse_ok;
+        && mouse_ok
+        && apic_ok;
 
     match mem_report {
         Ok(r) if r.all_verified() => {
@@ -384,7 +390,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     );
 
     serial_println!(
-        "[RustOS v2.25.0] Boot OK | mem_ok={} | heap_ok={} | ramfs_ok={} | kguard_ok={} | elf_wx_ok={} | ipc_ok={} | sc_ok={} | noncanon={} | ctx_ok={} | hash_ok={} | sha256_ok={} | hmac_ok={} | msr_ok={} | hardening_ok={} | pci_ok={} | acpi_ok={} | ahci_ok={} | fat_ok={} | vfs_ok={} | hpet_ok={} | ioapic_ok={} | ext2_ok={} | power_ok={} | cache_ok={} | mouse_ok={} | smep={} | smap={} | umip={} | rdrand={}",
+        "[RustOS v2.26.0] Boot OK | mem_ok={} | heap_ok={} | ramfs_ok={} | kguard_ok={} | elf_wx_ok={} | ipc_ok={} | sc_ok={} | noncanon={} | ctx_ok={} | hash_ok={} | sha256_ok={} | hmac_ok={} | msr_ok={} | hardening_ok={} | pci_ok={} | acpi_ok={} | ahci_ok={} | fat_ok={} | vfs_ok={} | hpet_ok={} | ioapic_ok={} | apic_ok={} | ext2_ok={} | power_ok={} | cache_ok={} | mouse_ok={} | smep={} | smap={} | umip={} | rdrand={}",
         mem_all_ok,
         heap_ok,
         ramfs_ok,
@@ -406,6 +412,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         vfs_ok,
         hpet_ok,
         ioapic_ok,
+        apic_ok,
         ext2_ok,
         power_ok,
         cache_ok,
@@ -610,6 +617,15 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
                 info.lapic_max_lvt
             );
         }
+        let (apic_mode, apic_hz, apic_tpm, apic_routed, apic_vec) = ioapic::status();
+        serial_println!(
+            "[APIC] mode={} timer_hz={} ticks_per_ms={} timer_vector={} routed=0x{:x} eoi=lapic",
+            apic_mode,
+            apic_hz,
+            apic_tpm,
+            apic_vec,
+            apic_routed
+        );
         if let Some(info) = acpi::info() {
             serial_println!(
                 "[POWER] pm1a_cnt=0x{:x} pm1b_cnt=0x{:x} reset_reg={} addr=0x{:x} value=0x{:02x}",
@@ -655,6 +671,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
             && hmac_ok
             && syscall_msr_ok
             && hardening_ok
+            && apic_ok
             && woke;
         security_log::dump_to_serial_safe();
         qemu::exit_qemu(if all_ok {

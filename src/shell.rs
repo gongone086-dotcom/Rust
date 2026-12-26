@@ -108,7 +108,7 @@ fn cmd_help() {
     out_line("  rm <path>         - Remove writable file (RamFS)");
     out_line("  mounts            - Show VFS mount points (/ram, /fat)");
     out_line("  hpet              - Show HPET clock info and uptime (ns/ms)");
-    out_line("  ioapic            - Show I/O APIC and Local APIC info");
+    out_line("  ioapic            - Show I/O APIC, Local APIC and APIC-mode timer/routing info");
     out_line("  power             - Show ACPI power management (PM1a_CNT / reset register)");
     out_line("  shutdown          - Power off via ACPI S5");
     out_line("  cache             - Show block cache statistics (hits/misses/entries)");
@@ -895,6 +895,19 @@ fn cmd_ioapic() {
                 i.lapic_id,
                 i.lapic_version,
                 i.lapic_max_lvt
+            );
+            let (mode, hz, tpm, routed, vec) = ioapic::status();
+            println!(
+                "APIC: mode={} timer_hz={} ticks_per_ms={} timer_vector={} routed=0x{:x} (IRQ1 keyboard, IRQ4 COM1, IRQ12 mouse)",
+                mode, hz, tpm, vec, routed
+            );
+            serial_println!(
+                "APIC: mode={} timer_hz={} ticks_per_ms={} timer_vector={} routed=0x{:x}",
+                mode,
+                hz,
+                tpm,
+                vec,
+                routed
             );
         }
         None => out_line("IOAPIC/LAPIC: not initialized."),

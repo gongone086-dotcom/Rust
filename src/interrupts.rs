@@ -1,4 +1,4 @@
-use crate::{gdt, hlt_loop, keyboard, process, security_log, serial, user_mode, vga_buffer};
+use crate::{gdt, hlt_loop, ioapic, keyboard, process, security_log, serial, user_mode, vga_buffer};
 use core::arch::global_asm;
 use lazy_static::lazy_static;
 use pic8259::ChainedPics;
@@ -117,6 +117,9 @@ lazy_static! {
         idt[InterruptIndex::Serial1.as_usize()].set_handler_fn(serial1_interrupt_handler);
         idt[InterruptIndex::Mouse.as_usize()].set_handler_fn(mouse_interrupt_handler);
 
+        // Local APIC spurious interrupt vector (no EOI required).
+        idt[usize::from(ioapic::SPURIOUS_VECTOR)].set_handler_fn(spurious_interrupt_handler);
+
         // Legacy Ring 3 syscall gate (int 0x80)
         unsafe {
             idt[usize::from(user_mode::SYSCALL_INT_VECTOR)]
@@ -128,7 +131,8 @@ lazy_static! {
     };
 }
 
-/// Loads IDT, initializes chained 8259 PICs, and enables COM1 RX IRQ4.
+/// Loads IDT, initializes chained 8259 PICs (used until `ioapic::enable_apic_mode()` switches
+/// delivery to the Local APIC + I/O APIC), and enables COM1 RX IRQ4.
 pub fn init() {
     IDT.load();
     unsafe {
@@ -483,13 +487,27 @@ extern "x86-interrupt" fn machine_check_handler(stack_frame: InterruptStackFrame
     hlt_loop();
 }
 
+/// Acknowledges the interrupt at the Local APIC (APIC mode) or the 8259 PIC (legacy mode).
+#[inline]
+fn notify_eoi(index: InterruptIndex) {
+    if ioapic::apic_mode() {
+        ioapic::eoi();
+    } else {
+        unsafe {
+            PICS.lock()
+                .notify_end_of_interrupt(index.as_u8());
+        }
+    }
+}
+
+extern "x86-interrupt" fn spurious_interrupt_handler(_stack_frame: InterruptStackFrame) {
+    // Spurious interrupts must not be acknowledged at the Local APIC.
+}
+
 extern "x86-interrupt" fn timer_interrupt_handler(_stack_frame: InterruptStackFrame) {
     security_log::on_tick();
     // Send EOI before preemptive context switch so future timer IRQs keep firing.
-    unsafe {
-        PICS.lock()
-            .notify_end_of_interrupt(InterruptIndex::Timer.as_u8());
-    }
+    notify_eoi(InterruptIndex::Timer);
     process::preempt_from_timer();
 }
 
@@ -500,24 +518,15 @@ extern "x86-interrupt" fn keyboard_interrupt_handler(_stack_frame: InterruptStac
     let scancode: u8 = unsafe { port.read() };
     keyboard::on_scancode(scancode);
 
-    unsafe {
-        PICS.lock()
-            .notify_end_of_interrupt(InterruptIndex::Keyboard.as_u8());
-    }
+    notify_eoi(InterruptIndex::Keyboard);
 }
 
 extern "x86-interrupt" fn serial1_interrupt_handler(_stack_frame: InterruptStackFrame) {
     serial::on_rx_irq();
-    unsafe {
-        PICS.lock()
-            .notify_end_of_interrupt(InterruptIndex::Serial1.as_u8());
-    }
+    notify_eoi(InterruptIndex::Serial1);
 }
 
 extern "x86-interrupt" fn mouse_interrupt_handler(_stack_frame: InterruptStackFrame) {
     crate::mouse::on_irq();
-    unsafe {
-        PICS.lock()
-            .notify_end_of_interrupt(InterruptIndex::Mouse.as_u8());
-    }
+    notify_eoi(InterruptIndex::Mouse);
 }
