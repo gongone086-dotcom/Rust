@@ -56,6 +56,55 @@ pub const USER_PIE_LIMIT: u64 = 0x0000_41C0_0000;
 pub const USER_PROC_STACK_TOP_BASE: u64 = 0x0000_41FF_0000;
 pub const USER_PROC_STACK_PAGES: usize = 4; // 16 KiB user stack per process
 
+/// PML4/PDPT indices of the kernel image, heap, stack arena and MMIO arenas (all under
+/// 0x4444_0000_0000). Used to build the restricted Ring 3 page tables (KPTI-lite).
+const KERNEL_PML4_INDEX: usize = 0x88;
+const KERNEL_IMAGE_PDPT_INDEX: usize = 0x110;
+const KERNEL_STACKS_PDPT_INDEX: usize = 0x112;
+
+/// CR3 pair for the currently running process: `CURRENT_KERNEL_CR3` is the full kernel
+/// address space (all mappings), `CURRENT_USER_CR3` is the restricted Ring 3 address space
+/// (user pages + kernel image + kernel stacks only; heap/physmap/MMIO unmapped).
+#[no_mangle]
+pub static CURRENT_KERNEL_CR3: AtomicU64 = AtomicU64::new(0);
+#[no_mangle]
+pub static CURRENT_USER_CR3: AtomicU64 = AtomicU64::new(0);
+
+/// Updates the current CR3 pair on every context switch.
+pub fn set_current_cr3_pair(kernel_cr3: u64, user_cr3: u64) {
+    CURRENT_KERNEL_CR3.store(kernel_cr3, Ordering::Release);
+    CURRENT_USER_CR3.store(
+        if user_cr3 != 0 { user_cr3 } else { kernel_cr3 },
+        Ordering::Release,
+    );
+}
+
+/// Loads the full kernel CR3 for the current process (no-op when already active).
+pub fn enter_kernel_cr3() {
+    let target = CURRENT_KERNEL_CR3.load(Ordering::Acquire);
+    if target != 0 && current_cr3_phys().as_u64() != target {
+        unsafe {
+            Cr3::write(
+                PhysFrame::containing_address(PhysAddr::new(target)),
+                Cr3Flags::empty(),
+            );
+        }
+    }
+}
+
+/// Restores the restricted Ring 3 CR3 before returning to user mode.
+pub fn leave_kernel_cr3() {
+    let target = CURRENT_USER_CR3.load(Ordering::Acquire);
+    if target != 0 && current_cr3_phys().as_u64() != target {
+        unsafe {
+            Cr3::write(
+                PhysFrame::containing_address(PhysAddr::new(target)),
+                Cr3Flags::empty(),
+            );
+        }
+    }
+}
+
 /// Central kernel page manager and global physical frame allocator.
 static PAGE_MANAGER: Mutex<Option<OffsetPageTable<'static>>> = Mutex::new(None);
 pub static FRAME_ALLOCATOR: Mutex<Option<BootInfoFrameAllocator>> = Mutex::new(None);
@@ -107,6 +156,8 @@ pub struct MmapRegion {
 #[derive(Debug)]
 pub struct UserAddressSpace {
     pub pml4_phys: PhysAddr,
+    /// Restricted Ring 3 PML4 used while the process runs in user mode (KPTI-lite).
+    pub user_pml4_phys: PhysAddr,
     pdpt_phys: PhysAddr,
     /// All physical frames allocated for user pages and private page tables (freed on drop/reap).
     owned_frames: Vec<PhysFrame<Size4KiB>>,
@@ -154,6 +205,22 @@ impl UserAddressSpace {
         interrupts::without_interrupts(|| {
             let user_pml4 = unsafe {
                 &mut *((phys_offset + self.pml4_phys.as_u64()).as_mut_ptr::<PageTable>())
+            };
+            let mapper = unsafe { OffsetPageTable::new(user_pml4, phys_offset) };
+            mapper.translate_addr(virt)
+        })
+    }
+
+    /// Translates a virtual address using the restricted Ring 3 page tables (KPTI-lite),
+    /// even when this address space is not active.
+    pub fn translate_in_user_space(&self, virt: VirtAddr) -> Option<PhysAddr> {
+        let phys_offset = phys_mem_offset();
+        if phys_offset.as_u64() == 0 {
+            return None;
+        }
+        interrupts::without_interrupts(|| {
+            let user_pml4 = unsafe {
+                &mut *((phys_offset + self.user_pml4_phys.as_u64()).as_mut_ptr::<PageTable>())
             };
             let mapper = unsafe { OffsetPageTable::new(user_pml4, phys_offset) };
             mapper.translate_addr(virt)
@@ -744,9 +811,17 @@ pub fn create_user_address_space() -> Result<UserAddressSpace, &'static str> {
         let pdpt_frame = frame_allocator
             .allocate_frame()
             .ok_or("out of frames for user PDPT")?;
+        let user_pml4_frame = frame_allocator
+            .allocate_frame()
+            .ok_or("out of frames for restricted user PML4")?;
+        let kpdpt_frame = frame_allocator
+            .allocate_frame()
+            .ok_or("out of frames for restricted kernel PDPT")?;
         unsafe {
             zero_frame(pml4_frame, phys_offset);
             zero_frame(pdpt_frame, phys_offset);
+            zero_frame(user_pml4_frame, phys_offset);
+            zero_frame(kpdpt_frame, phys_offset);
         }
 
         let kernel_pml4 = unsafe { &*((phys_offset + k_cr3.as_u64()).as_ptr::<PageTable>()) };
@@ -772,12 +847,53 @@ pub fn create_user_address_space() -> Result<UserAddressSpace, &'static str> {
             PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::USER_ACCESSIBLE,
         );
 
+        // KPTI-lite: build the restricted Ring 3 PML4. It maps only:
+        //   - PML4[0] -> the per-process user PDPT (user pages + low identity mappings),
+        //   - PML4[KERNEL_PML4_INDEX] -> a private PDPT that keeps ONLY the kernel image
+        //     (PDPT 0x110) and the kernel stack arena (PDPT 0x112). The kernel heap (0x111),
+        //     the MMIO/DMA arena (0x113) and every other PML4 entry (physical memory map,
+        //     etc.) are left unmapped while Ring 3 code runs.
+        let user_pml4_entry = user_pml4[0].clone();
+        let kernel_entry_flags = {
+            let mut f = kernel_pml4[KERNEL_PML4_INDEX].flags();
+            f.remove(PageTableFlags::USER_ACCESSIBLE);
+            f
+        };
+        let kernel_pdpt_phys = kernel_pml4[KERNEL_PML4_INDEX].addr();
+        {
+            let k_kernel_pdpt = unsafe {
+                &*((phys_offset + kernel_pdpt_phys.as_u64()).as_ptr::<PageTable>())
+            };
+            let u_kernel_pdpt = unsafe {
+                &mut *((phys_offset + kpdpt_frame.start_address().as_u64())
+                    .as_mut_ptr::<PageTable>())
+            };
+            for i in 0..512 {
+                if i == KERNEL_IMAGE_PDPT_INDEX || i == KERNEL_STACKS_PDPT_INDEX {
+                    u_kernel_pdpt[i] = k_kernel_pdpt[i].clone();
+                } else {
+                    u_kernel_pdpt[i].set_unused();
+                }
+            }
+        }
+        {
+            let u_pml4 = unsafe {
+                &mut *((phys_offset + user_pml4_frame.start_address().as_u64())
+                    .as_mut_ptr::<PageTable>())
+            };
+            u_pml4[0] = user_pml4_entry;
+            u_pml4[KERNEL_PML4_INDEX].set_frame(kpdpt_frame, kernel_entry_flags);
+        }
+
         let mut owned_frames = Vec::new();
         owned_frames.push(pml4_frame);
         owned_frames.push(pdpt_frame);
+        owned_frames.push(user_pml4_frame);
+        owned_frames.push(kpdpt_frame);
 
         Ok(UserAddressSpace {
             pml4_phys: pml4_frame.start_address(),
+            user_pml4_phys: user_pml4_frame.start_address(),
             pdpt_phys: pdpt_frame.start_address(),
             owned_frames,
             mapped_user_pages: Vec::new(),
@@ -1075,6 +1191,30 @@ pub fn map_user_stack_in_space(
     }
     Ok(stack_top - 16)
 }
+
+/// Self-test for the KPTI-lite Ring 3 page tables: the kernel image and kernel stacks stay
+/// mapped (supervisor-only) so entry stubs and interrupt handlers can run, while the kernel
+/// heap, the MMIO/DMA arena and the physical memory map are absent from the user CR3.
+pub fn kpti_self_test() -> bool {
+    let Ok(space) = create_user_address_space() else {
+        return false;
+    };
+    let kernel_fn = kpti_self_test as *const () as u64;
+    let heap = crate::allocator::HEAP_START as u64;
+    let mmio = 0x4444_F000_0000u64;
+    let physmap = phys_mem_offset().as_u64();
+    let stack_page = KERNEL_STACK_ARENA_BASE + KERNEL_STACK_SLOT_STRIDE + KERNEL_STACK_GUARD_SIZE;
+    let user_ok = space.translate_in_user_space(VirtAddr::new(kernel_fn)).is_some()
+        && space.translate_in_user_space(VirtAddr::new(stack_page)).is_some();
+    let hidden_ok = space.translate_in_user_space(VirtAddr::new(heap)).is_none()
+        && space.translate_in_user_space(VirtAddr::new(mmio)).is_none()
+        && (physmap == 0 || space.translate_in_user_space(VirtAddr::new(physmap)).is_none());
+    let kernel_ok = space.translate_in_space(VirtAddr::new(heap)).is_some()
+        && space.translate_in_space(VirtAddr::new(mmio)).is_some();
+    let _ = unsafe { destroy_user_address_space(space) };
+    user_ok && hidden_ok && kernel_ok
+}
+
 
 /// Destroys a user address space and returns all owned frames (data + PT/PD + PDPT + PML4)
 /// to the global `FRAME_ALLOCATOR`. Returns the number of reclaimed physical frames.

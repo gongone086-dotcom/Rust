@@ -1,8 +1,8 @@
 # RustOS — خريطة التطوير (Roadmap)
 
-> الحالة الحالية: **v2.33.0** — نواة x86_64 أحادية النواة (Uniprocessor) بـ Ring 3 multi-process،
+> الحالة الحالية: **v2.34.0** — نواة x86_64 أحادية النواة (Uniprocessor) بـ Ring 3 multi-process،
 > إدارة ذاكرة افتراضية/فيزيائية، جدولة استباقية، IPC، RamFS، ELF64، وسجل تدقيق HMAC-SHA256،
-> مع توسيع ديناميكي للـKernel Heap وOOM handler وCrashRecord، ودعم ELF PIE (ET_DYN + ASLR)، تعداد PCI، واكتشاف جداول ACPI، وBARs/Capabilities لأجهزة PCI، ووصول ECAM عبر MCFG، وأول درايفر تخزين AHCI (قراءة أقراص SATA)، وFAT32 قراءة/كتابة فوقه، وطبقة VFS موحّدة، ومجلدات فرعية وحذف في FAT32، وتشغيل HPET وقراءة IOAPIC/LAPIC، وPartition Manager + Ext2 قراءة/كتابة، وإدارة طاقة ACPI (shutdown/reboot)، ودعم LFN وBlock Cache، وThreads أساسية عبر `SYS_CLONE`، وإنشاء أسماء FAT32 الطويلة، وSignals أساسية، وFutex/Waitpid للـThreads، وماوس PS/2 (IRQ12)، وRust SDK للـRing 3، وTLS لكل Thread، ووضع APIC (مؤقت LAPIC بتردد 100Hz + توجيه IOAPIC للكيبورد/COM1/الماوس)، وSignal handlers في user-space عبر `SYS_SIGACTION`/`SYS_SIGRETURN`/`SYS_SIGPROCMASK`، وبداية الشبكات: درايفر e1000 + Ethernet/ARP/IPv4/ICMP echo + UDP + DHCP client + DNS resolver + Socket API أولية (UDP/DNS/NET_INFO) وتطبيق Ring 3 شبكي، ودرايفر NVMe (طوابير Admin + I/O وقراءة/كتابة كتل)، وVFS file descriptors للمستخدم (open/read/write/close/size)، وTCP مصغّر (اتصال/بيانات/إغلاق عبر loopback + syscalls).
+> مع توسيع ديناميكي للـKernel Heap وOOM handler وCrashRecord، ودعم ELF PIE (ET_DYN + ASLR)، تعداد PCI، واكتشاف جداول ACPI، وBARs/Capabilities لأجهزة PCI، ووصول ECAM عبر MCFG، وأول درايفر تخزين AHCI (قراءة أقراص SATA)، وFAT32 قراءة/كتابة فوقه، وطبقة VFS موحّدة، ومجلدات فرعية وحذف في FAT32، وتشغيل HPET وقراءة IOAPIC/LAPIC، وPartition Manager + Ext2 قراءة/كتابة، وإدارة طاقة ACPI (shutdown/reboot)، ودعم LFN وBlock Cache، وThreads أساسية عبر `SYS_CLONE`، وإنشاء أسماء FAT32 الطويلة، وSignals أساسية، وFutex/Waitpid للـThreads، وماوس PS/2 (IRQ12)، وRust SDK للـRing 3، وTLS لكل Thread، ووضع APIC (مؤقت LAPIC بتردد 100Hz + توجيه IOAPIC للكيبورد/COM1/الماوس)، وSignal handlers في user-space عبر `SYS_SIGACTION`/`SYS_SIGRETURN`/`SYS_SIGPROCMASK`، وبداية الشبكات: درايفر e1000 + Ethernet/ARP/IPv4/ICMP echo + UDP + DHCP client + DNS resolver + Socket API أولية (UDP/DNS/NET_INFO) وتطبيق Ring 3 شبكي، ودرايفر NVMe (طوابير Admin + I/O وقراءة/كتابة كتل)، وVFS file descriptors للمستخدم (open/read/write/close/size)، وTCP مصغّر (اتصال/بيانات/إغلاق عبر loopback + syscalls)، وKPTI-lite (CR3 مقيّد لـRing 3 + تبديل CR3 عند الدخول/الخروج).
 >
 > الرموز: ✅ منفّذ ومغطّى باختبار — 🟡 جزئي/أساس موجود — ⛔ مخطط (لم يبدأ)
 
@@ -96,7 +96,7 @@
 | ASLR | ✅ | stack slide عبر ChaCha20 DRBG. |
 | Stack Canaries | ⛔ | يحتاج دعم في userland SDK. |
 | Secure Boot | ⛔ | لاحقاً (توقيع الصور). |
-| Kernel Address Space Isolation | 🟡 | Kernel mappings مشتركة عبر PML4؛ المطلوب KPTI. |
+| Kernel Address Space Isolation | 🟡 | KPTI-lite (v2.34.0): CR3 مستخدم مقيّد لا يعيّن heap النواة ولا physmap ولا MMIO/DMA، مع تبديل CR3 عند دخول/خروج syscall والمقاطعات؛ المتبقي: نسخة trampoline كاملة (بدون تعيين صورة النواة في CR3 المستخدم) + PCID. |
 | Driver Isolation | ⛔ | drivers في Ring 3 (microkernel-style). |
 | Process Sandboxing | ✅ | ملف `CAPS_SANDBOX_USER` + اختبار `sandbox.elf` + عزل CR3. |
 | Audit Logging | ✅ | HMAC-SHA256 chain + anchor + NIST/RFC4231 self-tests. |
@@ -150,7 +150,8 @@
 - ✅ إضافات v2.31.0: درايفر NVMe — Admin/I/O queues + IDENTIFY + قراءة/كتابة كتل + أمر `nvme` + صورة اختبار وCI على q35.
 - ✅ إضافات v2.32.0: VFS file descriptors — `SYS_FS_OPEN/READ/WRITE/CLOSE/SIZE` + جدول واصفات لكل عملية + `fs_app.elf` + إصلاح مكدس syscall (heap buffers).
 - ✅ إضافات v2.33.0: TCP مصغّر — `SYS_TCP_CONNECT/SEND/RECV/CLOSE` + جدول اتصالات + loopback echo 127.0.0.1:8080 + `tcp_app.elf` + `tcp_ok`.
-- ⏭️ التالي: KPTI، أو SMP، أو TCP استقبال من NIC/إعادة إرسال، أو VFS inodes/permissions.
+- ✅ إضافات v2.34.0: KPTI-lite — user PML4 مقيّد + زوج CR3 لكل عملية + تبديل CR3 في مساري syscall والمقاطعات + `kpti_self_test`.
+- ⏭️ التالي: SMP، أو VFS inodes/symlinks/permissions + UID/GID، أو TCP استقبال من NIC/إعادة إرسال.
 - **معيار القبول**: كل اختبارات `test-*` خضراء + اختبارات جديدة لـ threads/ELF PIE/OOM.
 
 ### Phase 2 — Hardware Foundation

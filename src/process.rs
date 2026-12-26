@@ -128,6 +128,8 @@ pub struct ProcessControlBlock {
     pub cpu_ticks: u64,
     pub kernel_stack_top: u64,
     pub cr3_phys: u64,
+    /// Restricted Ring 3 CR3 (KPTI-lite); 0 for kernel-only processes.
+    pub user_cr3_phys: u64,
     pub caps: u64,
     pub exit_code: i64,
     pub context: CpuContext,
@@ -219,6 +221,7 @@ impl Scheduler {
             cpu_ticks: 0,
             kernel_stack_top: stack_top,
             cr3_phys: k_cr3,
+            user_cr3_phys: 0,
             caps: CAPS_ALL,
             exit_code: 0,
             context: ctx,
@@ -309,6 +312,7 @@ impl Scheduler {
         }
 
         let cr3_phys = space.pml4_phys.as_u64();
+        let user_cr3_phys = space.user_pml4_phys.as_u64();
 
         self.processes[slot] = Some(ProcessControlBlock {
             pid,
@@ -318,6 +322,7 @@ impl Scheduler {
             cpu_ticks: 0,
             kernel_stack_top: kstack_top,
             cr3_phys,
+            user_cr3_phys,
             caps,
             exit_code: 0,
             context: ctx,
@@ -337,14 +342,14 @@ impl Scheduler {
     /// and shares the owner's `CR3`, memory, capabilities and open IPC access.
     pub fn spawn_thread(&mut self, entry: u64, stack_top: u64) -> Result<ProcessId, &'static str> {
         let cur = self.current_index.ok_or("no current process")?;
-        let (owner_slot, cr3_phys, caps) = {
+        let (owner_slot, cr3_phys, caps, user_cr3_phys) = {
             let pcb = self.processes[cur].as_ref().ok_or("missing current PCB")?;
             let owner = if pcb.address_space.is_some() {
                 cur
             } else {
                 pcb.owner_slot
             };
-            (owner, pcb.cr3_phys, pcb.caps)
+            (owner, pcb.cr3_phys, pcb.caps, pcb.user_cr3_phys)
         };
         {
             let owner = self.processes[owner_slot].as_ref().ok_or("missing owner PCB")?;
@@ -384,6 +389,7 @@ impl Scheduler {
             cpu_ticks: 0,
             kernel_stack_top: kstack_top,
             cr3_phys,
+            user_cr3_phys,
             caps,
             exit_code: 0,
             context: ctx,
@@ -771,7 +777,7 @@ impl Scheduler {
         flag
     }
 
-    fn prepare_switch(&mut self) -> Option<(*mut CpuContext, *const CpuContext, u64, u64, u64)> {
+    fn prepare_switch(&mut self) -> Option<(*mut CpuContext, *const CpuContext, u64, u64, u64, u64)> {
         let curr_idx = self.current_index?;
         let start = (curr_idx + 1) % MAX_PROCESSES;
 
@@ -815,9 +821,10 @@ impl Scheduler {
         let next_kstack = next_pcb.kernel_stack_top;
         let next_cr3 = next_pcb.cr3_phys;
         let next_fs_base = next_pcb.fs_base;
+        let next_user_cr3 = next_pcb.user_cr3_phys;
         let old_ctx = &mut self.processes[curr_idx].as_mut()?.context as *mut CpuContext;
         let new_ctx = &self.processes[next_idx].as_ref()?.context as *const CpuContext;
-        Some((old_ctx, new_ctx, next_kstack, next_cr3, next_fs_base))
+        Some((old_ctx, new_ctx, next_kstack, next_cr3, next_fs_base, next_user_cr3))
     }
 
     pub fn stats(&self) -> (usize, usize, Option<ProcessId>) {
@@ -903,6 +910,8 @@ pub fn init() {
         let mut sched = SCHEDULER.lock();
         let _ = sched.spawn_kernel("kernel_idle", None);
     });
+    let k = memory::kernel_cr3_phys().as_u64();
+    memory::set_current_cr3_pair(k, k);
 }
 
 pub fn spawn(name: &'static str, entry_point: Option<fn() -> !>) -> Result<ProcessId, &'static str> {
@@ -1027,12 +1036,18 @@ pub fn reschedule_if_needed() {
 }
 
 #[inline]
-fn apply_switch_hardware(next_kstack: u64, next_cr3: u64, next_fs_base: u64) {
+fn apply_switch_hardware(next_kstack: u64, next_cr3: u64, next_fs_base: u64, next_user_cr3: u64) {
     if next_kstack != 0 {
         gdt::set_ring0_stack(VirtAddr::new(next_kstack));
         syscall_msr::set_kernel_stack(next_kstack);
     }
     if next_cr3 != 0 {
+        let user_cr3 = if next_user_cr3 != 0 {
+            next_user_cr3
+        } else {
+            next_cr3
+        };
+        memory::set_current_cr3_pair(next_cr3, user_cr3);
         unsafe {
             memory::switch_address_space(x86_64::PhysAddr::new(next_cr3));
         }
@@ -1054,8 +1069,8 @@ pub fn yield_now() {
         sched.prepare_switch()
     };
 
-    if let Some((old_ctx, new_ctx, next_kstack, next_cr3, next_fs_base)) = switch_pair {
-        apply_switch_hardware(next_kstack, next_cr3, next_fs_base);
+    if let Some((old_ctx, new_ctx, next_kstack, next_cr3, next_fs_base, next_user_cr3)) = switch_pair {
+        apply_switch_hardware(next_kstack, next_cr3, next_fs_base, next_user_cr3);
         unsafe {
             context::switch_context(old_ctx, new_ctx);
         }
@@ -1079,8 +1094,8 @@ pub fn exit_current(exit_code: i64) -> ! {
         sched.prepare_switch()
     };
 
-    if let Some((old_ctx, new_ctx, next_kstack, next_cr3, next_fs_base)) = switch_pair {
-        apply_switch_hardware(next_kstack, next_cr3, next_fs_base);
+    if let Some((old_ctx, new_ctx, next_kstack, next_cr3, next_fs_base, next_user_cr3)) = switch_pair {
+        apply_switch_hardware(next_kstack, next_cr3, next_fs_base, next_user_cr3);
         unsafe {
             context::switch_context(old_ctx, new_ctx);
         }
@@ -1101,8 +1116,8 @@ pub fn preempt_from_timer() {
         None
     };
 
-    if let Some((old_ctx, new_ctx, next_kstack, next_cr3, next_fs_base)) = switch_pair {
-        apply_switch_hardware(next_kstack, next_cr3, next_fs_base);
+    if let Some((old_ctx, new_ctx, next_kstack, next_cr3, next_fs_base, next_user_cr3)) = switch_pair {
+        apply_switch_hardware(next_kstack, next_cr3, next_fs_base, next_user_cr3);
         unsafe {
             context::switch_context(old_ctx, new_ctx);
         }

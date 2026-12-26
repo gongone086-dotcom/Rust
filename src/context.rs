@@ -76,6 +76,13 @@ global_asm!(
     "xor r13, r13",
     "xor r14, r14",
     "xor r15, r15",
+    // KPTI-lite: enter user mode with the restricted Ring 3 CR3 (CURRENT_USER_CR3).
+    "mov rax, [rip + CURRENT_USER_CR3]",
+    "test rax, rax",
+    "jz 1f",
+    "mov cr3, rax",
+    "1:",
+    "xor rax, rax",
     "iretq",
 );
 

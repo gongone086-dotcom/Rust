@@ -28,6 +28,12 @@ global_asm!(
     "push r10",
     "push r11",
     "sub rsp, 8",
+    // KPTI-lite: switch from the restricted Ring 3 CR3 to the full kernel CR3.
+    "mov r9, [rip + CURRENT_KERNEL_CR3]",
+    "test r9, r9",
+    "jz 3f",
+    "mov cr3, r9",
+    "3:",
     // Publish the user return context for signal delivery (r9 is already saved on the stack).
     // Stack layout: [rsp+40]=saved rdi, [rsp+72]=iret RIP, [rsp+88]=iret RFLAGS, [rsp+96]=iret RSP.
     "mov r9, [rsp + 96]",
@@ -67,6 +73,14 @@ global_asm!(
     "pop r11",
     "pop rcx",
     "mov rdi, [rip + RET_RDI]",
+    // KPTI-lite: restore the restricted Ring 3 CR3 before returning to user mode.
+    "push rax",
+    "mov rax, [rip + CURRENT_USER_CR3]",
+    "test rax, rax",
+    "jz 4f",
+    "mov cr3, rax",
+    "4:",
+    "pop rax",
     "iretq",
 );
 
@@ -180,6 +194,7 @@ fn emit_fault_safe(title: &str, code: u64, stack_frame: &InterruptStackFrame) {
 }
 
 fn handle_ring3_or_halt(title: &'static str, vector: i64, code: u64, stack_frame: &InterruptStackFrame) {
+    crate::memory::enter_kernel_cr3();
     let from_user = (stack_frame.code_segment & 0b11) == 3;
     let pid = process::current_pid().map(|p| p.0).unwrap_or(0);
     security_log::record_crash(security_log::CrashInfo {
@@ -348,6 +363,7 @@ extern "x86-interrupt" fn page_fault_handler(
 ) {
     use x86_64::registers::control::Cr2;
 
+    crate::memory::enter_kernel_cr3();
     let addr = Cr2::read();
     security_log::record(
         security_log::Severity::Critical,
@@ -528,6 +544,7 @@ extern "x86-interrupt" fn spurious_interrupt_handler(_stack_frame: InterruptStac
 }
 
 extern "x86-interrupt" fn timer_interrupt_handler(mut stack_frame: InterruptStackFrame) {
+    crate::memory::enter_kernel_cr3();
     security_log::on_tick();
     // Asynchronous user signal delivery: if the interrupted Ring 3 process has a pending
     // signal with a user handler, redirect its return frame to the handler.
@@ -547,24 +564,39 @@ extern "x86-interrupt" fn timer_interrupt_handler(mut stack_frame: InterruptStac
     // Send EOI before preemptive context switch so future timer IRQs keep firing.
     notify_eoi(InterruptIndex::Timer);
     process::preempt_from_timer();
+    if (stack_frame.code_segment & 0b11) == 3 {
+        crate::memory::leave_kernel_cr3();
+    }
 }
 
-extern "x86-interrupt" fn keyboard_interrupt_handler(_stack_frame: InterruptStackFrame) {
+extern "x86-interrupt" fn keyboard_interrupt_handler(stack_frame: InterruptStackFrame) {
     use x86_64::instructions::port::Port;
 
+    crate::memory::enter_kernel_cr3();
     let mut port = Port::new(0x60);
     let scancode: u8 = unsafe { port.read() };
     keyboard::on_scancode(scancode);
 
     notify_eoi(InterruptIndex::Keyboard);
+    if (stack_frame.code_segment & 0b11) == 3 {
+        crate::memory::leave_kernel_cr3();
+    }
 }
 
-extern "x86-interrupt" fn serial1_interrupt_handler(_stack_frame: InterruptStackFrame) {
+extern "x86-interrupt" fn serial1_interrupt_handler(stack_frame: InterruptStackFrame) {
+    crate::memory::enter_kernel_cr3();
     serial::on_rx_irq();
     notify_eoi(InterruptIndex::Serial1);
+    if (stack_frame.code_segment & 0b11) == 3 {
+        crate::memory::leave_kernel_cr3();
+    }
 }
 
-extern "x86-interrupt" fn mouse_interrupt_handler(_stack_frame: InterruptStackFrame) {
+extern "x86-interrupt" fn mouse_interrupt_handler(stack_frame: InterruptStackFrame) {
+    crate::memory::enter_kernel_cr3();
     crate::mouse::on_irq();
     notify_eoi(InterruptIndex::Mouse);
+    if (stack_frame.code_segment & 0b11) == 3 {
+        crate::memory::leave_kernel_cr3();
+    }
 }

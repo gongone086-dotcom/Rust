@@ -44,6 +44,12 @@ global_asm!(
     "push r10",
     // 15 pushes (120 bytes) + 8 bytes pad keep RSP 16-byte aligned before `call`.
     "sub rsp, 8",
+    // KPTI-lite: switch from the restricted Ring 3 CR3 to the full kernel CR3.
+    "mov r9, [rip + CURRENT_KERNEL_CR3]",
+    "test r9, r9",
+    "jz 3f",
+    "mov cr3, r9",
+    "3:",
     // Publish the user return context for signal delivery (r9 is saved on the stack).
     "mov r9, rcx",
     "mov [rip + RET_RIP], r9",
@@ -84,15 +90,25 @@ global_asm!(
     "pop r11",
     "mov r11, [rip + RET_RFLAGS]",
     // Guard against Intel non-canonical SYSRET RIP vulnerability:
-    // canonical user RIP must satisfy bits [63:47] == 0.
+    // canonical user RIP must satisfy bits [63:47] == 0 (r10 is preserved across the check).
+    "push r10",
     "mov r10, rcx",
     "shr r10, 47",
     "test r10, r10",
+    "pop r10",
     "jnz 2f",
     // Ensure IF=1 and DF=0, AC=0 in user RFLAGS.
     "btr r11, 10",
     "btr r11, 18",
     "bts r11, 9",
+    // KPTI-lite: restore the restricted Ring 3 CR3 before returning to user mode.
+    "push rax",
+    "mov rax, [rip + CURRENT_USER_CR3]",
+    "test rax, rax",
+    "jz 4f",
+    "mov cr3, rax",
+    "4:",
+    "pop rax",
     "mov rsp, r9",
     "sysretq",
     // Fallback safe path if user supplied non-canonical RCX: terminate via kernel trap.
