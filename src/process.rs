@@ -23,6 +23,7 @@ pub const CAP_IPC_SEND: u64 = 1 << 8;
 pub const CAP_IPC_RECV: u64 = 1 << 9;
 pub const CAP_IPC_CREATE: u64 = 1 << 10;
 pub const CAP_MUNMAP: u64 = 1 << 11;
+pub const CAP_CLONE: u64 = 1 << 12;
 
 pub const CAPS_ALL: u64 = u64::MAX;
 pub const CAPS_STANDARD_USER: u64 = CAP_WRITE
@@ -35,7 +36,8 @@ pub const CAPS_STANDARD_USER: u64 = CAP_WRITE
     | CAP_IPC_SEND
     | CAP_IPC_RECV
     | CAP_IPC_CREATE
-    | CAP_MUNMAP;
+    | CAP_MUNMAP
+    | CAP_CLONE;
 /// Restricted sandbox profile (deliberately denies mmap/brk/ipc/read).
 pub const CAPS_SANDBOX_USER: u64 = CAP_WRITE | CAP_GETPID | CAP_EXIT;
 
@@ -82,6 +84,8 @@ pub struct ProcessControlBlock {
     pub exit_code: i64,
     pub context: CpuContext,
     pub address_space: Option<UserAddressSpace>,
+    /// Slot index of the PCB that owns the shared `UserAddressSpace` (self for processes).
+    pub owner_slot: usize,
 }
 
 pub struct Scheduler {
@@ -163,6 +167,7 @@ impl Scheduler {
             exit_code: 0,
             context: ctx,
             address_space: None,
+            owner_slot: slot,
         });
 
         Ok(pid)
@@ -257,9 +262,71 @@ impl Scheduler {
             exit_code: 0,
             context: ctx,
             address_space: Some(space),
+            owner_slot: slot,
         });
 
         Ok((pid, loaded.entry_point, user_rsp))
+    }
+
+    /// Creates a new Ring 3 thread in the current process's address space (`SYS_CLONE`).
+    /// The thread starts at `entry` with user stack pointer `stack_top` (16-byte aligned)
+    /// and shares the owner's `CR3`, memory, capabilities and open IPC access.
+    pub fn spawn_thread(&mut self, entry: u64, stack_top: u64) -> Result<ProcessId, &'static str> {
+        let cur = self.current_index.ok_or("no current process")?;
+        let (owner_slot, cr3_phys, caps) = {
+            let pcb = self.processes[cur].as_ref().ok_or("missing current PCB")?;
+            let owner = if pcb.address_space.is_some() {
+                cur
+            } else {
+                pcb.owner_slot
+            };
+            (owner, pcb.cr3_phys, pcb.caps)
+        };
+        {
+            let owner = self.processes[owner_slot].as_ref().ok_or("missing owner PCB")?;
+            if owner.address_space.is_none() {
+                return Err("owner has no user address space");
+            }
+        }
+        let slot = self.find_free_slot().ok_or("process table full")?;
+        let pid = ProcessId(self.next_pid);
+        self.next_pid = self.next_pid.wrapping_add(1);
+        let kstack_top = memory::map_kernel_stack(slot)?;
+
+        let sel = gdt::selectors();
+        let mut ctx = CpuContext::empty();
+        unsafe {
+            let mut sp = kstack_top as usize;
+            for val in [
+                sel.user_data_selector.0 as u64,
+                stack_top,
+                0x202u64,
+                sel.user_code_selector.0 as u64,
+                entry,
+            ] {
+                sp -= core::mem::size_of::<u64>();
+                *(sp as *mut u64) = val;
+            }
+            sp -= core::mem::size_of::<u64>();
+            *(sp as *mut u64) = context::user_mode_trampoline as *const () as usize as u64;
+            ctx.rsp = sp as u64;
+        }
+
+        self.processes[slot] = Some(ProcessControlBlock {
+            pid,
+            name: "thread",
+            state: ProcessState::Ready,
+            privilege: ProcessPrivilege::UserRing3,
+            cpu_ticks: 0,
+            kernel_stack_top: kstack_top,
+            cr3_phys,
+            caps,
+            exit_code: 0,
+            context: ctx,
+            address_space: None,
+            owner_slot,
+        });
+        Ok(pid)
     }
 
     pub fn terminate(&mut self, pid: ProcessId, exit_code: i64) -> Result<(), &'static str> {
@@ -312,10 +379,22 @@ impl Scheduler {
             if Some(idx) == self.current_index {
                 continue;
             }
-            let can_reap = matches!(
-                self.processes[idx].as_ref(),
-                Some(p) if p.state == ProcessState::Terminated && p.cr3_phys != active_cr3
-            );
+            let can_reap = match self.processes[idx].as_ref() {
+                Some(p) if p.state == ProcessState::Terminated && p.cr3_phys != active_cr3 => {
+                    if p.address_space.is_some() {
+                        // Defer reaping an address-space owner while any thread sharing it is
+                        // still runnable.
+                        !self.processes.iter().enumerate().any(|(j, e)| {
+                            j != idx
+                                && matches!(e, Some(q) if q.owner_slot == idx
+                                    && q.state != ProcessState::Terminated)
+                        })
+                    } else {
+                        true
+                    }
+                }
+                _ => false,
+            };
             if can_reap {
                 if let Some(mut pcb) = self.processes[idx].take() {
                     if let Some(space) = pcb.address_space.take() {
@@ -453,24 +532,32 @@ impl Scheduler {
         n
     }
 
+    /// Returns the address space of the current PCB, or of its owner for threads.
+    fn current_space_mut(&mut self) -> Option<&mut UserAddressSpace> {
+        let idx = self.current_index?;
+        let owner = match self.processes[idx].as_ref()? {
+            pcb if pcb.address_space.is_some() => idx,
+            pcb => pcb.owner_slot,
+        };
+        self.processes
+            .get_mut(owner)?
+            .as_mut()?
+            .address_space
+            .as_mut()
+    }
+
     pub fn current_brk(&mut self, requested_end: u64) -> Result<u64, &'static str> {
-        let idx = self.current_index.ok_or("no current process")?;
-        let pcb = self.processes[idx].as_mut().ok_or("missing PCB")?;
-        let space = pcb.address_space.as_mut().ok_or("not a user process")?;
+        let space = self.current_space_mut().ok_or("not a user process")?;
         space.brk(requested_end)
     }
 
     pub fn current_mmap(&mut self, addr_hint: u64, len: usize, prot: u64) -> Result<u64, &'static str> {
-        let idx = self.current_index.ok_or("no current process")?;
-        let pcb = self.processes[idx].as_mut().ok_or("missing PCB")?;
-        let space = pcb.address_space.as_mut().ok_or("not a user process")?;
+        let space = self.current_space_mut().ok_or("not a user process")?;
         space.mmap(addr_hint, len, prot)
     }
 
     pub fn current_munmap(&mut self, addr: u64, len: usize) -> Result<usize, &'static str> {
-        let idx = self.current_index.ok_or("no current process")?;
-        let pcb = self.processes[idx].as_mut().ok_or("missing PCB")?;
-        let space = pcb.address_space.as_mut().ok_or("not a user process")?;
+        let space = self.current_space_mut().ok_or("not a user process")?;
         space.munmap(addr, len)
     }
 }
@@ -499,6 +586,10 @@ pub fn spawn_user_elf(
             .lock()
             .spawn_user_elf(name, elf_bytes, caps, use_aslr)
     })
+}
+
+pub fn spawn_thread(entry: u64, stack_top: u64) -> Result<ProcessId, &'static str> {
+    interrupts::without_interrupts(|| SCHEDULER.lock().spawn_thread(entry, stack_top))
 }
 
 pub fn terminate(pid: ProcessId, exit_code: i64) -> Result<(), &'static str> {

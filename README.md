@@ -1,6 +1,14 @@
-# RustOS Secure Kernel (x86_64) — v2.18.0
+# RustOS Secure Kernel (x86_64) — v2.19.0
 
 نواة `no_std` مكتوبة بلغة Rust لمعمارية `x86_64`، تم التحقق من بنائها دون تحذيرات (`RUSTFLAGS="-D warnings"`) وتشغيلها فعليًا على QEMU وGitHub Actions مع 6 حزم اختبار سريعة عبر `isa-debug-exit`.
+
+## جديد `v2.19.0` — Threads (SYS_CLONE) مع ذاكرة مشتركة
+
+1. **`SYS_CLONE` (رقم 12)**: يستدعي `process::spawn_thread(entry, stack_top)` لإنشاء Thread في Ring 3 يشترك في نفس `UserAddressSpace` و`CR3` والـcapabilities مع العملية الأم (بدون `address_space` خاص؛ يشير إلى `owner_slot`)، وله Kernel Stack ومكدس مستخدم خاص به (`stack_top` محاذى 16).
+2. **الجدولة**: Threads تُجدول مثل العمليات (Round-Robin)، و`SYS_EXIT` ينهي الـThread الحالي فقط؛ `reap_terminated` يؤجّل تحرير العملية المالكة للذاكرة لو فيه Threads لسه قابلة للتشغيل، وبعد انتهائها تُحرَّر الذاكرة مرة واحدة.
+3. **الـsyscalls**: `mmap/brk/munmap` من داخل Thread تعمل على مساحة العنوان المشتركة عبر `current_space_mut()`، و`CAP_CLONE` ضمن `CAPS_STANDARD_USER`.
+4. **برنامج اختبار `thread.elf`**: الـleader ينفّذ `SYS_CLONE(0x40000100, 0x40003FF0)` ثم ينتظر عدّادًا مشتركًا في BSS (`0x40002000`) يزيده الـThread من 1 إلى 2 ثم يطبع `THREAD_OK`؛ النتيجة في `test-ring3`: `spawned=12 reaped_now=13 total_reaped=13`.
+5. **CI**: خطوة Ring 3 تتحقق من `THREAD_OK` و`total_reaped=13`؛ و`scripts/build_initrd.py` بقى يولّد `thread.elf` بجانب باقي البرامج.
 
 ## جديد `v2.18.0` — أسماء FAT32 الطويلة (LFN) + Block Cache
 

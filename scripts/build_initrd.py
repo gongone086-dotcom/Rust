@@ -142,6 +142,67 @@ def build_pie_elf() -> bytes:
     return ehdr + ph + code + msg
 
 
+def build_thread_elf() -> bytes:
+    """Builds thread.elf: Ring 3 SYS_CLONE test (leader clones a thread sharing a counter)."""
+    msg = b"THREAD_OK\n"
+    code = bytearray()
+
+    def mov_eax(v): code.extend(b"\xb8" + struct.pack("<I", v))
+    def mov_edi(v): code.extend(b"\xbf" + struct.pack("<I", v))
+    def mov_esi(v): code.extend(b"\xbe" + struct.pack("<I", v))
+    def mov_ebx(v): code.extend(b"\xbb" + struct.pack("<I", v))
+    def int80(): code.extend(b"\xcd\x80")
+    def do_yield(): mov_eax(3); int80()
+    def xor_edi(): code.extend(b"\x31\xff")
+
+    mov_eax(12); mov_edi(0x40000100); mov_esi(0x40003FF0); int80()
+    code.extend(b"\x85\xc0")  # test eax, eax
+    js_pos = len(code); code.extend(b"\x0f\x88\x00\x00\x00\x00")
+    wait_pos = len(code)
+    do_yield()
+    mov_ebx(0x40002000)
+    code.extend(b"\x83\x3b\x02")  # cmp dword [rbx], 2
+    jb_pos = len(code); code.extend(b"\x0f\x82\x00\x00\x00\x00")
+    mov_eax(1); mov_edi(0x40001000); mov_esi(len(msg)); int80()
+    mov_eax(4); xor_edi(); int80()
+    fail_pos = len(code)
+    mov_eax(4); mov_edi(1); int80()
+    code.extend(b"\xeb\xfe")
+    struct.pack_into("<i", code, js_pos + 2, fail_pos - (js_pos + 6))
+    struct.pack_into("<i", code, jb_pos + 2, wait_pos - (jb_pos + 6))
+    code.extend(b"\x90" * (0x100 - len(code)))
+    # Thread entry at code offset 0x100: counter=1; yield; counter+=1; exit(0)
+    mov_ebx(0x40002000)
+    code.extend(b"\xc7\x03\x01\x00\x00\x00")
+    do_yield()
+    code.extend(b"\xff\x03")
+    mov_eax(4); xor_edi(); int80()
+    code.extend(b"\xeb\xfe")
+
+    segs = [
+        (PF_R | PF_X, 0x40000000, bytes(code), len(code)),
+        (PF_R, 0x40001000, msg, len(msg)),
+        (PF_R | PF_W, 0x40002000, b"", 0x2000),
+    ]
+    phnum = len(segs)
+    data_offset = 64 + 56 * phnum
+    cur = data_offset
+    phdrs, payload = [], bytearray()
+    for flags, vaddr, content, memsz in segs:
+        filesz = len(content)
+        off = cur if filesz > 0 else 0
+        phdrs.append((PT_LOAD, flags, off, vaddr, vaddr, filesz, memsz, 1))
+        if filesz > 0:
+            payload += content
+            cur += filesz
+    e_ident = ELF_MAGIC + bytes([ELFCLASS64, ELFDATA2LSB, 1, 0]) + b"\x00" * 8
+    ehdr = struct.pack(
+        "<16sHHIQQQIHHHHHH", e_ident, ET_EXEC, EM_X86_64, 1, 0x40000000, 64, 0, 0, 64, 56, phnum, 0, 0, 0
+    )
+    ph = b"".join(struct.pack("<IIQQQQQQ", *p) for p in phdrs)
+    return ehdr + ph + bytes(payload)
+
+
 def fmt_rust_array(name: str, data: bytes, comment: str) -> str:
     lines = [f"/// {comment}", f"pub const {name}: &[u8] = &["]
     for i in range(0, len(data), 16):
@@ -367,6 +428,9 @@ def main():
     # 10. pie.elf (ET_DYN position-independent executable; kernel picks a random load base)
     pie_elf = build_pie_elf()
 
+    # 11. thread.elf (SYS_CLONE thread test sharing a counter in RW BSS)
+    thread_elf = build_thread_elf()
+
     # 8. iso_a.elf (writes secret to 0x4000_2000, yields repeatedly, verifies it stayed intact)
     msg_iso_a_ok = b"ISO_A_INTACT\n"
     iso_a_code = assemble_flat(f"""
@@ -447,6 +511,7 @@ def main():
         fmt_rust_array("ELF_FAULT_GP", fault_gp_elf, "fault_gp.elf: Intentional Ring 3 #GP isolation test"),
         fmt_rust_array("ELF_SANDBOX", sandbox_elf, "sandbox.elf: Restricted capability allowlist test"),
         fmt_rust_array("ELF_PIE", pie_elf, "pie.elf: ET_DYN position-independent Ring 3 ELF64 (randomized load base)"),
+        fmt_rust_array("ELF_THREAD", thread_elf, "thread.elf: Ring 3 SYS_CLONE thread test (shared counter)"),
         """/// Looks up an embedded ELF64 image by name in the ramdisk table.
 pub fn lookup(name: &str) -> Option<(&'static str, &'static [u8])> {
     match name {
@@ -461,6 +526,7 @@ pub fn lookup(name: &str) -> Option<(&'static str, &'static [u8])> {
         "fault_gp" => Some(("fault_gp.elf", ELF_FAULT_GP)),
         "sandbox" => Some(("sandbox.elf", ELF_SANDBOX)),
         "pie" => Some(("pie.elf", ELF_PIE)),
+        "thread" => Some(("thread.elf", ELF_THREAD)),
         _ => None,
     }
 }
@@ -478,6 +544,7 @@ pub const PROGRAM_NAMES: &[&str] = &[
     "fault_gp",
     "sandbox",
     "pie",
+    "thread",
 ];
 """,
     ]

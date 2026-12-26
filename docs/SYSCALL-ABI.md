@@ -1,4 +1,4 @@
-# RustOS Syscall ABI (v2.17.0)
+# RustOS Syscall ABI (v2.19.0)
 
 ## Calling convention
 Two entry points share the same dispatcher (`src/syscall.rs`):
@@ -42,6 +42,7 @@ The kernel shell (PID 0) runs with `CAPS_ALL`. Denied calls are recorded in the 
 | 9 | `SYS_IPC_RECV` | channel_id, ptr, max_len | bytes received (0 = empty) | `CAP_IPC_RECV` |
 | 10 | `SYS_IPC_CREATE` | – | channel id | `CAP_IPC_CREATE` |
 | 11 | `SYS_MUNMAP` | addr, len, – | pages unmapped | `CAP_MUNMAP` |
+| 12 | `SYS_CLONE` | entry, stack_top, – | new thread PID | `CAP_CLONE` |
 
 ### Semantics
 - **Pointer validation:** every user buffer is validated page-by-page (`PRESENT|USER_ACCESSIBLE`,
@@ -59,6 +60,11 @@ The kernel shell (PID 0) runs with `CAPS_ALL`. Denied calls are recorded in the 
   with `SYS_IPC_CREATE` are owned by the calling PID (only owner/kernel may use them).
   `SYS_IPC_RECV` is lossless: the message is dequeued only after the full payload is copied to
   user memory; a too-small buffer returns `InvalidLength` and keeps the message queued.
+- **`SYS_CLONE`:** creates a Ring 3 thread sharing the caller's address space, CR3 and
+  capabilities. `entry` must be a mapped user address; `stack_top` must be 16-byte aligned
+  inside user space. The thread has its own kernel stack and runs until `SYS_EXIT` (which
+  terminates only that thread); the owner's address space is released only after all
+  threads sharing it have terminated.
 - **PIE/ELF:** `ET_EXEC` loads at link addresses; `ET_DYN` loads at a randomized page-aligned
   base in `0x4110_0000..0x41C0_0000` (ChaCha20 DRBG). Entry must be inside a file-backed
   executable `PT_LOAD`; overlapping segments sharing a page are merged with strict W^X.

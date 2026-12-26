@@ -12,6 +12,7 @@ pub const SYS_IPC_SEND: u64 = 8;
 pub const SYS_IPC_RECV: u64 = 9;
 pub const SYS_IPC_CREATE: u64 = 10;
 pub const SYS_MUNMAP: u64 = 11;
+pub const SYS_CLONE: u64 = 12;
 
 pub const MAX_WRITE_LEN: usize = 256;
 pub const MAX_READ_LEN: usize = 256;
@@ -58,6 +59,7 @@ pub fn dispatch(number: u64, arg1: u64, arg2: u64, arg3: u64) -> Result<u64, Sys
             | SYS_IPC_RECV
             | SYS_IPC_CREATE
             | SYS_MUNMAP
+            | SYS_CLONE
     ) {
         security_log::record(
             security_log::Severity::Warning,
@@ -181,6 +183,26 @@ pub fn dispatch(number: u64, arg1: u64, arg2: u64, arg3: u64) -> Result<u64, Sys
                 }
                 Err(_) => Err(SyscallError::OutOfMemory),
             }
+        }
+        SYS_CLONE => {
+            // SYS_CLONE(entry, stack_top): create a Ring 3 thread sharing this address space.
+            let entry = arg1;
+            let stack_top = arg2;
+            if entry < memory::USER_SPACE_START
+                || entry >= memory::USER_SPACE_END
+                || stack_top <= memory::USER_SPACE_START
+                || stack_top > memory::USER_SPACE_END
+                || (stack_top & 0xF) != 0
+            {
+                return Err(SyscallError::InvalidAddress);
+            }
+            // The entry page must be mapped in the caller's address space.
+            if memory::translate_addr(VirtAddr::new(entry & !0xFFF)).is_none() {
+                return Err(SyscallError::InvalidAddress);
+            }
+            process::spawn_thread(entry, stack_top)
+                .map(|pid| pid.0 as u64)
+                .map_err(|_| SyscallError::OutOfMemory)
         }
         SYS_MUNMAP => process::current_munmap(arg1, arg2 as usize)
             .map(|n| n as u64)
