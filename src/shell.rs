@@ -2,7 +2,7 @@ extern crate alloc;
 
 use crate::{
     acpi, ahci, allocator, block_cache, cpu_security, ext2, fat, hpet, initrd, ioapic, ipc,
-    keyboard, memory, mouse, net, partition, pci, print, println, process, ramfs, security_log,
+    keyboard, memory, mouse, net, nvme, partition, pci, print, println, process, ramfs, security_log,
     serial_print, serial_println, vga_buffer, vfs,
 };
 
@@ -114,6 +114,7 @@ fn cmd_help() {
     out_line("  cache             - Show block cache statistics (hits/misses/entries)");
     out_line("  mouse             - Show PS/2 mouse state (position/buttons/packets)");
     out_line("  net               - Show e1000 NIC + DHCP/ARP/IPv4/ICMP/UDP/DNS status");
+    out_line("  nvme              - Show NVMe controller/namespace info and read LBA 16");
     out_line("  parts             - Show MBR/GPT partitions found on AHCI drives");
     out_line("  ext2ls [path]     - List files on the mounted read-only ext2 volume");
     out_line("  ext2cat <path>    - Print a file from ext2 (e.g. ext2cat SUB/NOTE.TXT)");
@@ -1128,6 +1129,30 @@ fn cmd_mouse() {
     );
 }
 
+fn cmd_nvme() {
+    match nvme::info() {
+        Some(info) => {
+            let model = core::str::from_utf8(&info.model[..info.model_len]).unwrap_or("?");
+            let serial = core::str::from_utf8(&info.serial[..info.serial_len]).unwrap_or("?");
+            println!(
+                "NVMe: model='{}' serial='{}' nsze={} lba_size={} reads={} writes={} errors={} marker_ok={} write_ok={}",
+                model, serial, info.nsze, info.lba_size, info.reads, info.writes, info.errors, info.marker_ok, info.write_ok
+            );
+            serial_println!(
+                "NVMe: model='{}' serial='{}' nsze={} lba_size={} reads={} writes={} errors={} marker_ok={} write_ok={}",
+                model, serial, info.nsze, info.lba_size, info.reads, info.writes, info.errors, info.marker_ok, info.write_ok
+            );
+            let mut buf = [0u8; 512];
+            if nvme::read_block(16, &mut buf) {
+                let marker = buf.windows(11).any(|w| w == b"RUSTOS_NVME");
+                println!("NVMe: LBA 16 marker present={}", marker);
+                serial_println!("NVMe: LBA 16 marker present={}", marker);
+            }
+        }
+        None => out_line("NVMe: no controller found (run QEMU with -device nvme,serial=rustos,drive=nvme0)"),
+    }
+}
+
 fn cmd_net() {
     let st = net::status();
     let (_tx, _rx, tx_err, rx_err) = crate::e1000::stats();
@@ -1266,6 +1291,7 @@ pub fn execute_line(line: &str) {
         "cache" => cmd_cache(),
         "mouse" => cmd_mouse(),
         "net" => cmd_net(),
+        "nvme" => cmd_nvme(),
         "parts" => cmd_parts(),
         "ext2ls" => cmd_ext2ls(arg),
         "ext2cat" => cmd_ext2cat(arg),

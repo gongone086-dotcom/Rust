@@ -1,6 +1,14 @@
-# RustOS Secure Kernel (x86_64) — v2.30.0
+# RustOS Secure Kernel (x86_64) — v2.31.0
 
 نواة `no_std` مكتوبة بلغة Rust لمعمارية `x86_64`، تم التحقق من بنائها دون تحذيرات (`RUSTFLAGS="-D warnings"`) وتشغيلها فعليًا على QEMU وGitHub Actions مع 6 حزم اختبار سريعة عبر `isa-debug-exit`.
+
+## جديد `v2.31.0` — درايفر NVMe
+
+1. **`src/nvme.rs`**: اكتشاف متحكم NVMe عبر PCI (`01:08:02`)، تعيين BAR0 (16 KiB MMIO)، إيقاف/تهيئة المتحكم، إعداد طابوري Admin (`AQA`/`ASQ`/`ACQ`)، تمكين المتحكم (`CC`: EN + NVM + 4KiB + IOSQES=6 + IOCQES=4) مع انتظار `CSTS.RDY`، واستطلاع الإكمال مع بتات الطور (phase) ومهلات HPET.
+2. **أوامر Admin**: IDENTIFY Controller (الموديل/السيريال)، IDENTIFY Namespace 1 (`NSZE` وحجم الكتلة 512/4096)، إنشاء I/O CQ وI/O SQ (QID 1).
+3. **الإدخال/الإخراج**: زوج طوابير 8 مدخلات + READ (0x02) وWRITE (0x01) بكتلة واحدة عبر PRP1 DMA، مع `read_block`/`write_block`.
+4. **الاختبار**: قراءة علامة `RUSTOS_NVME` من LBA 16 والتحقق من كتابة/قراءة نمط في LBA 32 → `[NVME] model='QEMU NVMe Ctrl' serial='rustos' nsze=4096 lba_size=512 reads=2 writes=1 errors=0 marker_ok=true write_ok=true` مع `nvme_ok=true` (ويُتخطى بأمان على i440fx بدون NVMe).
+5. **Shell + CI**: أمر `nvme`، و`scripts/make_nvme_image.py` وصورة 2MiB وجهاز `-device nvme,serial=rustos,drive=nvme0` في خطوة q35.
 
 ## جديد `v2.30.0` — Socket API (UDP/DNS/NET_INFO) + Loopback + تطبيق Ring 3 شبكي
 

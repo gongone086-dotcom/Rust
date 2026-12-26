@@ -1,8 +1,8 @@
 # RustOS — خريطة التطوير (Roadmap)
 
-> الحالة الحالية: **v2.30.0** — نواة x86_64 أحادية النواة (Uniprocessor) بـ Ring 3 multi-process،
+> الحالة الحالية: **v2.31.0** — نواة x86_64 أحادية النواة (Uniprocessor) بـ Ring 3 multi-process،
 > إدارة ذاكرة افتراضية/فيزيائية، جدولة استباقية، IPC، RamFS، ELF64، وسجل تدقيق HMAC-SHA256،
-> مع توسيع ديناميكي للـKernel Heap وOOM handler وCrashRecord، ودعم ELF PIE (ET_DYN + ASLR)، تعداد PCI، واكتشاف جداول ACPI، وBARs/Capabilities لأجهزة PCI، ووصول ECAM عبر MCFG، وأول درايفر تخزين AHCI (قراءة أقراص SATA)، وFAT32 قراءة/كتابة فوقه، وطبقة VFS موحّدة، ومجلدات فرعية وحذف في FAT32، وتشغيل HPET وقراءة IOAPIC/LAPIC، وPartition Manager + Ext2 قراءة/كتابة، وإدارة طاقة ACPI (shutdown/reboot)، ودعم LFN وBlock Cache، وThreads أساسية عبر `SYS_CLONE`، وإنشاء أسماء FAT32 الطويلة، وSignals أساسية، وFutex/Waitpid للـThreads، وماوس PS/2 (IRQ12)، وRust SDK للـRing 3، وTLS لكل Thread، ووضع APIC (مؤقت LAPIC بتردد 100Hz + توجيه IOAPIC للكيبورد/COM1/الماوس)، وSignal handlers في user-space عبر `SYS_SIGACTION`/`SYS_SIGRETURN`/`SYS_SIGPROCMASK`، وبداية الشبكات: درايفر e1000 + Ethernet/ARP/IPv4/ICMP echo + UDP + DHCP client + DNS resolver + Socket API أولية (UDP/DNS/NET_INFO) وتطبيق Ring 3 شبكي.
+> مع توسيع ديناميكي للـKernel Heap وOOM handler وCrashRecord، ودعم ELF PIE (ET_DYN + ASLR)، تعداد PCI، واكتشاف جداول ACPI، وBARs/Capabilities لأجهزة PCI، ووصول ECAM عبر MCFG، وأول درايفر تخزين AHCI (قراءة أقراص SATA)، وFAT32 قراءة/كتابة فوقه، وطبقة VFS موحّدة، ومجلدات فرعية وحذف في FAT32، وتشغيل HPET وقراءة IOAPIC/LAPIC، وPartition Manager + Ext2 قراءة/كتابة، وإدارة طاقة ACPI (shutdown/reboot)، ودعم LFN وBlock Cache، وThreads أساسية عبر `SYS_CLONE`، وإنشاء أسماء FAT32 الطويلة، وSignals أساسية، وFutex/Waitpid للـThreads، وماوس PS/2 (IRQ12)، وRust SDK للـRing 3، وTLS لكل Thread، ووضع APIC (مؤقت LAPIC بتردد 100Hz + توجيه IOAPIC للكيبورد/COM1/الماوس)، وSignal handlers في user-space عبر `SYS_SIGACTION`/`SYS_SIGRETURN`/`SYS_SIGPROCMASK`، وبداية الشبكات: درايفر e1000 + Ethernet/ARP/IPv4/ICMP echo + UDP + DHCP client + DNS resolver + Socket API أولية (UDP/DNS/NET_INFO) وتطبيق Ring 3 شبكي، ودرايفر NVMe (طوابير Admin + I/O وقراءة/كتابة كتل).
 >
 > الرموز: ✅ منفّذ ومغطّى باختبار — 🟡 جزئي/أساس موجود — ⛔ مخطط (لم يبدأ)
 
@@ -46,7 +46,7 @@
 | RamFS محسّن | ✅ | حدود 64 ملف/128 KiB/16 KiB للملف، تحقق أسماء، قراءة zero-copy عبر `with_file`، حماية read-only. |
 | Block Device Driver | 🟡 | قراءة/كتابة قطاعات 512 بايت عبر AHCI polling/DMA (`read_sector_at`/`write_sector_at`)؛ المطلوب تجريد `BlockDevice` + IRQ + VFS. |
 | SATA/AHCI | ✅ | اكتشاف المتحكم، تهيئة المنفذ، IDENTIFY، وقراءة قطاعات DMA (v2.9.0)؛ الكتابة/queued commands لاحقاً. |
-| NVMe Driver | ⛔ | بعد PCIe + queues. |
+| NVMe Driver | ✅ | اكتشاف PCI، BAR0 MMIO، Admin queues + IDENTIFY + Create I/O CQ/SQ، قراءة/كتابة كتل (512B/4KB) مع اختبار marker + write/read-back (v2.31.0)؛ المتبقي: مقاطعات/MSI-X وqueued I/O متعدد. |
 | Partition Manager | ✅ | قراءة MBR (4 مدخلات) وGPT (protective MBR + EFI PART + مدخلات 128 بايت) + أمر `parts` (v2.15.0). |
 | File Permissions | ⛔ | مرتبط بـ UID/GID وVFS. |
 | Symbolic Links | ⛔ | في VFS. |
@@ -61,7 +61,7 @@
 | ACPI | 🟡 | اكتشاف RSDP/RSDT/XSDT وتحليل FACP/MADT/HPET/MCFG (v2.6.0)، تشغيل HPET وقراءة IOAPIC/LAPIC (v2.14.0)، وإدارة الطاقة S5 shutdown/reboot عبر FADT (v2.17.0)؛ المطلوب تحويل المقاطعات لـIOAPIC/APIC timer ونوم S3. |
 | USB / xHCI | ⛔ | يحتاج PCIe + مؤقت عالي الدقة. |
 | USB HID | ⛔ | ماوس/كيبورد فوق xHCI (يوجد حالياً PS/2 mouse عبر i8042/IRQ12 في v2.23.0). |
-| AHCI / NVMe | ⛔ | تخزين (انظر القسم 3). |
+| AHCI / NVMe | 🟡 | AHCI (v2.9.0) + NVMe (v2.31.0)؛ المتبقي: NVMe interrupts + block layer موحّد. |
 | Intel / AMD Audio | ⛔ | HDA controller + codec. |
 | GPU Driver | ⛔ | يبدأ بـ framebuffer بسيط ثم virtio-gpu/Bochs. |
 | Ethernet | 🟡 | درايفر e1000 (polling، QEMU user-mode net) (v2.28.0)؛ المتبقي: virtio-net + مقاطعات/MSI. |
@@ -147,7 +147,8 @@
 - ✅ إضافات v2.28.0: الشبكات — درايفر e1000 (RX/TX rings + DMA) + Ethernet/ARP/IPv4/ICMP echo + أمر `net` + اختبار `net_ok` على QEMU user-mode net.
 - ✅ إضافات v2.29.0: UDP + DHCP client (عقد كامل) + DNS A-record resolver + تحديث أمر `net` وسطر `[NET]` + CI `dhcp_ok`/`dns_ok`.
 - ✅ إضافات v2.30.0: Socket API أولية — `SYS_UDP_SEND`/`SYS_UDP_RECV`/`SYS_DNS_RESOLVE`/`SYS_NET_INFO` + loopback UDP echo + حفظ كامل السجلات في مسار SYSCALL + `net_app.elf` (SDK Rust).
-- ⏭️ التالي: TCP (handshake/retransmission) + fd table، أو KPTI، أو SMP.
+- ✅ إضافات v2.31.0: درايفر NVMe — Admin/I/O queues + IDENTIFY + قراءة/كتابة كتل + أمر `nvme` + صورة اختبار وCI على q35.
+- ⏭️ التالي: TCP + fd table، أو KPTI، أو SMP.
 - **معيار القبول**: كل اختبارات `test-*` خضراء + اختبارات جديدة لـ threads/ELF PIE/OOM.
 
 ### Phase 2 — Hardware Foundation
