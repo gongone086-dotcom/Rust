@@ -1,6 +1,7 @@
 //! Minimal AHCI (SATA) driver: discovers the controller through PCI, maps the HBA MMIO
-//! registers, initializes one SATA port with a DMA command list/FIS/command-table, issues
-//! `IDENTIFY DEVICE` and `READ DMA EXT` commands, and exposes 512-byte sector reads.
+//! registers, initializes up to `MAX_AHCI_PORTS` SATA ports (each with its own DMA command
+//! list/FIS/command-table/data buffer), issues `IDENTIFY DEVICE` and `READ DMA EXT`, and
+//! exposes 512-byte sector reads per port.
 
 use crate::{memory, pci};
 use spin::Mutex;
@@ -11,6 +12,9 @@ use x86_64::VirtAddr;
 const AHCI_MMIO_VA: u64 = 0x4444_D000_0000;
 const AHCI_DMA_VA: u64 = 0x4444_E000_0000;
 const AHCI_MMIO_PAGES: usize = 2;
+/// Each port slot reserves 2 DMA pages (command structures + 512-byte data buffer).
+const DMA_SLOT_STRIDE: u64 = 0x2000;
+pub const MAX_AHCI_PORTS: usize = 4;
 
 const HBA_GHC: u64 = 0x04;
 const HBA_PI: u64 = 0x0C;
@@ -30,7 +34,6 @@ const PX_SERR: u64 = 0x30;
 const PX_CI: u64 = 0x38;
 
 const SATA_SIG_ATA: u32 = 0x0000_0101;
-const SATA_SIG_ATAPI: u32 = 0xEB14_0101;
 
 const ATA_CMD_READ_DMA_EXT: u8 = 0x25;
 const ATA_CMD_IDENTIFY: u8 = 0xEC;
@@ -43,7 +46,6 @@ const DMA_DATA_OFFSET: u64 = 0x1000;
 pub struct AhciDevice {
     pub port: u8,
     pub signature: u32,
-    pub is_atapi: bool,
     pub model: [u8; 40],
     pub model_len: usize,
     pub serial: [u8; 20],
@@ -55,12 +57,18 @@ pub struct AhciDevice {
 }
 
 #[derive(Clone, Copy)]
-struct AhciState {
-    mmio_va: u64,
+struct PortRuntime {
+    port: u8,
     dma_va: u64,
     dma_phys0: u64,
     dma_phys1: u64,
     device: AhciDevice,
+}
+
+#[derive(Clone, Copy)]
+struct AhciState {
+    ports: [Option<PortRuntime>; MAX_AHCI_PORTS],
+    count: usize,
 }
 
 static AHCI: Mutex<Option<AhciState>> = Mutex::new(None);
@@ -138,7 +146,6 @@ fn issue_command(
         core::ptr::write_bytes(table as *mut u8, 0, 160);
         core::ptr::write_bytes(buf as *mut u8, 0, 512);
 
-        // Register Host-to-Device FIS at command table offset 0.
         let cfis = table as *mut u8;
         core::ptr::write_volatile(cfis.add(0), 0x27); // FIS_TYPE_REG_H2D
         core::ptr::write_volatile(cfis.add(1), 0x80); // C = 1 (command)
@@ -158,7 +165,6 @@ fn issue_command(
             core::ptr::write_volatile(cfis.add(12), 1);
         }
 
-        // PRDT entry at command table offset 128: 512-byte data buffer.
         let prdt = table + 128;
         core::ptr::write_volatile(prdt as *mut u32, (dma_phys1 & 0xFFFF_FFFF) as u32);
         core::ptr::write_volatile((prdt + 4) as *mut u32, (dma_phys1 >> 32) as u32);
@@ -166,7 +172,6 @@ fn issue_command(
         let dbc: u32 = (512 - 1) | (1 << 31);
         core::ptr::write_volatile((prdt + 12) as *mut u32, dbc);
 
-        // Command header slot 0: CFL = 5 dwords, PRDTL = 1, CTBA = table physical.
         let table_phys = dma_phys0 + DMA_TABLE_OFFSET;
         core::ptr::write_volatile(clb as *mut u32, 5 | (1 << 16));
         core::ptr::write_volatile((clb + 4) as *mut u32, 0);
@@ -191,12 +196,10 @@ fn issue_command(
     }
     let is = reg_read(p + PX_IS);
     if (is & (1 << 30)) != 0 {
-        // Task File Error
         return false;
     }
     let tfd = reg_read(p + PX_TFD);
     if (tfd & 0x01) != 0 || (tfd & 0x80) != 0 {
-        // ERR or BSY still set
         return false;
     }
     true
@@ -205,7 +208,6 @@ fn issue_command(
 fn configure_port(mmio_va: u64, port: u8, dma_phys0: u64) -> bool {
     let p = port_base(mmio_va, port);
 
-    // Stop the command engine (clear ST and FRE) and wait for CR/FR to clear.
     let cmd = reg_read(p + PX_CMD);
     reg_write(p + PX_CMD, cmd & !((1 << 0) | (1 << 4)));
     if !wait_bits_clear(p + PX_CMD, (1 << 15) | (1 << 14), 10_000_000) {
@@ -221,7 +223,6 @@ fn configure_port(mmio_va: u64, port: u8, dma_phys0: u64) -> bool {
     reg_write(p + PX_IS, 0xFFFF_FFFF);
     reg_write(p + PX_SERR, 0xFFFF_FFFF);
 
-    // Start the receive FIS engine (FRE), then the command list engine (ST).
     let cmd = reg_read(p + PX_CMD);
     reg_write(p + PX_CMD, cmd | (1 << 4));
     if !wait_bits_set(p + PX_CMD, 1 << 14, 10_000_000) {
@@ -252,9 +253,90 @@ fn find_controller() -> Option<(u8, u8, u8, u64)> {
     found
 }
 
-/// Initializes the AHCI controller (if present), identifies the first attached SATA drive,
-/// and validates a sector read. Returns `true` when a controller is absent (nothing to do)
-/// or when the controller was initialized and the drive answered IDENTIFY successfully.
+fn bring_up_port(
+    mmio_va: u64,
+    port: u8,
+    slot: usize,
+    scan_marker: bool,
+) -> Option<PortRuntime> {
+    let dma_va = AHCI_DMA_VA + (slot as u64) * DMA_SLOT_STRIDE;
+    memory::alloc_dma_region(dma_va, 2)?;
+    let dma_phys0 = memory::translate_addr(VirtAddr::new(dma_va))?.as_u64();
+    let dma_phys1 = memory::translate_addr(VirtAddr::new(dma_va + DMA_DATA_OFFSET))?.as_u64();
+
+    if !configure_port(mmio_va, port, dma_phys0) {
+        return None;
+    }
+    if !issue_command(
+        mmio_va,
+        port,
+        dma_va,
+        dma_phys0,
+        dma_phys1,
+        ATA_CMD_IDENTIFY,
+        0,
+        0,
+    ) {
+        return None;
+    }
+
+    let data = unsafe { core::slice::from_raw_parts((dma_va + DMA_DATA_OFFSET) as *const u8, 512) };
+    let mut model = [0u8; 40];
+    let mut serial = [0u8; 20];
+    let model_len = ata_string(&data[54..94], &mut model);
+    let serial_len = ata_string(&data[20..40], &mut serial);
+    let lba48_supported = (u16::from_le_bytes([data[166], data[167]]) & (1 << 10)) != 0;
+    let sectors_lba48 = u64::from_le_bytes([
+        data[200], data[201], data[202], data[203], data[204], data[205], data[206], data[207],
+    ]);
+
+    let mut runtime = PortRuntime {
+        port,
+        dma_va,
+        dma_phys0,
+        dma_phys1,
+        device: AhciDevice {
+            port,
+            signature: SATA_SIG_ATA,
+            model,
+            model_len,
+            serial,
+            serial_len,
+            sectors_lba48,
+            lba48_supported,
+            marker_sector: None,
+        },
+    };
+
+    if scan_marker {
+        for lba in 0..512u64 {
+            if !issue_command(
+                mmio_va,
+                port,
+                dma_va,
+                dma_phys0,
+                dma_phys1,
+                ATA_CMD_READ_DMA_EXT,
+                lba,
+                1,
+            ) {
+                break;
+            }
+            let buf = unsafe {
+                core::slice::from_raw_parts((dma_va + DMA_DATA_OFFSET) as *const u8, 512)
+            };
+            if buf.windows(6).any(|w| w == b"RustOS") {
+                runtime.device.marker_sector = Some(lba);
+                break;
+            }
+        }
+    }
+    Some(runtime)
+}
+
+/// Initializes the AHCI controller (if present), bringing up every attached SATA drive
+/// (up to `MAX_AHCI_PORTS`). Returns `true` when no controller exists or at least one drive
+/// was initialized successfully.
 pub fn init() -> bool {
     let Some((bus, device, function, abar)) = find_controller() else {
         return true; // No AHCI controller on this platform (e.g. QEMU i440fx IDE).
@@ -274,136 +356,52 @@ pub fn init() -> bool {
     if !memory::map_mmio_region(AHCI_MMIO_VA, abar, AHCI_MMIO_PAGES, flags) {
         return false;
     }
-    let Some(dma_va) = memory::alloc_dma_region(AHCI_DMA_VA, 2) else {
-        return false;
-    };
-    let Some(phys0) = memory::translate_addr(VirtAddr::new(dma_va)) else {
-        return false;
-    };
-    let Some(phys1) = memory::translate_addr(VirtAddr::new(dma_va + DMA_DATA_OFFSET)) else {
-        return false;
-    };
-    let dma_phys0 = phys0.as_u64();
-    let dma_phys1 = phys1.as_u64();
 
-    // Enable AHCI mode (GHC.AE).
     let ghc = reg_read(AHCI_MMIO_VA + HBA_GHC);
     reg_write(AHCI_MMIO_VA + HBA_GHC, ghc | (1 << 31));
 
-    // Pick the first implemented port with an established link and an ATA/ATAPI signature.
     let pi = reg_read(AHCI_MMIO_VA + HBA_PI);
-    let mut selected: Option<(u8, u32)> = None;
+    let mut state = AhciState {
+        ports: [None; MAX_AHCI_PORTS],
+        count: 0,
+    };
+
     for port in 0..32u8 {
+        if state.count >= MAX_AHCI_PORTS {
+            break;
+        }
         if (pi & (1 << port)) == 0 {
             continue;
         }
         let p = port_base(AHCI_MMIO_VA, port);
-        let det = reg_read(p + PX_SSTS) & 0x0F;
-        if det != 3 {
+        if (reg_read(p + PX_SSTS) & 0x0F) != 3 {
             continue;
         }
-        let sig = reg_read(p + PX_SIG);
-        if sig == SATA_SIG_ATA {
-            selected = Some((port, sig));
-            break;
+        if reg_read(p + PX_SIG) != SATA_SIG_ATA {
+            continue;
         }
-        if sig == SATA_SIG_ATAPI && selected.is_none() {
-            selected = Some((port, sig));
-        }
-    }
-    let Some((port, signature)) = selected else {
-        return false;
-    };
-
-    if !configure_port(AHCI_MMIO_VA, port, dma_phys0) {
-        return false;
-    }
-
-    // IDENTIFY DEVICE
-    if !issue_command(
-        AHCI_MMIO_VA,
-        port,
-        dma_va,
-        dma_phys0,
-        dma_phys1,
-        ATA_CMD_IDENTIFY,
-        0,
-        0,
-    ) {
-        return false;
-    }
-
-    let data = unsafe { core::slice::from_raw_parts((dma_va + DMA_DATA_OFFSET) as *const u8, 512) };
-    let mut model = [0u8; 40];
-    let mut serial = [0u8; 20];
-    let model_len = ata_string(&data[54..94], &mut model);
-    let serial_len = ata_string(&data[20..40], &mut serial);
-    let lba48_supported = (u16::from_le_bytes([data[166], data[167]]) & (1 << 10)) != 0;
-    let sectors_lba48 = u64::from_le_bytes([
-        data[200], data[201], data[202], data[203], data[204], data[205], data[206], data[207],
-    ]);
-
-    let mut state = AhciState {
-        mmio_va: AHCI_MMIO_VA,
-        dma_va,
-        dma_phys0,
-        dma_phys1,
-        device: AhciDevice {
-            port,
-            signature,
-            is_atapi: signature == SATA_SIG_ATAPI,
-            model,
-            model_len,
-            serial,
-            serial_len,
-            sectors_lba48,
-            lba48_supported,
-            marker_sector: None,
-        },
-    };
-
-    // Scan the first 512 sectors for the kernel banner marker ("RustOS") as a strong
-    // end-to-end proof that real disk data is being read through DMA.
-    if !state.device.is_atapi {
-        for lba in 0..512u64 {
-            if !issue_command(
-                AHCI_MMIO_VA,
-                port,
-                dma_va,
-                dma_phys0,
-                dma_phys1,
-                ATA_CMD_READ_DMA_EXT,
-                lba,
-                1,
-            ) {
-                break;
-            }
-            let buf = unsafe {
-                core::slice::from_raw_parts((dma_va + DMA_DATA_OFFSET) as *const u8, 512)
-            };
-            if buf.windows(6).any(|w| w == b"RustOS") {
-                state.device.marker_sector = Some(lba);
-                break;
-            }
+        let slot = state.count;
+        let scan_marker = slot == 0;
+        if let Some(runtime) = bring_up_port(AHCI_MMIO_VA, port, slot, scan_marker) {
+            state.ports[slot] = Some(runtime);
+            state.count += 1;
         }
     }
 
+    let any = state.count > 0;
     interrupts::without_interrupts(|| {
         *AHCI.lock() = Some(state);
     });
-    true
+    any
 }
 
-fn read_sector_with(state: &AhciState, lba: u64, out: &mut [u8; 512]) -> Option<()> {
-    if state.device.is_atapi {
-        return None;
-    }
+fn read_sector_runtime(runtime: &PortRuntime, lba: u64, out: &mut [u8; 512]) -> Option<()> {
     if !issue_command(
-        state.mmio_va,
-        state.device.port,
-        state.dma_va,
-        state.dma_phys0,
-        state.dma_phys1,
+        AHCI_MMIO_VA,
+        runtime.port,
+        runtime.dma_va,
+        runtime.dma_phys0,
+        runtime.dma_phys1,
         ATA_CMD_READ_DMA_EXT,
         lba,
         1,
@@ -411,23 +409,43 @@ fn read_sector_with(state: &AhciState, lba: u64, out: &mut [u8; 512]) -> Option<
         return None;
     }
     let src = unsafe {
-        core::slice::from_raw_parts((state.dma_va + DMA_DATA_OFFSET) as *const u8, 512)
+        core::slice::from_raw_parts((runtime.dma_va + DMA_DATA_OFFSET) as *const u8, 512)
     };
     out.copy_from_slice(src);
     Some(())
 }
 
-/// Reads one 512-byte sector through the initialized AHCI port (READ DMA EXT).
-pub fn read_sector(lba: u64, out: &mut [u8; 512]) -> Option<()> {
+/// Reads one 512-byte sector from drive slot `index` (0 = first initialized SATA drive).
+pub fn read_sector_at(index: usize, lba: u64, out: &mut [u8; 512]) -> Option<()> {
     interrupts::without_interrupts(|| {
         let state = (*AHCI.lock())?;
-        read_sector_with(&state, lba, out)
+        let runtime = state.ports.get(index).copied().flatten()?;
+        read_sector_runtime(&runtime, lba, out)
     })
 }
 
-/// Returns the discovered AHCI device information, if the controller was initialized.
+/// Reads one 512-byte sector from the primary drive (slot 0).
+pub fn read_sector(lba: u64, out: &mut [u8; 512]) -> Option<()> {
+    read_sector_at(0, lba, out)
+}
+
+/// Number of initialized SATA drives.
+pub fn port_count() -> usize {
+    interrupts::without_interrupts(|| AHCI.lock().map(|s| s.count).unwrap_or(0))
+}
+
+/// Returns the discovered AHCI device information for drive slot `index`.
+pub fn info_at(index: usize) -> Option<AhciDevice> {
+    interrupts::without_interrupts(|| {
+        AHCI.lock()
+            .and_then(|s| s.ports.get(index).copied().flatten())
+            .map(|r| r.device)
+    })
+}
+
+/// Returns the primary drive information (slot 0).
 pub fn info() -> Option<AhciDevice> {
-    interrupts::without_interrupts(|| AHCI.lock().map(|s| s.device))
+    info_at(0)
 }
 
 /// True when an AHCI controller was found on the PCI bus (regardless of init success).
@@ -435,11 +453,15 @@ pub fn controller_seen() -> bool {
     interrupts::without_interrupts(|| *CONTROLLER_SEEN.lock())
 }
 
-/// Self-test: passes when no AHCI controller exists (i440fx IDE); otherwise requires a
-/// successful IDENTIFY plus two identical, non-trivial sector reads and the kernel marker.
+/// Self-test: passes when no AHCI controller exists (i440fx IDE); otherwise requires at
+/// least one initialized drive whose IDENTIFY succeeded, two identical non-trivial sector-0
+/// reads, and the kernel marker found in the scanned sectors.
 pub fn self_test() -> bool {
     if !controller_seen() {
         return true;
+    }
+    if port_count() == 0 {
+        return false;
     }
     let Some(device) = info() else {
         return false;
@@ -455,8 +477,7 @@ pub fn self_test() -> bool {
     if first != second {
         return false;
     }
-    let all_same = first.iter().all(|b| *b == first[0]);
-    if all_same {
+    if first.iter().all(|b| *b == first[0]) {
         return false;
     }
     device.marker_sector.is_some()

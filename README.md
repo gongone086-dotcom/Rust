@@ -1,6 +1,16 @@
-# RustOS Secure Kernel (x86_64) — v2.9.0
+# RustOS Secure Kernel (x86_64) — v2.10.0
 
 نواة `no_std` مكتوبة بلغة Rust لمعمارية `x86_64`، تم التحقق من بنائها بدون تحذيرات (`RUSTFLAGS="-D warnings"`) وتشغيلها فعليًا على QEMU وGitHub Actions مع 6 حزم اختبار سريعة عبر `isa-debug-exit`.
+
+## جديد `v2.10.0` — FAT32 للقراءة فوق AHCI
+
+1. **دعم عدة أقراص SATA**: `src/ahci.rs` بقى يجهّز حتى 4 منافذ (DMA مستقل لكل منفذ) ويعرض `port_count()` / `info_at(i)` / `read_sector_at(i, lba, buf)`.
+2. **`src/fat.rs`**: درايفر FAT32 للقراءة فقط — تحقق من BPB وتوقيع `FAT32   `، تتبّع سلاسل الكلاستر عبر جدول FAT، عرض الجذر بأسماء 8.3، والبحث (بدون حساسية لحالة الأحرف) وقراءة الملفات كاملة.
+3. **تركيب تلقائي**: `fat::init()` يجرّب كل أقراص AHCI ويركّب أول قرص يحتوي FAT32 صالح (قرص الإقلاع نفسه bootimage خام وليس نظام ملفات، فيُتخطى). يتحقق من `HELLO.TXT` ضمن `fat_ok`.
+4. **أوامر Shell جديدة**: `fatls` (يعرض الـlabel والكلاسترز وملفات الجذر) و`fatcat <file>` (يطبع محتوى ملف).
+5. **سكربت `scripts/make_fat_image.py`**: يبني صورة FAT32 حتمية (2 MiB، 4000 كلاستر) فيها `HELLO.TXT` و`INFO.TXT` للاختبار.
+6. **تحقق على QEMU q35** (بقرصين): `[AHCI] slot=1 port=1 … sectors=4096` ثم
+   `[FAT] mounted=true drive=1 label='RUSTOS' clusters=4000 root_entries=2 hello_ok=true` — وخطوة CI على q35 بقت تولّد الصورة وتركّبها وتتحقق من `fat_ok=true` و`[FAT] mounted=true` و`hello_ok=true`.
 
 ## جديد `v2.9.0` — أول درايفر حقيقي: AHCI (قراءة SATA عبر DMA)
 

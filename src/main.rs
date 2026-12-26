@@ -27,6 +27,7 @@ mod allocator;
 mod context;
 mod cpu_security;
 mod elf;
+mod fat;
 mod gdt;
 mod initrd;
 mod interrupts;
@@ -90,7 +91,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     vga_buffer::clear_screen();
     vga_buffer::set_color(vga_buffer::Color::LightCyan, vga_buffer::Color::Black);
     println!("========================================");
-    println!("     Welcome to RustOS Kernel v2.9.0    ");
+    println!("     Welcome to RustOS Kernel v2.10.0    ");
     println!("========================================");
     println!();
 
@@ -104,7 +105,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         security_log::Severity::Info,
         security_log::EventKind::Boot,
         5,
-        "Kernel v2.9.0 boot started",
+        "Kernel v2.10.0 boot started",
     );
 
     let phys_mem_offset = VirtAddr::new(boot_info.physical_memory_offset);
@@ -124,8 +125,6 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
             let _ = pci::configure_ecam(info.ecam_base, info.ecam_start_bus, info.ecam_end_bus);
         }
     }
-    // Initialize the AHCI (SATA) controller if present (no-op on platforms without AHCI).
-    let ahci_init_ok = ahci::init();
 
     let mem_report = memory::setup_memory_policies();
     let mem_all_ok = matches!(mem_report, Ok(ref r) if r.all_verified());
@@ -144,6 +143,12 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     } else {
         (false, false)
     };
+
+    // Initialize the AHCI (SATA) controller if present (no-op on platforms without AHCI),
+    // then mount a read-only FAT32 volume from the first AHCI drive that contains one.
+    // (Runs after the kernel heap is ready because FAT directory listing uses `Vec`.)
+    let ahci_init_ok = ahci::init();
+    let fat_init_ok = fat::init();
 
     // Initialize fast SYSCALL/SYSRET MSR path and IPC channels.
     let syscall_msr_ok = syscall_msr::init();
@@ -181,6 +186,8 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     let acpi_ok = acpi_found && acpi::self_test();
     // v2.9.0 addition: AHCI driver (IDENTIFY + DMA sector read + kernel marker scan).
     let ahci_ok = ahci_init_ok && ahci::self_test();
+    // v2.10.0 addition: read-only FAT32 volume over AHCI (root listing + HELLO.TXT read).
+    let fat_ok = fat_init_ok && fat::self_test();
     let hardening_ok = elf_hard_ok
         && vma_ok
         && ipc_safety_ok
@@ -190,7 +197,8 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         && crash_record_ok
         && pci_ok
         && acpi_ok
-        && ahci_ok;
+        && ahci_ok
+        && fat_ok;
 
     match mem_report {
         Ok(r) if r.all_verified() => {
@@ -271,7 +279,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         syscall_msr_ok
     );
     println!(
-        "[{}] Hardening: ELF={} VMA={} IPC_safety={} SpawnCleanup={} Keyboard={} HeapGrow={} Crash={} PCI={} ACPI={} AHCI={}",
+        "[{}] Hardening: ELF={} VMA={} IPC_safety={} SpawnCleanup={} Keyboard={} HeapGrow={} Crash={} PCI={} ACPI={} AHCI={} FAT={}",
         if hardening_ok { "OK" } else { "FAIL" },
         elf_hard_ok,
         vma_ok,
@@ -282,10 +290,11 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         crash_record_ok,
         pci_ok,
         acpi_ok,
-        ahci_ok
+        ahci_ok,
+        fat_ok
     );
     serial_println!(
-        "[{}] Hardening: ELF={} VMA={} IPC_safety={} SpawnCleanup={} Keyboard={} HeapGrow={} Crash={} PCI={} ACPI={} AHCI={}",
+        "[{}] Hardening: ELF={} VMA={} IPC_safety={} SpawnCleanup={} Keyboard={} HeapGrow={} Crash={} PCI={} ACPI={} AHCI={} FAT={}",
         if hardening_ok { "OK" } else { "FAIL" },
         elf_hard_ok,
         vma_ok,
@@ -296,7 +305,8 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         crash_record_ok,
         pci_ok,
         acpi_ok,
-        ahci_ok
+        ahci_ok,
+        fat_ok
     );
     println!(
         "[OK] CPU sec: SMEP={} SMAP={} UMIP={} RDRAND={} SYSCALL={}",
@@ -324,7 +334,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     );
 
     serial_println!(
-        "[RustOS v2.9.0] Boot OK | mem_ok={} | heap_ok={} | ramfs_ok={} | kguard_ok={} | elf_wx_ok={} | ipc_ok={} | sc_ok={} | noncanon={} | ctx_ok={} | hash_ok={} | sha256_ok={} | hmac_ok={} | msr_ok={} | hardening_ok={} | pci_ok={} | acpi_ok={} | ahci_ok={} | smep={} | smap={} | umip={} | rdrand={}",
+        "[RustOS v2.10.0] Boot OK | mem_ok={} | heap_ok={} | ramfs_ok={} | kguard_ok={} | elf_wx_ok={} | ipc_ok={} | sc_ok={} | noncanon={} | ctx_ok={} | hash_ok={} | sha256_ok={} | hmac_ok={} | msr_ok={} | hardening_ok={} | pci_ok={} | acpi_ok={} | ahci_ok={} | fat_ok={} | smep={} | smap={} | umip={} | rdrand={}",
         mem_all_ok,
         heap_ok,
         ramfs_ok,
@@ -342,6 +352,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         pci_ok,
         acpi_ok,
         ahci_ok,
+        fat_ok,
         sec_features.smep,
         sec_features.smap,
         sec_features.umip,
@@ -424,22 +435,40 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
             }
         });
         serial_println!("[PCI] devices={} ecam={}", pci_count, pci::using_ecam());
-        match ahci::info() {
-            Some(dev) => serial_println!(
-                "[AHCI] port={} sig=0x{:x} atapi={} lba48={} sectors={} model='{}' serial='{}' marker_sector={:?}",
-                dev.port,
-                dev.signature,
-                dev.is_atapi,
-                dev.lba48_supported,
-                dev.sectors_lba48,
-                core::str::from_utf8(&dev.model[..dev.model_len]).unwrap_or("?"),
-                core::str::from_utf8(&dev.serial[..dev.serial_len]).unwrap_or("?"),
-                dev.marker_sector
-            ),
-            None => serial_println!(
+        let ahci_ports = ahci::port_count();
+        for idx in 0..ahci_ports {
+            if let Some(dev) = ahci::info_at(idx) {
+                serial_println!(
+                    "[AHCI] slot={} port={} sig=0x{:x} lba48={} sectors={} model='{}' serial='{}' marker_sector={:?}",
+                    idx,
+                    dev.port,
+                    dev.signature,
+                    dev.lba48_supported,
+                    dev.sectors_lba48,
+                    core::str::from_utf8(&dev.model[..dev.model_len]).unwrap_or("?"),
+                    core::str::from_utf8(&dev.serial[..dev.serial_len]).unwrap_or("?"),
+                    dev.marker_sector
+                );
+            }
+        }
+        if ahci_ports == 0 {
+            serial_println!(
                 "[AHCI] controller_seen={} (no AHCI device initialized)",
                 ahci::controller_seen()
+            );
+        }
+        let (fat_mounted, fat_entries, fat_hello_ok) = fat::status();
+        match fat::volume() {
+            Some(vol) => serial_println!(
+                "[FAT] mounted={} drive={} label='{}' clusters={} root_entries={} hello_ok={}",
+                fat_mounted,
+                vol.drive_index,
+                core::str::from_utf8(&vol.label).unwrap_or("?").trim(),
+                vol.cluster_count,
+                fat_entries,
+                fat_hello_ok
             ),
+            None => serial_println!("[FAT] mounted=false (no FAT32 volume found)"),
         }
         if let Some(info) = acpi::info() {
             serial_println!(

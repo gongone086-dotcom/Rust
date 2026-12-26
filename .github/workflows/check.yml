@@ -61,7 +61,7 @@ jobs:
             > ci-artifacts/serial-boot.log 2>&1 || status=$?
           cat ci-artifacts/serial-boot.log
           test "$status" -eq 33
-          grep -Fq "[RustOS v2.9.0] Boot OK" ci-artifacts/serial-boot.log
+          grep -Fq "[RustOS v2.10.0] Boot OK" ci-artifacts/serial-boot.log
           grep -Fq "mem_ok=true" ci-artifacts/serial-boot.log
           grep -Fq "heap_ok=true" ci-artifacts/serial-boot.log
           grep -Fq "ramfs_ok=true" ci-artifacts/serial-boot.log
@@ -80,26 +80,32 @@ jobs:
           grep -Fq "acpi_ok=true" ci-artifacts/serial-boot.log
           grep -Fq "[CONTEXT] demo_worker woke from HLT via timer interrupt" ci-artifacts/serial-boot.log
 
-      - name: Build & run q35 hardware test (ECAM + ACPI MCFG + AHCI, isa-debug-exit)
+      - name: Build & run q35 hardware test (ECAM + ACPI MCFG + AHCI + FAT32, isa-debug-exit)
         shell: bash
         run: |
           set -euo pipefail
           RUSTFLAGS="-D warnings" cargo bootimage --features test-boot
+          python3 scripts/make_fat_image.py ci-artifacts/fat.img
           status=0
           timeout --signal=TERM 20s qemu-system-x86_64 \
             -machine q35 \
             -drive format=raw,file=target/x86_64-rust_os/debug/bootimage-rust_os.bin \
+            -drive file=ci-artifacts/fat.img,format=raw,if=ide,index=1 \
             -display none -serial stdio -no-reboot \
             -cpu qemu64,+smep,+smap,+umip,+rdrand \
             -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
             > ci-artifacts/serial-q35.log 2>&1 || status=$?
           cat ci-artifacts/serial-q35.log
           test "$status" -eq 33
-          grep -Fq "[RustOS v2.9.0] Boot OK" ci-artifacts/serial-q35.log
+          grep -Fq "[RustOS v2.10.0] Boot OK" ci-artifacts/serial-q35.log
           grep -Fq "ecam=true" ci-artifacts/serial-q35.log
           grep -Fq "mcfg=true" ci-artifacts/serial-q35.log
           grep -Fq "ahci_ok=true" ci-artifacts/serial-q35.log
           grep -Fq "model='QEMU HARDDISK'" ci-artifacts/serial-q35.log
+          grep -Fq "[AHCI] slot=1" ci-artifacts/serial-q35.log
+          grep -Fq "fat_ok=true" ci-artifacts/serial-q35.log
+          grep -Fq "[FAT] mounted=true" ci-artifacts/serial-q35.log
+          grep -Fq "hello_ok=true" ci-artifacts/serial-q35.log
 
       - name: Build & run Ring 3 multi-process ELF64 suite (isa-debug-exit)
         shell: bash

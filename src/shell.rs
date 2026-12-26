@@ -1,5 +1,7 @@
+extern crate alloc;
+
 use crate::{
-    acpi, ahci, allocator, cpu_security, initrd, ipc, keyboard, memory, pci, print, println,
+    acpi, ahci, allocator, cpu_security, fat, initrd, ipc, keyboard, memory, pci, print, println,
     process, ramfs, security_log, serial_print, serial_println, vga_buffer,
 };
 use x86_64::instructions::port::Port;
@@ -109,6 +111,8 @@ fn cmd_help() {
     out_line("  lspci             - Enumerate PCI/PCIe devices (config mechanism #1)");
     out_line("  acpi              - Show ACPI tables (RSDP, FACP, MADT/APIC, HPET, MCFG)");
     out_line("  ahci              - Show AHCI/SATA device info and test a DMA sector read");
+    out_line("  fatls             - List files on the mounted FAT32 volume");
+    out_line("  fatcat <file>     - Print a file from the mounted FAT32 volume (8.3 name)");
     out_line("  aslr              - Show CPU security flags & ASLR sample");
     out_line("  ipc               - Show IPC channel stats & run ping test");
     out_line("  clear             - Clear VGA screen");
@@ -518,14 +522,13 @@ fn cmd_ahci() {
             let model = core::str::from_utf8(&dev.model[..dev.model_len]).unwrap_or("?");
             let serial = core::str::from_utf8(&dev.serial[..dev.serial_len]).unwrap_or("?");
             println!(
-                "AHCI port={} sig=0x{:x} atapi={} lba48={} sectors={} model='{}' serial='{}'",
-                dev.port, dev.signature, dev.is_atapi, dev.lba48_supported, dev.sectors_lba48, model, serial
+                "AHCI port={} sig=0x{:x} lba48={} sectors={} model='{}' serial='{}'",
+                dev.port, dev.signature, dev.lba48_supported, dev.sectors_lba48, model, serial
             );
             serial_println!(
-                "AHCI port={} sig=0x{:x} atapi={} lba48={} sectors={} model='{}' serial='{}'",
+                "AHCI port={} sig=0x{:x} lba48={} sectors={} model='{}' serial='{}'",
                 dev.port,
                 dev.signature,
-                dev.is_atapi,
                 dev.lba48_supported,
                 dev.sectors_lba48,
                 model,
@@ -560,6 +563,75 @@ fn cmd_ahci() {
                 out_line("AHCI: no controller on this platform.");
             }
         }
+    }
+}
+
+fn cmd_fatls() {
+    match fat::volume() {
+        Some(vol) => {
+            let label = core::str::from_utf8(&vol.label).unwrap_or("?").trim();
+            println!(
+                "FAT32 volume '{}' (drive={} clusters={} cluster_bytes={})",
+                label,
+                vol.drive_index,
+                vol.cluster_count,
+                vol.cluster_bytes()
+            );
+            serial_println!(
+                "FAT32 volume '{}' (drive={} clusters={} cluster_bytes={})",
+                label,
+                vol.drive_index,
+                vol.cluster_count,
+                vol.cluster_bytes()
+            );
+            for entry in fat::list_dir(&vol, vol.root_cluster) {
+                let kind = if entry.is_dir { "dir " } else { "file" };
+                println!("  {} {:>8}  {}", kind, entry.size, entry.name);
+                serial_println!("  {} {:>8}  {}", kind, entry.size, entry.name);
+            }
+        }
+        None => out_line("FAT32: no volume mounted."),
+    }
+}
+
+fn cmd_fatcat(name: &str) {
+    if name.is_empty() {
+        out_line("Usage: fatcat <file>");
+        return;
+    }
+    let Some(vol) = fat::volume() else {
+        out_line("FAT32: no volume mounted.");
+        return;
+    };
+    let Some(entry) = fat::find_entry(&vol, vol.root_cluster, name) else {
+        out_line("FAT32: file not found.");
+        return;
+    };
+    if entry.is_dir {
+        out_line("FAT32: entry is a directory.");
+        return;
+    }
+    if entry.size as usize > 64 * 1024 {
+        out_line("FAT32: file too large to print (max 64 KiB).");
+        return;
+    }
+    let mut buf = alloc::vec![0u8; entry.size as usize];
+    match fat::read_entry(&vol, &entry, &mut buf) {
+        Some(n) => match core::str::from_utf8(&buf[..n]) {
+            Ok(text) => {
+                print!("{}", text);
+                serial_print!("{}", text);
+                if !text.ends_with('\n') {
+                    println!();
+                    serial_println!();
+                }
+            }
+            Err(_) => {
+                println!("<binary {} bytes>", n);
+                serial_println!("<binary {} bytes>", n);
+            }
+        },
+        None => out_line("FAT32: read failed."),
     }
 }
 
@@ -601,6 +673,8 @@ pub fn execute_line(line: &str) {
         "lspci" => cmd_lspci(),
         "acpi" => cmd_acpi(),
         "ahci" => cmd_ahci(),
+        "fatls" => cmd_fatls(),
+        "fatcat" => cmd_fatcat(arg),
         "spawn" => cmd_spawn(arg),
         "kill" => cmd_kill(arg),
         "reap" => cmd_reap(),
