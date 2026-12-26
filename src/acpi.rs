@@ -33,6 +33,12 @@ pub struct AcpiInfo {
     pub ecam_base: u64,
     pub ecam_start_bus: u8,
     pub ecam_end_bus: u8,
+    pub pm1a_cnt_blk: u32,
+    pub pm1b_cnt_blk: u32,
+    pub reset_reg_space: u8,
+    pub reset_reg_addr: u64,
+    pub reset_value: u8,
+    pub has_reset_reg: bool,
 }
 
 const EMPTY_TABLE: AcpiTable = AcpiTable {
@@ -58,6 +64,12 @@ const EMPTY_INFO: AcpiInfo = AcpiInfo {
     ecam_base: 0,
     ecam_start_bus: 0,
     ecam_end_bus: 0,
+    pm1a_cnt_blk: 0,
+    pm1b_cnt_blk: 0,
+    reset_reg_space: 0,
+    reset_reg_addr: 0,
+    reset_value: 0,
+    has_reset_reg: false,
 };
 
 static ACPI_STATE: Mutex<Option<AcpiInfo>> = Mutex::new(None);
@@ -194,6 +206,29 @@ fn parse_hpet(table: &[u8], info: &mut AcpiInfo) {
     }
 }
 
+fn parse_fadt(table: &[u8], info: &mut AcpiInfo) {
+    info.has_fadt = true;
+    // PM1a_CNT_BLK at offset 64, PM1b_CNT_BLK at 68 (FADT >= 72 bytes).
+    if let Some(v) = rd_u32(table, 64) {
+        info.pm1a_cnt_blk = v;
+    }
+    if let Some(v) = rd_u32(table, 68) {
+        info.pm1b_cnt_blk = v;
+    }
+    // RESET_REG (Generic Address Structure at 116..128) and RESET_VALUE at 128.
+    if table.len() >= 129 {
+        let space = table[116];
+        let addr = rd_u64(table, 120).unwrap_or(0);
+        let value = table[128];
+        if space == 1 && addr != 0 && value != 0 {
+            info.has_reset_reg = true;
+            info.reset_reg_space = space;
+            info.reset_reg_addr = addr;
+            info.reset_value = value;
+        }
+    }
+}
+
 fn parse_mcfg(table: &[u8], info: &mut AcpiInfo) {
     info.has_mcfg = true;
     // Header (36) + reserved (8) + first allocation entry (16 bytes).
@@ -263,7 +298,7 @@ fn parse_all() -> Option<AcpiInfo> {
         };
         info.table_count += 1;
         match &sig {
-            b"FACP" => info.has_fadt = true,
+            b"FACP" => parse_fadt(table, &mut info),
             b"APIC" => parse_madt(table, &mut info),
             b"HPET" => parse_hpet(table, &mut info),
             b"MCFG" => parse_mcfg(table, &mut info),

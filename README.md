@@ -1,6 +1,14 @@
-# RustOS Secure Kernel (x86_64) — v2.16.0
+# RustOS Secure Kernel (x86_64) — v2.17.0
 
 نواة `no_std` مكتوبة بلغة Rust لمعمارية `x86_64`، تم التحقق من بنائها دون تحذيرات (`RUSTFLAGS="-D warnings"`) وتشغيلها فعليًا على QEMU وGitHub Actions مع 6 حزم اختبار سريعة عبر `isa-debug-exit`.
+
+## جديد `v2.17.0` — إدارة الطاقة ACPI + توثيق Syscall ABI
+
+1. **تحليل FADT في `src/acpi.rs`**: قراءة `PM1a_CNT_BLK` (offset 64) و`PM1b_CNT_BLK` (68) وسجل إعادة التشغيل `RESET_REG` (GAS عند 116..128) و`RESET_VALUE` (128).
+2. **`src/power.rs`**: `power::shutdown()` يكتب `SLP_TYP=0 | SLP_EN` (0x2000) إلى `PM1a_CNT_BLK` (إطفاء ACPI S5)، و`power::reboot()` يستخدم سجل إعادة التشغيل من FADT إن وُجد وإلا نبضة 8042 (0x64).
+3. **أوامر Shell**: `power` (يعرض PM1a_CNT/PM1b/reset reg)، `shutdown` (إطفاء ACPI S5)، و`reboot` يستخدم `power::reboot`.
+4. **اختبار `power_ok`** ضمن `hardening_ok` وCI: على QEMU i440fx `[POWER] pm1a_cnt=0x604 reset_reg=false`؛ على q35 `reset_reg=true addr=0xcf9 value=0x0f`.
+5. **توثيق ABI كامل**: `docs/SYSCALL-ABI.md` — اصطلاح الاستدعاء (`int 0x80` و`syscall/sysret`)، أكواد الأخطاء، الـcapabilities، جدول الـ11 syscall بالتفصيل، دلالات التحقق من المؤشرات/W^X/MMAP/IPC/PIE، ومثال Rust.
 
 ## جديد `v2.16.0` — Ext2 للكتابة (إنشاء/استبدال/حذف + مجلدات)
 

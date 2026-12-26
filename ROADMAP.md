@@ -1,8 +1,8 @@
 # RustOS — خريطة التطوير (Roadmap)
 
-> الحالة الحالية: **v2.16.0** — نواة x86_64 أحادية النواة (Uniprocessor) بـ Ring 3 multi-process،
+> الحالة الحالية: **v2.17.0** — نواة x86_64 أحادية النواة (Uniprocessor) بـ Ring 3 multi-process،
 > إدارة ذاكرة افتراضية/فيزيائية، جدولة استباقية، IPC، RamFS، ELF64، وسجل تدقيق HMAC-SHA256،
-> مع توسيع ديناميكي للـKernel Heap وOOM handler وCrashRecord، ودعم ELF PIE (ET_DYN + ASLR)، تعداد PCI، واكتشاف جداول ACPI، وBARs/Capabilities لأجهزة PCI، ووصول ECAM عبر MCFG، وأول درايفر تخزين AHCI (قراءة أقراص SATA)، وFAT32 قراءة/كتابة فوقه، وطبقة VFS موحّدة، ومجلدات فرعية وحذف في FAT32، وتشغيل HPET وقراءة IOAPIC/LAPIC، وPartition Manager + Ext2 قراءة/كتابة.
+> مع توسيع ديناميكي للـKernel Heap وOOM handler وCrashRecord، ودعم ELF PIE (ET_DYN + ASLR)، تعداد PCI، واكتشاف جداول ACPI، وBARs/Capabilities لأجهزة PCI، ووصول ECAM عبر MCFG، وأول درايفر تخزين AHCI (قراءة أقراص SATA)، وFAT32 قراءة/كتابة فوقه، وطبقة VFS موحّدة، ومجلدات فرعية وحذف في FAT32، وتشغيل HPET وقراءة IOAPIC/LAPIC، وPartition Manager + Ext2 قراءة/كتابة، وإدارة طاقة ACPI (shutdown/reboot).
 >
 > الرموز: ✅ منفّذ ومغطّى باختبار — 🟡 جزئي/أساس موجود — ⛔ مخطط (لم يبدأ)
 
@@ -30,7 +30,7 @@
 | Threads وSynchronization | ⛔ | يحتاج futex/atomic wait + مساحات عنوان مشتركة. |
 | User/Kernel Mode Isolation | ✅ | GDT/TSS/Ring 3 + `iretq` trampoline + CR3 منفصل + اختبارات `iso_a/iso_b` وعزل الأخطاء. |
 | Signals | ⛔ | المطلوب: `SYS_KILL`/signal mask + تسليم عند العودة لـ Ring 3. |
-| System Calls ABI مستقر | 🟡 | 11 syscall عبر `int 0x80` و`SYSCALL/SYSRET` مع capability allowlist؛ المطلوب توثيق ABI + إرجاع `errno` موحد. |
+| System Calls ABI مستقر | ✅ | 11 syscall عبر `int 0x80` و`SYSCALL/SYSRET` مع capability allowlist وأكواد أخطاء موحدة، موثّقة بالكامل في `docs/SYSCALL-ABI.md` (v2.17.0). |
 | Dynamic Linking | 🟡 | `ET_DYN` (PIE) مدعوم الآن مع قاعدة تحميل عشوائية (v2.5.0)؛ المطلوب `.so` + PLT/GOT + dynamic loader. |
 | ELF64 Loader متكامل | ✅ | تحقق كامل من الترويسة، نقطة الدخول داخل مقطع تنفيذي، `p_align`، دمج صلاحيات الصفحات المشتركة مع رفض `W+X`. |
 | Process Permissions | 🟡 | `SyscallCaps` bitmask لكل عملية + ملكية قنوات IPC؛ المطلوب UID/GID وصلاحيات ملفات. |
@@ -58,7 +58,7 @@
 | التعريف | الحالة | ملاحظات |
 |---|---|---|
 | PCIe | 🟡 | تعداد PCI + `lspci` (v2.5.0)، BARs/capabilities/command (v2.7.0)، وECAM من MCFG مع fallback لآلية #1 (v2.8.0)؛ المطلوب MSI/MSI-X + تشغيل درايفرات (AHCI/NVMe/xHCI). |
-| ACPI | 🟡 | اكتشاف RSDP/RSDT/XSDT وتحليل FACP/MADT/HPET/MCFG + أمر `acpi` (v2.6.0)، وتشغيل عدّاد HPET وقراءة IOAPIC/LAPIC (v2.14.0)؛ المطلوب تحويل المقاطعات لـIOAPIC/APIC timer وإدارة الطاقة والإطفاء. |
+| ACPI | 🟡 | اكتشاف RSDP/RSDT/XSDT وتحليل FACP/MADT/HPET/MCFG (v2.6.0)، تشغيل HPET وقراءة IOAPIC/LAPIC (v2.14.0)، وإدارة الطاقة S5 shutdown/reboot عبر FADT (v2.17.0)؛ المطلوب تحويل المقاطعات لـIOAPIC/APIC timer ونوم S3. |
 | USB / xHCI | ⛔ | يحتاج PCIe + مؤقت عالي الدقة. |
 | USB HID | ⛔ | ماوس/كيبورد فوق xHCI. |
 | AHCI / NVMe | ⛔ | تخزين (انظر القسم 3). |
@@ -133,6 +133,7 @@
 - ✅ إضافات v2.14.0: HPET (ساعة نانوثانية أحادية الاتجاه) + قراءة IOAPIC/LAPIC + أوامر `hpet`/`ioapic`.
 - ✅ إضافات v2.15.0: Partition Manager (MBR/GPT) + Ext2 للقراءة عبر VFS (`/ext2`) + أوامر `parts`/`ext2ls`/`ext2cat`.
 - ✅ إضافات v2.16.0: Ext2 للكتابة — تخصيص كتل/inodes، إنشاء/استبدال/حذف، مجلدات، `ext2write`/`ext2mkdir`/`ext2rm`.
+- ✅ إضافات v2.17.0: إدارة طاقة ACPI (FADT PM1a_CNT shutdown + reset register reboot + أوامر `power`/`shutdown`) + توثيق `docs/SYSCALL-ABI.md`.
 - ⏭️ التالي: تحويل المؤقت/المقاطعات إلى LAPIC timer + IOAPIC، أو Threads/Signals، أو KPTI، أو Page Cache.
 - **معيار القبول**: كل اختبارات `test-*` خضراء + اختبارات جديدة لـ threads/ELF PIE/OOM.
 

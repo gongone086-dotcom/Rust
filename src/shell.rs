@@ -5,7 +5,6 @@ use crate::{
     partition, pci, print, println, process, ramfs, security_log, serial_print, serial_println,
     vga_buffer, vfs,
 };
-use x86_64::instructions::port::Port;
 
 const MAX_LINE: usize = 128;
 const PROMPT: &str = "rustos> ";
@@ -110,6 +109,8 @@ fn cmd_help() {
     out_line("  mounts            - Show VFS mount points (/ram, /fat)");
     out_line("  hpet              - Show HPET clock info and uptime (ns/ms)");
     out_line("  ioapic            - Show I/O APIC and Local APIC info");
+    out_line("  power             - Show ACPI power management (PM1a_CNT / reset register)");
+    out_line("  shutdown          - Power off via ACPI S5");
     out_line("  parts             - Show MBR/GPT partitions found on AHCI drives");
     out_line("  ext2ls [path]     - List files on the mounted read-only ext2 volume");
     out_line("  ext2cat <path>    - Print a file from ext2 (e.g. ext2cat SUB/NOTE.TXT)");
@@ -1099,14 +1100,40 @@ fn cmd_mkdir(path: &str) {
     }
 }
 
+fn cmd_power() {
+    match acpi::info() {
+        Some(i) => {
+            println!(
+                "Power: PM1a_CNT=0x{:x} PM1b_CNT=0x{:x} reset_reg={} space={} addr=0x{:x} value=0x{:02x}",
+                i.pm1a_cnt_blk,
+                i.pm1b_cnt_blk,
+                i.has_reset_reg,
+                i.reset_reg_space,
+                i.reset_reg_addr,
+                i.reset_value
+            );
+            serial_println!(
+                "Power: PM1a_CNT=0x{:x} PM1b_CNT=0x{:x} reset_reg={} space={} addr=0x{:x} value=0x{:02x}",
+                i.pm1a_cnt_blk,
+                i.pm1b_cnt_blk,
+                i.has_reset_reg,
+                i.reset_reg_space,
+                i.reset_reg_addr,
+                i.reset_value
+            );
+        }
+        None => out_line("ACPI: no FADT available."),
+    }
+}
+
+fn cmd_shutdown() -> ! {
+    out_line("Powering off (ACPI S5)...");
+    crate::power::shutdown()
+}
+
 fn cmd_reboot() -> ! {
     out_line("Rebooting...");
-    x86_64::instructions::interrupts::disable();
-    unsafe {
-        let mut port: Port<u8> = Port::new(0x64);
-        port.write(0xFE);
-    }
-    crate::hlt_loop()
+    crate::power::reboot()
 }
 
 /// Executes a single shell command line.
@@ -1146,6 +1173,8 @@ pub fn execute_line(line: &str) {
         "mkdir" => cmd_mkdir(arg),
         "hpet" => cmd_hpet(),
         "ioapic" => cmd_ioapic(),
+        "power" => cmd_power(),
+        "shutdown" => cmd_shutdown(),
         "parts" => cmd_parts(),
         "ext2ls" => cmd_ext2ls(arg),
         "ext2cat" => cmd_ext2cat(arg),

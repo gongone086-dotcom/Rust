@@ -1,0 +1,79 @@
+# RustOS Syscall ABI (v2.17.0)
+
+## Calling convention
+Two entry points share the same dispatcher (`src/syscall.rs`):
+
+| Gate | Instruction | Notes |
+|---|---|---|
+| Legacy | `int 0x80` | Ring-3 IDT gate (`DPL=3`); `rcx`/`r11` preserved via `iretq`. |
+| Fast | `syscall` / `sysret` | `IA32_STAR`/`LSTAR`/`FMASK` configured in `syscall_msr.rs`; masks IF/DF/TF/AC. |
+
+- **Syscall number:** `rax`
+- **Arguments:** `rdi` (arg1), `rsi` (arg2), `rdx` (arg3), `r10` (arg4; reserved)
+- **Return:** `rax` — non-negative value on success, or a negative `SyscallError` code.
+- **Preserved:** all registers except `rax` (and `rcx`/`r11` clobbered by `syscall` itself).
+- **Interrupts:** disabled on entry; kernel re-enables user `IF` on return.
+
+## Error codes (`#[repr(i64)] enum SyscallError`)
+| Value | Name | Meaning |
+|---|---|---|
+| -1 | `InvalidSyscall` | Unknown syscall number |
+| -2 | `InvalidAddress` | User pointer not canonical / unmapped / not user-accessible / read-only target / non-canonical |
+| -3 | `InvalidLength` | Zero or oversized length, or IPC receive buffer smaller than message |
+| -4 | `PermissionDenied` | Capability allowlist denial, W^X violation, or IPC channel ownership violation |
+| -5 | `IoError` | IPC channel inactive/full/invalid |
+| -6 | `OutOfMemory` | Frame/heap/arena exhaustion |
+
+## Per-process capabilities (`SyscallCaps` bitmask, bit = syscall number)
+`CAPS_STANDARD_USER` = all syscalls below. `CAPS_SANDBOX_USER` = `WRITE | GETPID | EXIT` only.
+The kernel shell (PID 0) runs with `CAPS_ALL`. Denied calls are recorded in the HMAC audit log.
+
+## Syscall table
+| # | Name | Args (rdi, rsi, rdx) | Returns | Cap |
+|---|---|---|---|---|
+| 1 | `SYS_WRITE` | ptr, len, – | bytes written | `CAP_WRITE` |
+| 2 | `SYS_GETPID` | – | current PID | `CAP_GETPID` |
+| 3 | `SYS_YIELD` | – | 0 | `CAP_YIELD` |
+| 4 | `SYS_EXIT` | code, –, – | does not return | `CAP_EXIT` |
+| 5 | `SYS_READ` | ptr, max_len, – | bytes read (0 if none) | `CAP_READ` |
+| 6 | `SYS_BRK` | new_end, –, – | new break (or current if 0) | `CAP_BRK` |
+| 7 | `SYS_MMAP` | addr_hint, len, prot | mapped address | `CAP_MMAP` |
+| 8 | `SYS_IPC_SEND` | channel_id, ptr, len | bytes sent | `CAP_IPC_SEND` |
+| 9 | `SYS_IPC_RECV` | channel_id, ptr, max_len | bytes received (0 = empty) | `CAP_IPC_RECV` |
+| 10 | `SYS_IPC_CREATE` | – | channel id | `CAP_IPC_CREATE` |
+| 11 | `SYS_MUNMAP` | addr, len, – | pages unmapped | `CAP_MUNMAP` |
+
+### Semantics
+- **Pointer validation:** every user buffer is validated page-by-page (`PRESENT|USER_ACCESSIBLE`,
+  `WRITABLE` for outputs) with `checked_add` overflow checks and SMAP `stac`/`clac` guards.
+- **`SYS_WRITE`:** `1..=256` bytes, must be valid UTF-8; echoed on serial as `[USER] …`.
+- **`SYS_READ`:** unified input (PS/2 keyboard + COM1 IRQ4/poll), up to 256 bytes, non-blocking.
+- **`SYS_BRK`:** heap range `0x4020_0000..0x4040_0000`, RW+NX pages, rollback on failure.
+- **`SYS_MMAP`:** `len <= 256 KiB`; `prot` bits: `PROT_READ=1`, `PROT_WRITE=2`, `PROT_EXEC=4`
+  (`PROT_WRITE|PROT_EXEC` always rejected). `addr_hint == 0` picks a free range in
+  `0x4050_0000..0x4100_0000` with a guard page; non-zero hints must be page-aligned, inside
+  the arena, overflow-free and completely unmapped.
+- **`SYS_MUNMAP`:** page-aligned `addr`; every page must belong to an `mmap` region (ELF, heap,
+  stack pages are rejected untouched). Partial unmaps split the region.
+- **IPC:** `MAX_MSG_SIZE=128`, 8 channels, queue depth 8. Channel 0 is shared; channels created
+  with `SYS_IPC_CREATE` are owned by the calling PID (only owner/kernel may use them).
+  `SYS_IPC_RECV` is lossless: the message is dequeued only after the full payload is copied to
+  user memory; a too-small buffer returns `InvalidLength` and keeps the message queued.
+- **PIE/ELF:** `ET_EXEC` loads at link addresses; `ET_DYN` loads at a randomized page-aligned
+  base in `0x4110_0000..0x41C0_0000` (ChaCha20 DRBG). Entry must be inside a file-backed
+  executable `PT_LOAD`; overlapping segments sharing a page are merged with strict W^X.
+
+## Userland example (Rust, `no_std`)
+```rust
+#[inline(always)]
+unsafe fn syscall3(num: u64, a1: u64, a2: u64, a3: u64) -> i64 {
+    let ret: i64;
+    asm!("syscall",
+        inlateout("rax") num as i64 => ret,
+        in("rdi") a1, in("rsi") a2, in("rdx") a3,
+        lateout("rcx") _, lateout("r11") _, options(nostack));
+    ret
+}
+let n = unsafe { syscall3(1 /* SYS_WRITE */, msg.as_ptr() as u64, msg.len() as u64, 0) };
+```
+See `userland/rust_app/src/main.rs` for a complete Ring-3 program (GETPID, BRK, WRITE, EXIT).
