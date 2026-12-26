@@ -44,6 +44,14 @@ pub const CAP_TCP_CONNECT: u64 = 1 << 29;
 pub const CAP_TCP_SEND: u64 = 1 << 30;
 pub const CAP_TCP_RECV: u64 = 1 << 31;
 pub const CAP_TCP_CLOSE: u64 = 1 << 32;
+pub const CAP_GETUID: u64 = 1 << 33;
+pub const CAP_SETUID: u64 = 1 << 34;
+pub const CAP_GETGID: u64 = 1 << 35;
+pub const CAP_SETGID: u64 = 1 << 36;
+pub const CAP_FS_STAT: u64 = 1 << 37;
+pub const CAP_FS_CHMOD: u64 = 1 << 38;
+pub const CAP_FS_SYMLINK: u64 = 1 << 39;
+pub const CAP_FS_READLINK: u64 = 1 << 40;
 
 pub const CAPS_ALL: u64 = u64::MAX;
 pub const CAPS_STANDARD_USER: u64 = CAP_WRITE
@@ -77,7 +85,15 @@ pub const CAPS_STANDARD_USER: u64 = CAP_WRITE
     | CAP_TCP_CONNECT
     | CAP_TCP_SEND
     | CAP_TCP_RECV
-    | CAP_TCP_CLOSE;
+    | CAP_TCP_CLOSE
+    | CAP_GETUID
+    | CAP_SETUID
+    | CAP_GETGID
+    | CAP_SETGID
+    | CAP_FS_STAT
+    | CAP_FS_CHMOD
+    | CAP_FS_SYMLINK
+    | CAP_FS_READLINK;
 /// Restricted sandbox profile (deliberately denies mmap/brk/ipc/read).
 pub const CAPS_SANDBOX_USER: u64 = CAP_WRITE | CAP_GETPID | CAP_EXIT;
 
@@ -144,6 +160,9 @@ pub struct ProcessControlBlock {
     pub sig_handlers: [u64; 32],
     /// Blocked-signal bitmask (bit N = signal N blocked).
     pub sig_mask: u64,
+    /// Process credentials (v2.35.0): 0 = root, 1000+ = regular users.
+    pub uid: u32,
+    pub gid: u32,
 }
 
 pub struct Scheduler {
@@ -231,6 +250,8 @@ impl Scheduler {
             fs_base: 0,
             sig_handlers: [0u64; 32],
             sig_mask: 0,
+            uid: 0,
+            gid: 0,
         });
 
         Ok(pid)
@@ -332,6 +353,8 @@ impl Scheduler {
             fs_base: 0,
             sig_handlers: [0u64; 32],
             sig_mask: 0,
+            uid: 0,
+            gid: 0,
         });
 
         Ok((pid, loaded.entry_point, user_rsp))
@@ -399,6 +422,8 @@ impl Scheduler {
             fs_base: 0,
             sig_handlers: [0u64; 32],
             sig_mask: 0,
+            uid: 0,
+            gid: 0,
         });
         Ok(pid)
     }
@@ -513,6 +538,53 @@ impl Scheduler {
         let old = pcb.sig_handlers[sig as usize];
         pcb.sig_handlers[sig as usize] = handler;
         Ok(old)
+    }
+
+    /// Current process UID (0 = root, default for kernel-spawned processes).
+    pub fn current_uid(&self) -> u32 {
+        self.current_index
+            .and_then(|idx| self.processes[idx].as_ref())
+            .map(|p| p.uid)
+            .unwrap_or(0)
+    }
+
+    /// Current process GID.
+    pub fn current_gid(&self) -> u32 {
+        self.current_index
+            .and_then(|idx| self.processes[idx].as_ref())
+            .map(|p| p.gid)
+            .unwrap_or(0)
+    }
+
+    /// Sets the current process UID: root (uid 0) may switch to any UID; other users may
+    /// only "change" to their existing UID.
+    pub fn set_current_uid(&mut self, uid: u32) -> Result<(), &'static str> {
+        let Some(idx) = self.current_index else {
+            return Err("no current process");
+        };
+        let Some(pcb) = self.processes[idx].as_mut() else {
+            return Err("no current process");
+        };
+        if pcb.uid != 0 && pcb.uid != uid {
+            return Err("permission denied");
+        }
+        pcb.uid = uid;
+        Ok(())
+    }
+
+    /// Sets the current process GID: root (uid 0) or a process already in `gid` may set it.
+    pub fn set_current_gid(&mut self, gid: u32) -> Result<(), &'static str> {
+        let Some(idx) = self.current_index else {
+            return Err("no current process");
+        };
+        let Some(pcb) = self.processes[idx].as_mut() else {
+            return Err("no current process");
+        };
+        if pcb.uid != 0 && pcb.gid != gid {
+            return Err("permission denied");
+        }
+        pcb.gid = gid;
+        Ok(())
     }
 
     pub fn current_sig_mask(&self) -> u64 {
@@ -970,6 +1042,22 @@ pub fn current_is_user() -> bool {
 
 pub fn set_signal_handler(sig: u64, handler: u64) -> Result<u64, &'static str> {
     interrupts::without_interrupts(|| SCHEDULER.lock().set_signal_handler(sig, handler))
+}
+
+pub fn current_uid() -> u32 {
+    interrupts::without_interrupts(|| SCHEDULER.lock().current_uid())
+}
+
+pub fn current_gid() -> u32 {
+    interrupts::without_interrupts(|| SCHEDULER.lock().current_gid())
+}
+
+pub fn set_current_uid(uid: u32) -> Result<(), &'static str> {
+    interrupts::without_interrupts(|| SCHEDULER.lock().set_current_uid(uid))
+}
+
+pub fn set_current_gid(gid: u32) -> Result<(), &'static str> {
+    interrupts::without_interrupts(|| SCHEDULER.lock().set_current_gid(gid))
 }
 
 pub fn current_sig_mask() -> u64 {

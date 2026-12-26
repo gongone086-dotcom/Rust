@@ -1,6 +1,15 @@
-# RustOS Secure Kernel (x86_64) — v2.34.0
+# RustOS Secure Kernel (x86_64) — v2.35.0
 
 نواة `no_std` مكتوبة بلغة Rust لمعمارية `x86_64`، تم التحقق من بنائها دون تحذيرات (`RUSTFLAGS="-D warnings"`) وتشغيلها فعليًا على QEMU وGitHub Actions مع 6 حزم اختبار سريعة عبر `isa-debug-exit`.
+
+## جديد `v2.35.0` — صلاحيات الملفات + UID/GID + الروابط الرمزية
+
+1. **بيانات اعتماد العمليات**: كل PCB يحمل `uid`/`gid` (الافتراضي 0 = root)، مع `SYS_GETUID (33)`، `SYS_SETUID (34)` (root يبدّل لأي UID، وغير root لا يغيّر)، `SYS_GETGID (35)`، `SYS_SETGID (36)`.
+2. **RamFS metadata**: كل ملف يخزن `uid/gid/mode` وهدف symlink اختياريًا؛ `write_owned` يضبط المالك عند الإنشاء (0644 للملفات الجديدة، 0444 لملفات النظام للقراءة فقط)، مع `stat`/`set_mode`/`symlink`/`readlink`.
+3. **VFS**: `stat`/`write_owned`/`set_mode`/`symlink`/`readlink`، و`read`/`write`/`stat` تتبع الروابط الرمزية (حتى 4 مستويات).
+4. **واصفات الملفات**: `fd::open` يفرض بتات القراءة/الكتابة (owner/group/other، وroot يتجاوز)، والملفات الجديدة مملوكة للمُنشئ؛ `chmod` للمالك أو root فقط؛ واختبار ذاتي `perm_ok=true`.
+5. **4 syscalls جديدة**: `SYS_FS_STAT (37)` (لقطة 32 بايت)، `SYS_FS_CHMOD (38)`، `SYS_FS_SYMLINK (39)`، `SYS_FS_READLINK (40)` + أغلفة SDK + تطبيق Ring 3 `perm_app.elf` (يُسقط صلاحياته إلى 1000 ويتحقق من المنع/السماح/chmod/الروابط الرمزية).
+6. **النتيجة**: `test-ring3`: `spawned=20 total_reaped=24` مع `PERM_OWNER_OK`/`PERM_DENY_OK`/`PERM_CHMOD_OK`/`PERM_SYMLINK_OK`/`PERM_READLINK_OK`.
 
 ## جديد `v2.34.0` — KPTI-lite (عزل جداول صفحات Ring 3 + تبديل CR3)
 

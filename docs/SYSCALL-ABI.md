@@ -1,4 +1,4 @@
-# RustOS Syscall ABI (v2.33.0)
+# RustOS Syscall ABI (v2.35.0)
 
 ## Calling convention
 Two entry points share the same dispatcher (`src/syscall.rs`):
@@ -65,6 +65,14 @@ The kernel shell (PID 0) runs with `CAPS_ALL`. Denied calls are recorded in the 
 | 30 | `SYS_TCP_SEND` | handle, ptr, len | bytes sent | `CAP_TCP_SEND` |
 | 31 | `SYS_TCP_RECV` | handle, ptr, max_len | bytes received (0 = peer closed, `-7 Again`) | `CAP_TCP_RECV` |
 | 32 | `SYS_TCP_CLOSE` | handle, –, – | 0 | `CAP_TCP_CLOSE` |
+| 33 | `SYS_GETUID` | – | process UID | `CAP_GETUID` |
+| 34 | `SYS_SETUID` | uid, –, – | 0 (root only, or same uid) | `CAP_SETUID` |
+| 35 | `SYS_GETGID` | – | process GID | `CAP_GETGID` |
+| 36 | `SYS_SETGID` | gid, –, – | 0 (root, or same gid) | `CAP_SETGID` |
+| 37 | `SYS_FS_STAT` | path_ptr, path_len, out_ptr | 0 (writes 32-byte stat) | `CAP_FS_STAT` |
+| 38 | `SYS_FS_CHMOD` | path_ptr, path_len, mode | 0 (owner or root) | `CAP_FS_CHMOD` |
+| 39 | `SYS_FS_SYMLINK` | target_ptr, target_len, link_ptr (arg4 = link_len) | 0 | `CAP_FS_SYMLINK` |
+| 40 | `SYS_FS_READLINK` | path_ptr, path_len, out_ptr (arg4 = out_len) | bytes written | `CAP_FS_READLINK` |
 
 ### Semantics
 - **Pointer validation:** every user buffer is validated page-by-page (`PRESENT|USER_ACCESSIBLE`,
@@ -134,6 +142,17 @@ The kernel shell (PID 0) runs with `CAPS_ALL`. Denied calls are recorded in the 
   timeout, 0 once the peer closed); `CLOSE` exchanges FIN|ACK. The current transport is the
   in-kernel loopback: `127.0.0.1:8080` runs a TCP echo service; non-loopback destinations use
   the IPv4 transmit path (NIC RX demux for TCP is future work).
+- **Credentials:** every process has a UID/GID (default 0 = root). `SYS_SETUID` lets root
+  switch to any UID; non-root processes may only set their current UID. `SYS_SETGID` is
+  allowed for root or when the target GID equals the current one.
+- **Permissions:** RamFS files carry owner uid/gid and POSIX mode bits (0644 for new files,
+  0444 for read-only system files, 0777 for symlinks). `SYS_FS_OPEN` enforces read/write
+  permission bits (root bypasses); newly created files are owned by the caller. `SYS_FS_STAT`
+  returns a 32-byte snapshot: `[0..8] size u64 LE, [8] is_dir, [9] is_symlink, [12..16] uid,
+  [16..20] gid, [20..24] mode` (u32 LE). `SYS_FS_CHMOD` changes mode bits (owner or root,
+  RamFS only).
+- **Symlinks (RamFS):** `SYS_FS_SYMLINK` creates a link to a VFS path; `open`/`read`/`stat`
+  follow links (up to 4 levels) and `SYS_FS_READLINK` returns the target.
 - **PIE/ELF:** `ET_EXEC` loads at link addresses; `ET_DYN` loads at a randomized page-aligned
   base in `0x4110_0000..0x41C0_0000` (ChaCha20 DRBG). Entry must be inside a file-backed
   executable `PT_LOAD`; overlapping segments sharing a page are merged with strict W^X.

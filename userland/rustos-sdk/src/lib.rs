@@ -51,6 +51,14 @@ pub const SYS_TCP_CONNECT: u64 = 29;
 pub const SYS_TCP_SEND: u64 = 30;
 pub const SYS_TCP_RECV: u64 = 31;
 pub const SYS_TCP_CLOSE: u64 = 32;
+pub const SYS_GETUID: u64 = 33;
+pub const SYS_SETUID: u64 = 34;
+pub const SYS_GETGID: u64 = 35;
+pub const SYS_SETGID: u64 = 36;
+pub const SYS_FS_STAT: u64 = 37;
+pub const SYS_FS_CHMOD: u64 = 38;
+pub const SYS_FS_SYMLINK: u64 = 39;
+pub const SYS_FS_READLINK: u64 = 40;
 
 // ---- File open flags (v2.32.0) ----
 pub const O_RDONLY: u64 = 0;
@@ -489,6 +497,122 @@ pub fn tcp_recv(handle: usize, buf: &mut [u8]) -> Result<usize, i64> {
 pub fn tcp_close(handle: usize) -> Result<(), i64> {
     match result(unsafe { syscall1(SYS_TCP_CLOSE, handle as u64) }) {
         Ok(_) => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+// ---- Credentials, permissions and symlinks (v2.35.0) ----
+
+/// File metadata returned by [`fs_stat`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FsStat {
+    pub size: u64,
+    pub is_dir: bool,
+    pub is_symlink: bool,
+    pub uid: u32,
+    pub gid: u32,
+    pub mode: u32,
+}
+
+/// Returns the calling process UID (0 = root).
+pub fn getuid() -> u32 {
+    unsafe { syscall3(SYS_GETUID, 0, 0, 0) as u32 }
+}
+
+/// Sets the calling process UID (root may switch to any UID; other users get `Err`).
+pub fn setuid(uid: u32) -> Result<(), i64> {
+    match result(unsafe { syscall1(SYS_SETUID, uid as u64) }) {
+        Ok(_) => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Returns the calling process GID.
+pub fn getgid() -> u32 {
+    unsafe { syscall3(SYS_GETGID, 0, 0, 0) as u32 }
+}
+
+/// Sets the calling process GID (root or a member of the target group).
+pub fn setgid(gid: u32) -> Result<(), i64> {
+    match result(unsafe { syscall1(SYS_SETGID, gid as u64) }) {
+        Ok(_) => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Returns metadata for `path` (follows symlinks).
+pub fn fs_stat(path: &str) -> Result<FsStat, i64> {
+    let bytes = path.as_bytes();
+    if bytes.is_empty() || bytes.len() > 72 {
+        return Err(ERR_INVALID_LENGTH);
+    }
+    let mut raw = [0u8; 32];
+    match result(unsafe {
+        syscall3(SYS_FS_STAT, bytes.as_ptr() as u64, bytes.len() as u64, raw.as_mut_ptr() as u64)
+    }) {
+        Ok(_) => Ok(FsStat {
+            size: u64::from_le_bytes([raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7]]),
+            is_dir: raw[8] != 0,
+            is_symlink: raw[9] != 0,
+            uid: u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]),
+            gid: u32::from_le_bytes([raw[16], raw[17], raw[18], raw[19]]),
+            mode: u32::from_le_bytes([raw[20], raw[21], raw[22], raw[23]]),
+        }),
+        Err(e) => Err(e),
+    }
+}
+
+/// Changes permission bits (owner or root only; RamFS).
+pub fn fs_chmod(path: &str, mode: u32) -> Result<(), i64> {
+    let bytes = path.as_bytes();
+    if bytes.is_empty() || bytes.len() > 72 {
+        return Err(ERR_INVALID_LENGTH);
+    }
+    match result(unsafe {
+        syscall3(SYS_FS_CHMOD, bytes.as_ptr() as u64, bytes.len() as u64, mode as u64)
+    }) {
+        Ok(_) => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Creates a symbolic link `link` (RamFS) pointing at `target`.
+pub fn fs_symlink(target: &str, link: &str) -> Result<(), i64> {
+    let tb = target.as_bytes();
+    let lb = link.as_bytes();
+    if tb.is_empty() || tb.len() > 64 || lb.is_empty() || lb.len() > 72 {
+        return Err(ERR_INVALID_LENGTH);
+    }
+    match result(unsafe {
+        syscall4(
+            SYS_FS_SYMLINK,
+            tb.as_ptr() as u64,
+            tb.len() as u64,
+            lb.as_ptr() as u64,
+            lb.len() as u64,
+        )
+    }) {
+        Ok(_) => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Reads the target of a symbolic link (does not follow it).
+pub fn fs_readlink(path: &str, out: &mut [u8]) -> Result<usize, i64> {
+    let bytes = path.as_bytes();
+    if bytes.is_empty() || bytes.len() > 72 || out.is_empty() || out.len() > 64 {
+        return Err(ERR_INVALID_LENGTH);
+    }
+    match result(unsafe {
+        syscall4(
+            SYS_FS_READLINK,
+            bytes.as_ptr() as u64,
+            bytes.len() as u64,
+            out.as_mut_ptr() as u64,
+            out.len() as u64,
+        )
+    }) {
+        Ok(n) => Ok(n as usize),
         Err(e) => Err(e),
     }
 }

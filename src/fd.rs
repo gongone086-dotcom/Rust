@@ -38,18 +38,64 @@ fn copy_path(path: &str) -> Result<([u8; MAX_PATH], usize), &'static str> {
     Ok((buf, bytes.len()))
 }
 
-/// Opens `path` for `pid` and returns a file descriptor index.
-pub fn open(pid: u32, path: &str, flags: u64) -> Result<usize, &'static str> {
+/// POSIX-style permission check: read access for `(uid, gid)` on a file with `st`.
+fn may_read(uid: u32, gid: u32, st: &vfs::VfsStat) -> bool {
+    if uid == 0 {
+        return true;
+    }
+    if st.uid == uid {
+        return (st.mode & 0o400) != 0;
+    }
+    if st.gid == gid {
+        return (st.mode & 0o040) != 0;
+    }
+    (st.mode & 0o004) != 0
+}
+
+/// POSIX-style permission check: write access for `(uid, gid)`.
+fn may_write(uid: u32, gid: u32, st: &vfs::VfsStat) -> bool {
+    if uid == 0 {
+        return true;
+    }
+    if st.uid == uid {
+        return (st.mode & 0o200) != 0;
+    }
+    if st.gid == gid {
+        return (st.mode & 0o020) != 0;
+    }
+    (st.mode & 0o002) != 0
+}
+
+/// Opens `path` for `pid` (credentials `uid`/`gid`) and returns a file descriptor index.
+/// Enforces read/write permission bits; `O_WRONLY` creates a new file owned by the caller
+/// (mode 0644) when it does not exist, otherwise truncates it.
+pub fn open(pid: u32, uid: u32, gid: u32, path: &str, flags: u64) -> Result<usize, &'static str> {
     let (path_buf, path_len) = copy_path(path)?;
     if flags != O_RDONLY && flags != O_WRONLY {
         return Err("invalid flags");
     }
-    if flags == O_WRONLY {
-        // Create or truncate.
-        vfs::write(path, &[]).map_err(|e| e.message())?;
-    } else {
-        // Must exist and be readable.
-        let _ = vfs::read(path).map_err(|e| e.message())?;
+    match vfs::stat(path) {
+        Ok(st) => {
+            if st.is_dir {
+                return Err("is a directory");
+            }
+            if flags == O_WRONLY {
+                if !may_write(uid, gid, &st) {
+                    return Err("permission denied");
+                }
+                vfs::write(path, &[]).map_err(|e| e.message())?;
+            } else {
+                if !may_read(uid, gid, &st) {
+                    return Err("permission denied");
+                }
+                let _ = vfs::read(path).map_err(|e| e.message())?;
+            }
+        }
+        Err(vfs::VfsError::NotFound) if flags == O_WRONLY => {
+            // Create a new file owned by the caller.
+            vfs::write_owned(path, &[], uid, gid).map_err(|e| e.message())?;
+        }
+        Err(e) => return Err(e.message()),
     }
     let mut table = FDS.lock();
     let Some(slot) = table.iter().position(|e| e.is_none()) else {
@@ -153,18 +199,27 @@ pub fn size(path: &str) -> Result<usize, &'static str> {
     vfs::read(path).map(|data| data.len()).map_err(|e| e.message())
 }
 
+/// Changes the permission bits of `path`; only the owner or root (uid 0) may chmod.
+pub fn chmod(uid: u32, path: &str, mode: u32) -> Result<(), &'static str> {
+    let st = vfs::stat(path).map_err(|e| e.message())?;
+    if uid != 0 && st.uid != uid {
+        return Err("permission denied");
+    }
+    vfs::set_mode(path, mode).map_err(|e| e.message())
+}
+
 /// Self-test exercising open/write/close/open/read/EOF/close plus bad-fd rejection on RamFS.
 pub fn self_test() -> bool {
     let pid = 0u32;
     let path = "/ram/fdselftest";
-    let Ok(wfd) = open(pid, path, O_WRONLY) else {
+    let Ok(wfd) = open(pid, 0, 0, path, O_WRONLY) else {
         return false;
     };
     let payload = b"fd-selftest-payload";
     let wrote = write(pid, wfd, payload) == Ok(payload.len());
     let closed_w = close(pid, wfd).is_ok();
     let size_ok = size(path) == Ok(payload.len());
-    let Ok(rfd) = open(pid, path, O_RDONLY) else {
+    let Ok(rfd) = open(pid, 0, 0, path, O_RDONLY) else {
         return false;
     };
     let mut buf = [0u8; 64];
@@ -174,4 +229,65 @@ pub fn self_test() -> bool {
     let closed_r = close(pid, rfd).is_ok();
     let bad_fd_ok = close(pid, rfd).is_err();
     wrote && closed_w && size_ok && content_ok && eof_ok && closed_r && bad_fd_ok
+}
+
+/// Self-test for credentials, permission bits and symlinks: creates a file owned by uid
+/// 1000, verifies write/read enforcement for uid 2000, chmod, root bypass, and symlink
+/// creation/following/readlink.
+pub fn perm_self_test() -> bool {
+    let path = "/ram/permtest";
+    let link = "/ram/permtest_link";
+    let payload = b"owned-by-1000";
+    let Ok(wfd) = open(0, 1000, 1000, path, O_WRONLY) else {
+        return false;
+    };
+    let wrote = write(0, wfd, payload) == Ok(payload.len());
+    let closed = close(0, wfd).is_ok();
+    let stat_ok = matches!(
+        vfs::stat(path),
+        Ok(s) if s.uid == 1000 && s.gid == 1000 && s.mode == 0o644 && s.size == payload.len()
+    );
+    let deny_write = open(0, 2000, 2000, path, O_WRONLY).is_err();
+    let chmod_ok = chmod(1000, path, 0o600).is_ok();
+    let deny_chmod = chmod(2000, path, 0o666).is_err();
+    let deny_read = open(0, 2000, 2000, path, O_RDONLY).is_err();
+    let owner_ok = match open(0, 1000, 1000, path, O_RDONLY) {
+        Ok(fd) => {
+            let mut buf = [0u8; 32];
+            let n = read(0, fd, &mut buf).unwrap_or(0);
+            let ok = n == payload.len() && &buf[..n] == payload;
+            let _ = close(0, fd);
+            ok
+        }
+        Err(_) => false,
+    };
+    let root_ok = match open(0, 0, 0, path, O_RDONLY) {
+        Ok(fd) => close(0, fd).is_ok(),
+        Err(_) => false,
+    };
+    let link_ok = vfs::symlink(path, link, 1000, 1000).is_ok();
+    let readlink_ok = vfs::readlink(link) == Ok(path.as_bytes().to_vec());
+    let follow_ok = match open(0, 1000, 1000, link, O_RDONLY) {
+        Ok(fd) => {
+            let mut buf = [0u8; 32];
+            let n = read(0, fd, &mut buf).unwrap_or(0);
+            let ok = n == payload.len() && &buf[..n] == payload;
+            let _ = close(0, fd);
+            ok
+        }
+        Err(_) => false,
+    };
+    let _ = vfs::remove(link);
+    wrote
+        && closed
+        && stat_ok
+        && deny_write
+        && chmod_ok
+        && deny_chmod
+        && deny_read
+        && owner_ok
+        && root_ok
+        && link_ok
+        && readlink_ok
+        && follow_ok
 }

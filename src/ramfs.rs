@@ -20,6 +20,12 @@ pub struct RamFile {
     pub name: String,
     pub read_only: bool,
     pub data: Vec<u8>,
+    /// Owner user/group IDs and POSIX-style permission bits (v2.35.0).
+    pub uid: u32,
+    pub gid: u32,
+    pub mode: u32,
+    /// Symlink target VFS path when this entry is a symbolic link.
+    pub symlink: Option<String>,
 }
 
 pub struct RamFs {
@@ -49,6 +55,19 @@ impl RamFs {
     }
 
     pub fn write(&mut self, name: &str, content: &[u8], read_only: bool) -> Result<usize, &'static str> {
+        self.write_owned(name, content, read_only, 0, 0)
+    }
+
+    /// Creates or overwrites a file; `uid`/`gid` are applied only when the file is created
+    /// (existing files keep their owner and mode).
+    pub fn write_owned(
+        &mut self,
+        name: &str,
+        content: &[u8],
+        read_only: bool,
+        uid: u32,
+        gid: u32,
+    ) -> Result<usize, &'static str> {
         validate_name(name)?;
         if content.len() > MAX_FILE_SIZE {
             return Err("file too large (max 16 KiB)");
@@ -56,6 +75,9 @@ impl RamFs {
         if let Some(existing) = self.files.iter_mut().find(|f| f.name == name) {
             if existing.read_only {
                 return Err("file is read-only");
+            }
+            if existing.symlink.is_some() {
+                return Err("file is a symlink");
             }
             let new_total = self
                 .total_bytes
@@ -84,16 +106,84 @@ impl RamFs {
             name: String::from(name),
             read_only,
             data: content.to_vec(),
+            uid,
+            gid,
+            mode: if read_only { 0o444 } else { 0o644 },
+            symlink: None,
         });
         self.total_bytes = new_total;
         Ok(content.len())
+    }
+
+    /// Returns `(size, uid, gid, mode, is_symlink)` for `name`.
+    pub fn stat(&self, name: &str) -> Option<(usize, u32, u32, u32, bool)> {
+        self.files
+            .iter()
+            .find(|f| f.name == name)
+            .map(|f| (f.data.len(), f.uid, f.gid, f.mode, f.symlink.is_some()))
+    }
+
+    /// Updates the permission bits of a regular RamFS file.
+    pub fn set_mode(&mut self, name: &str, mode: u32) -> Result<(), &'static str> {
+        let Some(f) = self.files.iter_mut().find(|f| f.name == name) else {
+            return Err("file not found");
+        };
+        if f.read_only {
+            return Err("file is read-only");
+        }
+        if f.symlink.is_some() {
+            return Err("file is a symlink");
+        }
+        f.mode = mode & 0o777;
+        Ok(())
+    }
+
+    /// Creates a symbolic link `name` pointing at the VFS path `target`.
+    pub fn symlink(
+        &mut self,
+        name: &str,
+        target: &str,
+        uid: u32,
+        gid: u32,
+    ) -> Result<(), &'static str> {
+        validate_name(name)?;
+        if target.is_empty()
+            || target.len() > MAX_NAME_LEN
+            || !target.bytes().all(|b| (0x21..=0x7E).contains(&b))
+        {
+            return Err("invalid symlink target");
+        }
+        if self.files.iter().any(|f| f.name == name) {
+            return Err("file exists");
+        }
+        if self.files.len() >= MAX_FILES {
+            return Err("too many files (max 64)");
+        }
+        self.files.push(RamFile {
+            name: String::from(name),
+            read_only: false,
+            data: Vec::new(),
+            uid,
+            gid,
+            mode: 0o777,
+            symlink: Some(String::from(target)),
+        });
+        Ok(())
+    }
+
+    /// Returns the target of a symbolic link.
+    pub fn readlink(&self, name: &str) -> Option<&str> {
+        self.files
+            .iter()
+            .find(|f| f.name == name)
+            .and_then(|f| f.symlink.as_deref())
     }
 
     /// Runs `f` with a borrowed view of the file contents, avoiding a heap copy on read.
     pub fn with_file<R>(&self, name: &str, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
         self.files
             .iter()
-            .find(|file| file.name == name)
+            .find(|file| file.name == name && file.symlink.is_none())
             .map(|file| f(&file.data))
     }
 
@@ -129,15 +219,41 @@ pub fn init() {
         let mut fs = RAMFS.lock();
         let _ = fs.write(
             "motd",
-            b"Welcome to RustOS v2.34.0 RamFS! Try 'ls', 'cat motd', 'write note hello', 'cat note'.\n",
+            b"Welcome to RustOS v2.35.0 RamFS! Try 'ls', 'cat motd', 'write note hello', 'cat note'.\n",
             true,
         );
-        let _ = fs.write("version", b"RustOS 2.34.0 x86_64\n", true);
+        let _ = fs.write("version", b"RustOS 2.35.0 x86_64\n", true);
     });
 }
 
 pub fn write(name: &str, content: &[u8]) -> Result<usize, &'static str> {
     interrupts::without_interrupts(|| RAMFS.lock().write(name, content, false))
+}
+
+/// Creates/overwrites a file owned by `uid`/`gid` (owner applied on creation only).
+pub fn write_owned(
+    name: &str,
+    content: &[u8],
+    uid: u32,
+    gid: u32,
+) -> Result<usize, &'static str> {
+    interrupts::without_interrupts(|| RAMFS.lock().write_owned(name, content, false, uid, gid))
+}
+
+pub fn stat(name: &str) -> Option<(usize, u32, u32, u32, bool)> {
+    interrupts::without_interrupts(|| RAMFS.lock().stat(name))
+}
+
+pub fn set_mode(name: &str, mode: u32) -> Result<(), &'static str> {
+    interrupts::without_interrupts(|| RAMFS.lock().set_mode(name, mode))
+}
+
+pub fn symlink(name: &str, target: &str, uid: u32, gid: u32) -> Result<(), &'static str> {
+    interrupts::without_interrupts(|| RAMFS.lock().symlink(name, target, uid, gid))
+}
+
+pub fn readlink(name: &str) -> Option<String> {
+    interrupts::without_interrupts(|| RAMFS.lock().readlink(name).map(String::from))
 }
 
 /// Borrows the file contents for the duration of `f` (zero-copy read path).

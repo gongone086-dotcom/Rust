@@ -11,6 +11,7 @@
 //! and per-inode permissions are future work.
 
 use crate::{ext2, fat, ramfs};
+use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -49,6 +50,18 @@ pub struct VfsEntry {
     pub is_dir: bool,
     pub read_only: bool,
     pub fs: &'static str,
+}
+
+/// Metadata returned by [`stat`] (owner/mode are tracked natively on RamFS; FAT32/ext2
+/// entries report uid/gid 0 and default permission bits).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VfsStat {
+    pub size: usize,
+    pub uid: u32,
+    pub gid: u32,
+    pub mode: u32,
+    pub is_dir: bool,
+    pub is_symlink: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -103,8 +116,31 @@ fn map_ramfs_error(err: &'static str) -> VfsError {
         VfsError::DirectoryFull
     } else if err.contains("full") || err.contains("too large") {
         VfsError::NoSpace
+    } else if err.contains("symlink") || err.contains("exists") || err.contains("directory") {
+        VfsError::Unsupported
     } else {
         VfsError::Io
+    }
+}
+
+/// Follows RamFS symbolic links (up to 4 levels) and returns the final VFS path.
+fn follow_symlinks(path: &str, depth: usize) -> Result<String, VfsError> {
+    if depth > 4 {
+        return Err(VfsError::InvalidPath);
+    }
+    match resolve(path)? {
+        Target::File(Mount::Ram, name) => {
+            if let Some(target) = ramfs::readlink(&name) {
+                let next = if target.starts_with('/') {
+                    target
+                } else {
+                    format!("/ram/{}", target)
+                };
+                return follow_symlinks(&next, depth + 1);
+            }
+            Ok(String::from(path.trim()))
+        }
+        _ => Ok(String::from(path.trim())),
     }
 }
 
@@ -198,8 +234,10 @@ fn list_fat(path: &str) -> Result<Vec<VfsEntry>, VfsError> {
         .collect())
 }
 
-/// Reads a whole file into a freshly allocated buffer.
+/// Reads a whole file into a freshly allocated buffer (follows RamFS symlinks).
 pub fn read(path: &str) -> Result<Vec<u8>, VfsError> {
+    let resolved = follow_symlinks(path, 0)?;
+    let path = resolved.as_str();
     match resolve(path)? {
         Target::File(Mount::Ram, name) => {
             let mut out = Vec::new();
@@ -242,8 +280,10 @@ pub fn read(path: &str) -> Result<Vec<u8>, VfsError> {
     }
 }
 
-/// Creates or overwrites a file on the selected mount.
+/// Creates or overwrites a file on the selected mount (follows RamFS symlinks).
 pub fn write(path: &str, data: &[u8]) -> Result<usize, VfsError> {
+    let resolved = follow_symlinks(path, 0)?;
+    let path = resolved.as_str();
     match resolve(path)? {
         Target::File(Mount::Ram, name) => {
             ramfs::write(&name, data).map_err(|e| map_ramfs_error(e))
@@ -289,6 +329,102 @@ pub fn mkdir(path: &str) -> Result<(), VfsError> {
             ext2::mkdir_path(&vol, &name).map_err(|e| map_ext2_error(e))
         }
         _ => Err(VfsError::InvalidPath),
+    }
+}
+
+/// Creates/overwrites a file owned by `uid`/`gid` (owner applied only when the file is
+/// newly created on RamFS).
+pub fn write_owned(path: &str, data: &[u8], uid: u32, gid: u32) -> Result<usize, VfsError> {
+    let resolved = follow_symlinks(path, 0)?;
+    let p = resolved.as_str();
+    match resolve(p)? {
+        Target::File(Mount::Ram, name) => {
+            ramfs::write_owned(&name, data, uid, gid).map_err(|e| map_ramfs_error(e))
+        }
+        _ => write(p, data),
+    }
+}
+
+/// Returns metadata (size, owner, group, mode, type) for `path` (follows symlinks).
+pub fn stat(path: &str) -> Result<VfsStat, VfsError> {
+    let resolved = follow_symlinks(path, 0)?;
+    let p = resolved.as_str();
+    match resolve(p)? {
+        Target::Root | Target::MountRoot(_) => Ok(VfsStat {
+            size: 0,
+            uid: 0,
+            gid: 0,
+            mode: 0o755,
+            is_dir: true,
+            is_symlink: false,
+        }),
+        Target::File(Mount::Ram, name) => match ramfs::stat(&name) {
+            Some((size, uid, gid, mode, is_sym)) => Ok(VfsStat {
+                size,
+                uid,
+                gid,
+                mode,
+                is_dir: false,
+                is_symlink: is_sym,
+            }),
+            None => Err(VfsError::NotFound),
+        },
+        Target::File(Mount::Fat, name) => {
+            let vol = fat::volume().ok_or(VfsError::NotFound)?;
+            let entry = fat::find_path(&vol, &name).ok_or(VfsError::NotFound)?;
+            Ok(VfsStat {
+                size: entry.size as usize,
+                uid: 0,
+                gid: 0,
+                mode: if entry.is_dir { 0o755 } else { 0o644 },
+                is_dir: entry.is_dir,
+                is_symlink: false,
+            })
+        }
+        Target::File(Mount::Ext2, name) => {
+            let vol = ext2::volume().ok_or(VfsError::NotFound)?;
+            let entry = ext2::find_path(&vol, &name).ok_or(VfsError::NotFound)?;
+            Ok(VfsStat {
+                size: entry.size as usize,
+                uid: 0,
+                gid: 0,
+                mode: if entry.is_dir { 0o755 } else { 0o644 },
+                is_dir: entry.is_dir,
+                is_symlink: false,
+            })
+        }
+    }
+}
+
+/// Changes the permission bits of a RamFS file (`mode` is masked to 0o777).
+pub fn set_mode(path: &str, mode: u32) -> Result<(), VfsError> {
+    let resolved = follow_symlinks(path, 0)?;
+    match resolve(resolved.as_str())? {
+        Target::File(Mount::Ram, name) => {
+            ramfs::set_mode(&name, mode).map_err(|e| map_ramfs_error(e))
+        }
+        _ => Err(VfsError::Unsupported),
+    }
+}
+
+/// Creates a symbolic link at `link_path` (RamFS only) pointing at `target`.
+pub fn symlink(target: &str, link_path: &str, uid: u32, gid: u32) -> Result<(), VfsError> {
+    match resolve(link_path)? {
+        Target::File(Mount::Ram, name) => {
+            ramfs::symlink(&name, target, uid, gid).map_err(|e| map_ramfs_error(e))
+        }
+        _ => Err(VfsError::Unsupported),
+    }
+}
+
+/// Returns the target of a symbolic link (does not follow the link).
+pub fn readlink(path: &str) -> Result<Vec<u8>, VfsError> {
+    match resolve(path)? {
+        Target::File(Mount::Ram, name) => match ramfs::readlink(&name) {
+            Some(target) => Ok(target.into_bytes()),
+            None => Err(VfsError::NotFound),
+        },
+        _ => Err(VfsError::Unsupported),
     }
 }
 

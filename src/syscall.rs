@@ -1,4 +1,4 @@
-use crate::{fd, ipc, keyboard, memory, net, process, security_log, serial, signal, tcp};
+use crate::{fd, ipc, keyboard, memory, net, process, security_log, serial, signal, tcp, vfs};
 use x86_64::VirtAddr;
 
 pub const SYS_WRITE: u64 = 1;
@@ -33,6 +33,14 @@ pub const SYS_TCP_CONNECT: u64 = 29;
 pub const SYS_TCP_SEND: u64 = 30;
 pub const SYS_TCP_RECV: u64 = 31;
 pub const SYS_TCP_CLOSE: u64 = 32;
+pub const SYS_GETUID: u64 = 33;
+pub const SYS_SETUID: u64 = 34;
+pub const SYS_GETGID: u64 = 35;
+pub const SYS_SETGID: u64 = 36;
+pub const SYS_FS_STAT: u64 = 37;
+pub const SYS_FS_CHMOD: u64 = 38;
+pub const SYS_FS_SYMLINK: u64 = 39;
+pub const SYS_FS_READLINK: u64 = 40;
 
 pub const MAX_WRITE_LEN: usize = 256;
 pub const MAX_READ_LEN: usize = 256;
@@ -125,6 +133,14 @@ pub fn dispatch(
             | SYS_TCP_SEND
             | SYS_TCP_RECV
             | SYS_TCP_CLOSE
+            | SYS_GETUID
+            | SYS_SETUID
+            | SYS_GETGID
+            | SYS_SETGID
+            | SYS_FS_STAT
+            | SYS_FS_CHMOD
+            | SYS_FS_SYMLINK
+            | SYS_FS_READLINK
     ) {
         security_log::record(
             security_log::Severity::Warning,
@@ -405,8 +421,11 @@ pub fn dispatch(
                 return Err(SyscallError::InvalidAddress);
             };
             let pid = process::current_pid().map(|p| p.0).unwrap_or(0);
-            match fd::open(pid, path, arg3) {
+            let uid = process::current_uid();
+            let gid = process::current_gid();
+            match fd::open(pid, uid, gid, path, arg3) {
                 Ok(handle) => Ok(handle as u64),
+                Err(e) if e.contains("permission") => Err(SyscallError::PermissionDenied),
                 Err(_) => Err(SyscallError::IoError),
             }
         }
@@ -531,6 +550,121 @@ pub fn dispatch(
             let pid = process::current_pid().map(|p| p.0).unwrap_or(0);
             match tcp::close(pid, handle) {
                 Ok(()) => Ok(0),
+                Err(_) => Err(SyscallError::IoError),
+            }
+        }
+        SYS_GETUID => Ok(process::current_uid() as u64),
+        SYS_SETUID => match process::set_current_uid(arg1 as u32) {
+            Ok(()) => Ok(0),
+            Err(_) => Err(SyscallError::PermissionDenied),
+        },
+        SYS_GETGID => Ok(process::current_gid() as u64),
+        SYS_SETGID => match process::set_current_gid(arg1 as u32) {
+            Ok(()) => Ok(0),
+            Err(_) => Err(SyscallError::PermissionDenied),
+        },
+        SYS_FS_STAT => {
+            // SYS_FS_STAT(path_ptr, path_len, out_ptr): 32-byte metadata snapshot:
+            // [0..8] size u64 LE, [8] is_dir, [9] is_symlink, [12..16] uid u32 LE,
+            // [16..20] gid u32 LE, [20..24] mode u32 LE.
+            let path_len = arg2 as usize;
+            if path_len == 0 || path_len > fd::MAX_PATH {
+                return Err(SyscallError::InvalidLength);
+            }
+            let mut kbuf = [0u8; fd::MAX_PATH];
+            if memory::copy_from_user(arg1, &mut kbuf[..path_len]).is_err() {
+                return Err(SyscallError::InvalidAddress);
+            }
+            let Ok(path) = core::str::from_utf8(&kbuf[..path_len]) else {
+                return Err(SyscallError::InvalidAddress);
+            };
+            match vfs::stat(path) {
+                Ok(st) => {
+                    let mut out = [0u8; 32];
+                    out[0..8].copy_from_slice(&(st.size as u64).to_le_bytes());
+                    out[8] = st.is_dir as u8;
+                    out[9] = st.is_symlink as u8;
+                    out[12..16].copy_from_slice(&st.uid.to_le_bytes());
+                    out[16..20].copy_from_slice(&st.gid.to_le_bytes());
+                    out[20..24].copy_from_slice(&st.mode.to_le_bytes());
+                    if memory::copy_to_user(arg3, &out).is_err() {
+                        return Err(SyscallError::InvalidAddress);
+                    }
+                    Ok(0)
+                }
+                Err(_) => Err(SyscallError::IoError),
+            }
+        }
+        SYS_FS_CHMOD => {
+            // SYS_FS_CHMOD(path_ptr, path_len, mode): owner or root changes mode bits.
+            let path_len = arg2 as usize;
+            if path_len == 0 || path_len > fd::MAX_PATH {
+                return Err(SyscallError::InvalidLength);
+            }
+            let mut kbuf = [0u8; fd::MAX_PATH];
+            if memory::copy_from_user(arg1, &mut kbuf[..path_len]).is_err() {
+                return Err(SyscallError::InvalidAddress);
+            }
+            let Ok(path) = core::str::from_utf8(&kbuf[..path_len]) else {
+                return Err(SyscallError::InvalidAddress);
+            };
+            let uid = process::current_uid();
+            match fd::chmod(uid, path, arg3 as u32) {
+                Ok(()) => Ok(0),
+                Err(e) if e.contains("permission") => Err(SyscallError::PermissionDenied),
+                Err(_) => Err(SyscallError::IoError),
+            }
+        }
+        SYS_FS_SYMLINK => {
+            // SYS_FS_SYMLINK(target_ptr, target_len, link_ptr, link_len): create a symlink.
+            let target_len = arg2 as usize;
+            let link_len = arg4 as usize;
+            if target_len == 0 || target_len > 64 || link_len == 0 || link_len > fd::MAX_PATH {
+                return Err(SyscallError::InvalidLength);
+            }
+            let mut tbuf = [0u8; 64];
+            if memory::copy_from_user(arg1, &mut tbuf[..target_len]).is_err() {
+                return Err(SyscallError::InvalidAddress);
+            }
+            let mut lbuf = [0u8; fd::MAX_PATH];
+            if memory::copy_from_user(arg3, &mut lbuf[..link_len]).is_err() {
+                return Err(SyscallError::InvalidAddress);
+            }
+            let Ok(target) = core::str::from_utf8(&tbuf[..target_len]) else {
+                return Err(SyscallError::InvalidAddress);
+            };
+            let Ok(link) = core::str::from_utf8(&lbuf[..link_len]) else {
+                return Err(SyscallError::InvalidAddress);
+            };
+            let uid = process::current_uid();
+            let gid = process::current_gid();
+            match vfs::symlink(target, link, uid, gid) {
+                Ok(()) => Ok(0),
+                Err(_) => Err(SyscallError::IoError),
+            }
+        }
+        SYS_FS_READLINK => {
+            // SYS_FS_READLINK(path_ptr, path_len, out_ptr, out_len): read a symlink target.
+            let path_len = arg2 as usize;
+            let out_len = arg4 as usize;
+            if path_len == 0 || path_len > fd::MAX_PATH || out_len == 0 || out_len > 64 {
+                return Err(SyscallError::InvalidLength);
+            }
+            let mut kbuf = [0u8; fd::MAX_PATH];
+            if memory::copy_from_user(arg1, &mut kbuf[..path_len]).is_err() {
+                return Err(SyscallError::InvalidAddress);
+            }
+            let Ok(path) = core::str::from_utf8(&kbuf[..path_len]) else {
+                return Err(SyscallError::InvalidAddress);
+            };
+            match vfs::readlink(path) {
+                Ok(target) => {
+                    let n = target.len().min(out_len);
+                    if memory::copy_to_user(arg3, &target[..n]).is_err() {
+                        return Err(SyscallError::InvalidAddress);
+                    }
+                    Ok(n as u64)
+                }
                 Err(_) => Err(SyscallError::IoError),
             }
         }
