@@ -1,6 +1,15 @@
-# RustOS Secure Kernel (x86_64) — v2.12.0
+# RustOS Secure Kernel (x86_64) — v2.13.0
 
 نواة `no_std` مكتوبة بلغة Rust لمعمارية `x86_64`، تم التحقق من بنائها بدون تحذيرات (`RUSTFLAGS="-D warnings"`) وتشغيلها فعليًا على QEMU وGitHub Actions مع 6 حزم اختبار سريعة عبر `isa-debug-exit`.
+
+## جديد `v2.13.0` — مجلدات فرعية وحذف في FAT32 + مسارات VFS متداخلة
+
+1. **`fat.rs`**: `resolve_dir/list_path/find_path/write_file_path/mkdir_path/delete_path` — تتبّع مسارات مثل `SUB/NOTE.TXT`، إنشاء مجلد بمدخلَي `.` و`..`، حذف ملف (تحرير سلسلة الكلاسترز + وسم المدخل `0xE5`) وحذف مجلد فارغ فقط (يرفض غير الفارغ).
+2. **`vfs.rs`**: المسارات المتداخلة مدعومة الآن على `/fat` (مثل `ls /fat/SUB`, `cat /fat/SUB/NOTE.TXT`, `write /fat/SUB/N.TXT hi`)، مع `vfs::mkdir` و`vfs::remove` يدعم حذف ملفات/مجلدات FAT.
+3. **Shell**: `fatls [path]`، `fatcat <path>`، `fatwrite <path> <text>`، وأوامر جديدة `fatmkdir`, `fatrm`, `mkdir` (عبر VFS).
+4. **اختبار تلقائي `dir_ops`**: قراءة `SUB/NOTE.TXT`، ثم `mkdir KTEST` → كتابة `KTEST/A.TXT` → قراءة → حذف الملف → حذف المجلد؛ والنتيجة `dir_ops=true` ضمن `fat_ok` وCI.
+5. **صورة الاختبار**: `scripts/make_fat_image.py` بقت تضيف مجلد `SUB` فيه `NOTE.TXT`.
+6. **تحقق من الجهاز المضيف**: بعد QEMU q35، الصورة النهائية أظهرت الجذر (HELLO.TXT, INFO.TXT, SUB, KWRITE.TXT, VFS.TXT) و`SUB` (`.`, `..`, NOTE.TXT، ومدخل محذوف `0xE5` لـVFS2.TXT)، ونسختا FAT متطابقتان، والكلاسترز 2..8 محجوزة والباقي حر.
 
 ## جديد `v2.12.0` — طبقة VFS موحّدة فوق RamFS وFAT32
 

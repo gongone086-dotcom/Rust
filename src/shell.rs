@@ -114,7 +114,10 @@ fn cmd_help() {
     out_line("  ahci              - Show AHCI/SATA device info and test a DMA sector read");
     out_line("  fatls             - List files on the mounted FAT32 volume");
     out_line("  fatcat <file>     - Print a file from the mounted FAT32 volume (8.3 name)");
-    out_line("  fatwrite <f> <t>  - Create/overwrite a file on the FAT32 volume (8.3 name)");
+    out_line("  fatwrite <p> <t>  - Create/overwrite a FAT32 file (e.g. fatwrite SUB/N.TXT hi)");
+    out_line("  fatmkdir <path>   - Create a FAT32 directory (e.g. fatmkdir DOCS)");
+    out_line("  fatrm <path>      - Delete a FAT32 file or empty directory");
+    out_line("  mkdir <path>      - VFS mkdir (FAT32 only, e.g. mkdir /fat/DOCS)");
     out_line("  aslr              - Show CPU security flags & ASLR sample");
     out_line("  ipc               - Show IPC channel stats & run ping test");
     out_line("  clear             - Clear VGA screen");
@@ -261,21 +264,22 @@ fn cmd_mounts() {
         bytes,
         ramfs::MAX_TOTAL_BYTES
     );
-    let (_mounted, entries, _hello, write_ok) = fat::status();
+    let (_mounted, entries, _hello, write_ok, dir_ops) = fat::status();
     match fat::volume() {
         Some(vol) => {
             let label = core::str::from_utf8(&vol.label).unwrap_or("?").trim();
             println!(
-                "/fat   fat32  mounted drive={} label='{}' clusters={} entries={} write_ok={}",
-                vol.drive_index, label, vol.cluster_count, entries, write_ok
+                "/fat   fat32  mounted drive={} label='{}' clusters={} entries={} write_ok={} dir_ops={}",
+                vol.drive_index, label, vol.cluster_count, entries, write_ok, dir_ops
             );
             serial_println!(
-                "/fat   fat32  mounted drive={} label='{}' clusters={} entries={} write_ok={}",
+                "/fat   fat32  mounted drive={} label='{}' clusters={} entries={} write_ok={} dir_ops={}",
                 vol.drive_index,
                 label,
                 vol.cluster_count,
                 entries,
-                write_ok
+                write_ok,
+                dir_ops
             );
         }
         None => {
@@ -634,44 +638,57 @@ fn cmd_ahci() {
     }
 }
 
-fn cmd_fatls() {
-    match fat::volume() {
-        Some(vol) => {
-            let label = core::str::from_utf8(&vol.label).unwrap_or("?").trim();
-            println!(
-                "FAT32 volume '{}' (drive={} clusters={} cluster_bytes={})",
-                label,
-                vol.drive_index,
-                vol.cluster_count,
-                vol.cluster_bytes()
-            );
-            serial_println!(
-                "FAT32 volume '{}' (drive={} clusters={} cluster_bytes={})",
-                label,
-                vol.drive_index,
-                vol.cluster_count,
-                vol.cluster_bytes()
-            );
-            for entry in fat::list_dir(&vol, vol.root_cluster) {
-                let kind = if entry.is_dir { "dir " } else { "file" };
-                println!("  {} {:>8}  {}", kind, entry.size, entry.name);
-                serial_println!("  {} {:>8}  {}", kind, entry.size, entry.name);
-            }
+fn cmd_fatls(arg: &str) {
+    let Some(vol) = fat::volume() else {
+        out_line("FAT32: no volume mounted.");
+        return;
+    };
+    let path = arg.trim().trim_matches('/');
+    let entries = match fat::list_path(&vol, path) {
+        Some(e) => e,
+        None => {
+            out_line("FAT32: path not found.");
+            return;
         }
-        None => out_line("FAT32: no volume mounted."),
+    };
+    if path.is_empty() {
+        let label = core::str::from_utf8(&vol.label).unwrap_or("?").trim();
+        println!(
+            "FAT32 volume '{}' (drive={} clusters={} cluster_bytes={})",
+            label,
+            vol.drive_index,
+            vol.cluster_count,
+            vol.cluster_bytes()
+        );
+        serial_println!(
+            "FAT32 volume '{}' (drive={} clusters={} cluster_bytes={})",
+            label,
+            vol.drive_index,
+            vol.cluster_count,
+            vol.cluster_bytes()
+        );
+    } else {
+        println!("FAT32 /{}:", path);
+        serial_println!("FAT32 /{}:", path);
+    }
+    for entry in entries {
+        let kind = if entry.is_dir { "dir " } else { "file" };
+        println!("  {} {:>8}  {}", kind, entry.size, entry.name);
+        serial_println!("  {} {:>8}  {}", kind, entry.size, entry.name);
     }
 }
 
-fn cmd_fatcat(name: &str) {
-    if name.is_empty() {
-        out_line("Usage: fatcat <file>");
+fn cmd_fatcat(path: &str) {
+    let path = path.trim().trim_matches('/');
+    if path.is_empty() {
+        out_line("Usage: fatcat <path> (e.g. fatcat HELLO.TXT, fatcat SUB/NOTE.TXT)");
         return;
     }
     let Some(vol) = fat::volume() else {
         out_line("FAT32: no volume mounted.");
         return;
     };
-    let Some(entry) = fat::find_entry(&vol, vol.root_cluster, name) else {
+    let Some(entry) = fat::find_path(&vol, path) else {
         out_line("FAT32: file not found.");
         return;
     };
@@ -708,14 +725,14 @@ fn cmd_fatwrite(arg: &str) {
     let name = parts.next().unwrap_or("").trim();
     let content = parts.next().unwrap_or("");
     if name.is_empty() || content.is_empty() {
-        out_line("Usage: fatwrite <file> <text>");
+        out_line("Usage: fatwrite <path> <text> (e.g. fatwrite NOTE.TXT hello)");
         return;
     }
     let Some(vol) = fat::volume() else {
         out_line("FAT32: no volume mounted.");
         return;
     };
-    match fat::write_file(&vol, name, content.as_bytes()) {
+    match fat::write_file_path(&vol, name, content.as_bytes()) {
         Ok(n) => {
             println!("FAT32: wrote {} bytes to '{}'", n, name);
             serial_println!("FAT32: wrote {} bytes to '{}'", n, name);
@@ -723,6 +740,69 @@ fn cmd_fatwrite(arg: &str) {
         Err(e) => {
             println!("FAT32 write failed: {}", e);
             serial_println!("FAT32 write failed: {}", e);
+        }
+    }
+}
+
+fn cmd_fatmkdir(path: &str) {
+    let path = path.trim().trim_matches('/');
+    if path.is_empty() {
+        out_line("Usage: fatmkdir <path>");
+        return;
+    }
+    let Some(vol) = fat::volume() else {
+        out_line("FAT32: no volume mounted.");
+        return;
+    };
+    match fat::mkdir_path(&vol, path) {
+        Ok(()) => {
+            println!("FAT32: created directory '{}'", path);
+            serial_println!("FAT32: created directory '{}'", path);
+        }
+        Err(e) => {
+            println!("FAT32 mkdir failed: {}", e);
+            serial_println!("FAT32 mkdir failed: {}", e);
+        }
+    }
+}
+
+fn cmd_fatrm(path: &str) {
+    let path = path.trim().trim_matches('/');
+    if path.is_empty() {
+        out_line("Usage: fatrm <path>");
+        return;
+    }
+    let Some(vol) = fat::volume() else {
+        out_line("FAT32: no volume mounted.");
+        return;
+    };
+    match fat::delete_path(&vol, path) {
+        Ok(()) => {
+            println!("FAT32: removed '{}'", path);
+            serial_println!("FAT32: removed '{}'", path);
+        }
+        Err(e) => {
+            println!("FAT32 rm failed: {}", e);
+            serial_println!("FAT32 rm failed: {}", e);
+        }
+    }
+}
+
+fn cmd_mkdir(path: &str) {
+    let path = path.trim();
+    if path.is_empty() {
+        out_line("Usage: mkdir <path> (FAT32 only, e.g. mkdir /fat/DOCS)");
+        return;
+    }
+    match vfs::mkdir(path) {
+        Ok(()) => {
+            println!("Created directory '{}'", path);
+            serial_println!("Created directory '{}'", path);
+        }
+        Err(e) => {
+            let msg = e.message();
+            println!("mkdir failed: {}", msg);
+            serial_println!("mkdir failed: {}", msg);
         }
     }
 }
@@ -766,9 +846,12 @@ pub fn execute_line(line: &str) {
         "lspci" => cmd_lspci(),
         "acpi" => cmd_acpi(),
         "ahci" => cmd_ahci(),
-        "fatls" => cmd_fatls(),
+        "fatls" => cmd_fatls(arg),
         "fatcat" => cmd_fatcat(arg),
         "fatwrite" => cmd_fatwrite(arg),
+        "fatmkdir" => cmd_fatmkdir(arg),
+        "fatrm" => cmd_fatrm(arg),
+        "mkdir" => cmd_mkdir(arg),
         "spawn" => cmd_spawn(arg),
         "kill" => cmd_kill(arg),
         "reap" => cmd_reap(),

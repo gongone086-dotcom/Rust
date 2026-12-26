@@ -90,6 +90,8 @@ def build_image() -> bytes:
     struct.pack_into("<I", fat, 8, 0x0FFFFFFF)    # cluster 2 (root dir)
     struct.pack_into("<I", fat, 12, 0x0FFFFFFF)   # cluster 3 (HELLO.TXT)
     struct.pack_into("<I", fat, 16, 0x0FFFFFFF)   # cluster 4 (INFO.TXT)
+    struct.pack_into("<I", fat, 20, 0x0FFFFFFF)   # cluster 5 (SUB directory)
+    struct.pack_into("<I", fat, 24, 0x0FFFFFFF)   # cluster 6 (SUB/NOTE.TXT)
     for i in range(NUM_FATS):
         off = (RESERVED + i * fat_size) * SECTOR
         img[off : off + len(fat)] = fat
@@ -97,9 +99,12 @@ def build_image() -> bytes:
     # Data clusters
     hello = b"Hello from FAT32!\n"
     info = b"RustOS FAT32 volume\n"
+    note = b"Nested FAT32 note\n"
     root = bytearray(SPC * SECTOR)
-    entries = dir_entry("HELLO", "TXT", 0x20, 3, len(hello)) + dir_entry(
-        "INFO", "TXT", 0x20, 4, len(info)
+    entries = (
+        dir_entry("HELLO", "TXT", 0x20, 3, len(hello))
+        + dir_entry("INFO", "TXT", 0x20, 4, len(info))
+        + dir_entry("SUB", "", 0x10, 5, 0)
     )
     root[0 : len(entries)] = entries
     c2 = data_start * SECTOR
@@ -108,6 +113,19 @@ def build_image() -> bytes:
     img[c3 : c3 + len(hello)] = hello
     c4 = (data_start + 2 * SPC) * SECTOR
     img[c4 : c4 + len(info)] = info
+
+    # Subdirectory SUB (cluster 5) with "." / ".." and NOTE.TXT (cluster 6).
+    sub = bytearray(SPC * SECTOR)
+    dot = dir_entry(".", "", 0x10, 5, 0)
+    dotdot = dir_entry("..", "", 0x10, 0, 0)
+    note_ent = dir_entry("NOTE", "TXT", 0x20, 6, len(note))
+    sub[0 : len(dot)] = dot
+    sub[32 : 32 + len(dotdot)] = dotdot
+    sub[64 : 64 + len(note_ent)] = note_ent
+    c5 = (data_start + 3 * SPC) * SECTOR
+    img[c5 : c5 + len(sub)] = sub
+    c6 = (data_start + 4 * SPC) * SECTOR
+    img[c6 : c6 + len(note)] = note
     return bytes(img)
 
 

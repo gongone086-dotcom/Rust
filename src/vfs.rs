@@ -83,10 +83,11 @@ fn resolve(path: &str) -> Result<Target, VfsError> {
     if rest.is_empty() {
         return Ok(Target::MountRoot(mount));
     }
-    if rest.len() > 1 {
+    // FAT32 supports nested directories; RamFS is flat.
+    if rest.len() > 1 && mount == Mount::Ram {
         return Err(VfsError::InvalidPath);
     }
-    Ok(Target::File(mount, String::from(rest[0])))
+    Ok(Target::File(mount, String::from(rest.join("/"))))
 }
 
 fn map_ramfs_error(err: &'static str) -> VfsError {
@@ -150,21 +151,25 @@ pub fn list(path: &str) -> Result<Vec<VfsEntry>, VfsError> {
                 fs: "ramfs",
             })
             .collect()),
-        Target::MountRoot(Mount::Fat) => {
-            let vol = fat::volume().ok_or(VfsError::NotFound)?;
-            Ok(fat::list_dir(&vol, vol.root_cluster)
-                .into_iter()
-                .map(|e| VfsEntry {
-                    name: e.name,
-                    size: e.size as usize,
-                    is_dir: e.is_dir,
-                    read_only: false,
-                    fs: "fat32",
-                })
-                .collect())
-        }
-        Target::File(..) => Err(VfsError::InvalidPath),
+        Target::MountRoot(Mount::Fat) => list_fat(&String::new()),
+        Target::File(Mount::Fat, path) => list_fat(&path),
+        Target::File(Mount::Ram, _) => Err(VfsError::InvalidPath),
     }
+}
+
+fn list_fat(path: &str) -> Result<Vec<VfsEntry>, VfsError> {
+    let vol = fat::volume().ok_or(VfsError::NotFound)?;
+    let entries = fat::list_path(&vol, path).ok_or(VfsError::NotFound)?;
+    Ok(entries
+        .into_iter()
+        .map(|e| VfsEntry {
+            name: e.name,
+            size: e.size as usize,
+            is_dir: e.is_dir,
+            read_only: false,
+            fs: "fat32",
+        })
+        .collect())
 }
 
 /// Reads a whole file into a freshly allocated buffer.
@@ -179,7 +184,7 @@ pub fn read(path: &str) -> Result<Vec<u8>, VfsError> {
         }
         Target::File(Mount::Fat, name) => {
             let vol = fat::volume().ok_or(VfsError::NotFound)?;
-            let entry = fat::find_entry(&vol, vol.root_cluster, &name).ok_or(VfsError::NotFound)?;
+            let entry = fat::find_path(&vol, &name).ok_or(VfsError::NotFound)?;
             if entry.is_dir {
                 return Err(VfsError::InvalidPath);
             }
@@ -204,17 +209,32 @@ pub fn write(path: &str, data: &[u8]) -> Result<usize, VfsError> {
         }
         Target::File(Mount::Fat, name) => {
             let vol = fat::volume().ok_or(VfsError::NotFound)?;
-            fat::write_file(&vol, &name, data).map_err(|e| map_fat_error(e))
+            fat::write_file_path(&vol, &name, data).map_err(|e| map_fat_error(e))
         }
         _ => Err(VfsError::InvalidPath),
     }
 }
 
-/// Removes a file (RamFS only for now; FAT32 delete is not implemented yet).
+/// Removes a file (RamFS) or a file/empty directory (FAT32).
 pub fn remove(path: &str) -> Result<(), VfsError> {
     match resolve(path)? {
         Target::File(Mount::Ram, name) => ramfs::remove(&name).map_err(|e| map_ramfs_error(e)),
-        Target::File(Mount::Fat, _) => Err(VfsError::Unsupported),
+        Target::File(Mount::Fat, name) => {
+            let vol = fat::volume().ok_or(VfsError::NotFound)?;
+            fat::delete_path(&vol, &name).map_err(|e| map_fat_error(e))
+        }
+        _ => Err(VfsError::InvalidPath),
+    }
+}
+
+/// Creates a directory (FAT32 only; RamFS is flat).
+pub fn mkdir(path: &str) -> Result<(), VfsError> {
+    match resolve(path)? {
+        Target::File(Mount::Fat, name) => {
+            let vol = fat::volume().ok_or(VfsError::NotFound)?;
+            fat::mkdir_path(&vol, &name).map_err(|e| map_fat_error(e))
+        }
+        Target::File(Mount::Ram, _) => Err(VfsError::Unsupported),
         _ => Err(VfsError::InvalidPath),
     }
 }
@@ -258,7 +278,18 @@ pub fn self_test() -> bool {
             && list("/fat")
                 .map(|es| es.iter().any(|e| e.name == "VFS.TXT"))
                 .unwrap_or(false);
-        hello_ok && rw_ok
+        // Nested directory support: read SUB/NOTE.TXT, write/delete a temp file inside SUB.
+        let nested_read_ok = read("/fat/SUB/NOTE.TXT")
+            .map(|d| d.starts_with(b"Nested FAT32 note"))
+            .unwrap_or(false);
+        let nested_probe = b"nested vfs write\n";
+        let nested_rw_ok = write("/fat/SUB/VFS2.TXT", nested_probe).is_ok()
+            && read("/fat/SUB/VFS2.TXT")
+                .map(|d| d == nested_probe)
+                .unwrap_or(false)
+            && remove("/fat/SUB/VFS2.TXT").is_ok()
+            && matches!(read("/fat/SUB/VFS2.TXT"), Err(VfsError::NotFound));
+        hello_ok && rw_ok && nested_read_ok && nested_rw_ok
     } else {
         true
     };

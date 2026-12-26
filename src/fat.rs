@@ -43,6 +43,7 @@ struct FatStatus {
     root_entries: usize,
     hello_ok: bool,
     write_ok: bool,
+    dir_ops_ok: bool,
 }
 
 static FAT_VOLUME: Mutex<Option<FatStatus>> = Mutex::new(None);
@@ -390,10 +391,14 @@ fn parse_83(name: &str) -> Option<[u8; 11]> {
     Some(out)
 }
 
-fn scan_root_slots(volume: &FatVolume, raw: &[u8; 11]) -> (Option<DirSlot>, Option<DirSlot>) {
+fn scan_dir_slots(
+    volume: &FatVolume,
+    dir_cluster: u32,
+    raw: &[u8; 11],
+) -> (Option<DirSlot>, Option<DirSlot>) {
     let mut existing = None;
     let mut free = None;
-    let mut cluster = volume.root_cluster;
+    let mut cluster = dir_cluster;
     let mut guard = 0usize;
     while cluster >= 2 && guard < 64 {
         guard += 1;
@@ -457,9 +462,19 @@ fn build_dir_entry(raw: &[u8; 11], first_cluster: u32, size: u32) -> [u8; 32] {
 }
 
 /// Creates or overwrites a file in the root directory of a writable FAT32 volume.
+pub fn write_file(volume: &FatVolume, name: &str, data: &[u8]) -> Result<usize, &'static str> {
+    write_file_in_dir(volume, volume.root_cluster, name, data)
+}
+
+/// Creates or overwrites a file in directory `dir_cluster`.
 /// Supports 8.3 names and multi-cluster files; updates every FAT copy and the directory
 /// entry, and frees the previous cluster chain when overwriting.
-pub fn write_file(volume: &FatVolume, name: &str, data: &[u8]) -> Result<usize, &'static str> {
+pub fn write_file_in_dir(
+    volume: &FatVolume,
+    dir_cluster: u32,
+    name: &str,
+    data: &[u8],
+) -> Result<usize, &'static str> {
     let raw = parse_83(name).ok_or("invalid 8.3 file name")?;
     if data.len() > 1024 * 1024 {
         return Err("file too large (max 1 MiB)");
@@ -474,7 +489,7 @@ pub fn write_file(volume: &FatVolume, name: &str, data: &[u8]) -> Result<usize, 
         return Err("disk write failed");
     }
     let first_cluster = chain.first().copied().unwrap_or(0);
-    let (existing, free_slot) = scan_root_slots(volume, &raw);
+    let (existing, free_slot) = scan_dir_slots(volume, dir_cluster, &raw);
     if let Some(slot) = existing {
         let mut sec = [0u8; SECTOR_SIZE];
         ahci::read_sector_at(volume.drive_index, slot.lba as u64, &mut sec)
@@ -509,8 +524,174 @@ pub fn write_file(volume: &FatVolume, name: &str, data: &[u8]) -> Result<usize, 
         if let Some(&first) = chain.first() {
             let _ = free_chain(volume, first);
         }
-        Err("root directory full")
+        Err("directory full")
     }
+}
+
+fn split_parent(path: &str) -> Option<(&str, &str)> {
+    let trimmed = path.trim().trim_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    match trimmed.rsplit_once('/') {
+        Some((parent, name)) => {
+            if name.is_empty() {
+                None
+            } else {
+                Some((parent, name))
+            }
+        }
+        None => Some(("", trimmed)),
+    }
+}
+
+/// Resolves a slash-separated directory path (relative to the volume root) to its first
+/// cluster. An empty path refers to the root directory.
+pub fn resolve_dir(volume: &FatVolume, path: &str) -> Option<u32> {
+    let mut cluster = volume.root_cluster;
+    for component in path.split('/').filter(|c| !c.is_empty()) {
+        if component == "." {
+            continue;
+        }
+        let entry = find_entry(volume, cluster, component)?;
+        if !entry.is_dir || entry.first_cluster < 2 {
+            return None;
+        }
+        cluster = entry.first_cluster;
+    }
+    Some(cluster)
+}
+
+/// Lists a directory given a slash-separated path relative to the root.
+pub fn list_path(volume: &FatVolume, path: &str) -> Option<Vec<FatEntry>> {
+    let cluster = resolve_dir(volume, path)?;
+    Some(list_dir(volume, cluster))
+}
+
+/// Finds a file/directory by slash-separated path relative to the root.
+pub fn find_path(volume: &FatVolume, path: &str) -> Option<FatEntry> {
+    let (parent, name) = split_parent(path)?;
+    let dir_cluster = resolve_dir(volume, parent)?;
+    find_entry(volume, dir_cluster, name)
+}
+
+/// Creates or overwrites a file at a slash-separated path relative to the root.
+pub fn write_file_path(
+    volume: &FatVolume,
+    path: &str,
+    data: &[u8],
+) -> Result<usize, &'static str> {
+    let (parent, name) = split_parent(path).ok_or("invalid path")?;
+    let dir_cluster = resolve_dir(volume, parent).ok_or("parent directory not found")?;
+    write_file_in_dir(volume, dir_cluster, name, data)
+}
+
+/// Creates a subdirectory with an 8.3 name under `parent_path` (empty = root).
+pub fn mkdir_path(volume: &FatVolume, path: &str) -> Result<(), &'static str> {
+    let (parent, name) = split_parent(path).ok_or("invalid directory name")?;
+    let dir_cluster = resolve_dir(volume, parent).ok_or("parent directory not found")?;
+    let raw = parse_83(name).ok_or("invalid 8.3 directory name")?;
+    let (existing, free_slot) = scan_dir_slots(volume, dir_cluster, &raw);
+    if existing.is_some() {
+        return Err("entry already exists");
+    }
+    let slot = free_slot.ok_or("directory full")?;
+    let chain = allocate_chain(volume, 1).ok_or("no free clusters")?;
+    let new_cluster = chain[0];
+    let lba = volume.cluster_to_lba(new_cluster).ok_or("cluster out of range")?;
+    let cluster_bytes = volume.cluster_bytes();
+
+    // Build the new directory cluster: "." -> self, ".." -> parent (0 when parent is root).
+    let mut cluster_data = alloc::vec![0u8; cluster_bytes];
+    let dot = build_dir_entry(&*b".          ", new_cluster, 0);
+    let mut dotdot_raw = [b' '; 11];
+    dotdot_raw[0] = b'.';
+    dotdot_raw[1] = b'.';
+    let dotdot = build_dir_entry(
+        &dotdot_raw,
+        if dir_cluster == volume.root_cluster { 0 } else { dir_cluster },
+        0,
+    );
+    cluster_data[0..32].copy_from_slice(&dot);
+    cluster_data[32..64].copy_from_slice(&dotdot);
+    // Directory entries use ATTR_DIRECTORY on the dot entries.
+    cluster_data[11] = ATTR_DIRECTORY;
+    cluster_data[32 + 11] = ATTR_DIRECTORY;
+    for s in 0..volume.sectors_per_cluster as u32 {
+        let mut sec = [0u8; SECTOR_SIZE];
+        let off = (s as usize) * SECTOR_SIZE;
+        sec.copy_from_slice(&cluster_data[off..off + SECTOR_SIZE]);
+        ahci::write_sector_at(volume.drive_index, (lba + s) as u64, &sec)
+            .ok_or("disk write failed")?;
+    }
+
+    // Insert the directory entry in the parent directory.
+    let mut sec = [0u8; SECTOR_SIZE];
+    ahci::read_sector_at(volume.drive_index, slot.lba as u64, &mut sec)
+        .ok_or("directory read failed")?;
+    let mut ent = build_dir_entry(&raw, new_cluster, 0);
+    ent[11] = ATTR_DIRECTORY;
+    sec[slot.offset..slot.offset + 32].copy_from_slice(&ent);
+    ahci::write_sector_at(volume.drive_index, slot.lba as u64, &sec)
+        .ok_or("directory write failed")?;
+    Ok(())
+}
+
+/// Deletes a file (or an empty directory) given a slash-separated path relative to root.
+/// Frees its cluster chain and marks the directory entry as deleted (0xE5).
+pub fn delete_path(volume: &FatVolume, path: &str) -> Result<(), &'static str> {
+    let (parent, name) = split_parent(path).ok_or("invalid path")?;
+    let dir_cluster = resolve_dir(volume, parent).ok_or("parent directory not found")?;
+    let raw = parse_83(name).ok_or("invalid 8.3 name")?;
+    let (existing, _) = scan_dir_slots(volume, dir_cluster, &raw);
+    let slot = existing.ok_or("not found")?;
+    let mut sec = [0u8; SECTOR_SIZE];
+    ahci::read_sector_at(volume.drive_index, slot.lba as u64, &mut sec)
+        .ok_or("directory read failed")?;
+    let attr = sec[slot.offset + 11];
+    let hi = u16::from_le_bytes([sec[slot.offset + 20], sec[slot.offset + 21]]) as u32;
+    let lo = u16::from_le_bytes([sec[slot.offset + 26], sec[slot.offset + 27]]) as u32;
+    let first_cluster = (hi << 16) | lo;
+
+    if (attr & ATTR_DIRECTORY) != 0 {
+        if first_cluster >= 2 {
+            // Refuse to remove a non-empty directory (only "." / ".." entries allowed).
+            let lba = volume.cluster_to_lba(first_cluster).ok_or("cluster out of range")?;
+            for s in 0..volume.sectors_per_cluster as u32 {
+                let mut dsec = [0u8; SECTOR_SIZE];
+                ahci::read_sector_at(volume.drive_index, (lba + s) as u64, &mut dsec)
+                    .ok_or("directory read failed")?;
+                for chunk in dsec.chunks(32) {
+                    if chunk[0] == 0x00 {
+                        break;
+                    }
+                    if chunk[0] == 0xE5 {
+                        continue;
+                    }
+                    let a = chunk[11];
+                    if a == ATTR_LFN || (a & ATTR_VOLUME_ID) != 0 {
+                        continue;
+                    }
+                    let is_dot = chunk[0] == b'.' && (chunk[1] == b' ' || chunk[1] == b'.');
+                    if !is_dot {
+                        return Err("directory not empty");
+                    }
+                }
+            }
+            let _ = free_chain(volume, first_cluster);
+        }
+    } else if first_cluster >= 2 {
+        let _ = free_chain(volume, first_cluster);
+    }
+
+    // Mark the entry deleted and clear the rest of the 32-byte record.
+    sec[slot.offset] = 0xE5;
+    for b in &mut sec[slot.offset + 1..slot.offset + 32] {
+        *b = 0;
+    }
+    ahci::write_sector_at(volume.drive_index, slot.lba as u64, &sec)
+        .ok_or("directory write failed")?;
+    Ok(())
 }
 
 /// Mounts the first FAT32 volume found on any initialized AHCI drive and runs a quick
@@ -547,6 +728,42 @@ pub fn init() -> bool {
                     None => false,
                 };
             }
+            // Nested directory self-check: read SUB/NOTE.TXT, then mkdir -> write -> read ->
+            // delete file -> delete empty directory.
+            let dir_ops_ok = {
+                let nested_read = match find_path(&volume, "SUB/NOTE.TXT") {
+                    Some(entry) => {
+                        let mut buf = [0u8; 64];
+                        match read_entry(&volume, &entry, &mut buf) {
+                            Some(n) => buf[..n].starts_with(b"Nested FAT32 note"),
+                            None => false,
+                        }
+                    }
+                    None => false,
+                };
+                let mut ops_ok = nested_read;
+                if ops_ok {
+                    ops_ok = mkdir_path(&volume, "KTEST").is_ok()
+                        && write_file_path(&volume, "KTEST/A.TXT", b"nested write\n").is_ok();
+                }
+                if ops_ok {
+                    ops_ok = match find_path(&volume, "KTEST/A.TXT") {
+                        Some(entry) => {
+                            let mut buf = [0u8; 32];
+                            match read_entry(&volume, &entry, &mut buf) {
+                                Some(n) => &buf[..n] == b"nested write\n",
+                                None => false,
+                            }
+                        }
+                        None => false,
+                    };
+                }
+                if ops_ok {
+                    ops_ok = delete_path(&volume, "KTEST/A.TXT").is_ok()
+                        && delete_path(&volume, "KTEST").is_ok();
+                }
+                ops_ok
+            };
             let entries = list_dir(&volume, volume.root_cluster);
             interrupts::without_interrupts(|| {
                 *FAT_VOLUME.lock() = Some(FatStatus {
@@ -554,6 +771,7 @@ pub fn init() -> bool {
                     root_entries: entries.len(),
                     hello_ok,
                     write_ok,
+                    dir_ops_ok,
                 });
             });
             return true;
@@ -567,20 +785,20 @@ pub fn volume() -> Option<FatVolume> {
     interrupts::without_interrupts(|| FAT_VOLUME.lock().map(|s| s.volume))
 }
 
-/// Returns `(mounted, root_entries, hello_ok, write_ok)` for the mounted volume.
-pub fn status() -> (bool, usize, bool, bool) {
+/// Returns `(mounted, root_entries, hello_ok, write_ok, dir_ops_ok)` for the mounted volume.
+pub fn status() -> (bool, usize, bool, bool, bool) {
     interrupts::without_interrupts(|| match *FAT_VOLUME.lock() {
-        Some(s) => (true, s.root_entries, s.hello_ok, s.write_ok),
-        None => (false, 0, false, false),
+        Some(s) => (true, s.root_entries, s.hello_ok, s.write_ok, s.dir_ops_ok),
+        None => (false, 0, false, false, false),
     })
 }
 
 /// Self-test: passes when no FAT32 disk is attached; otherwise requires a mounted volume
-/// with a valid `HELLO.TXT` read and a successful write/read-back of `KWRITE.TXT`.
+/// with valid `HELLO.TXT`/`KWRITE.TXT` checks and successful nested directory operations.
 pub fn self_test() -> bool {
-    let (mounted, root_entries, hello_ok, write_ok) = status();
+    let (mounted, root_entries, hello_ok, write_ok, dir_ops_ok) = status();
     if !mounted {
         return true;
     }
-    root_entries >= 3 && hello_ok && write_ok
+    root_entries >= 3 && hello_ok && write_ok && dir_ops_ok
 }
