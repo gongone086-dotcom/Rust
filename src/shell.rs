@@ -459,8 +459,8 @@ fn cmd_lspci() {
             serial_println!();
         }
     });
-    println!("PCI devices: {}", count);
-    serial_println!("PCI devices: {}", count);
+    println!("PCI devices: {} (ecam={})", count, pci::using_ecam());
+    serial_println!("PCI devices: {} (ecam={})", count, pci::using_ecam());
 }
 
 fn cmd_acpi() {

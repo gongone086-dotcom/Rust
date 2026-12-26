@@ -1,8 +1,103 @@
+use crate::memory;
+use spin::Mutex;
 use x86_64::instructions::interrupts;
 use x86_64::instructions::port::Port;
+use x86_64::structures::paging::PageTableFlags;
+use x86_64::VirtAddr;
 
 const CONFIG_ADDRESS: u16 = 0xCF8;
 const CONFIG_DATA: u16 = 0xCFC;
+
+/// Kernel virtual arena used to map the PCIe ECAM MMIO region described by ACPI MCFG.
+pub const ECAM_VA_BASE: u64 = 0x4444_C000_0000;
+const ECAM_BUS_BYTES: u64 = 1024 * 1024;
+/// Number of ECAM buses mapped eagerly (1 MiB each). Higher buses fall back to mechanism #1.
+const ECAM_MAX_BUSES: u64 = 4;
+
+#[derive(Clone, Copy)]
+struct EcamState {
+    start_bus: u8,
+    end_bus: u8,
+    mapped_buses: u64,
+}
+
+static ECAM: Mutex<Option<EcamState>> = Mutex::new(None);
+
+/// Maps up to `ECAM_MAX_BUSES` buses of the PCIe ECAM region (from ACPI MCFG) into the kernel
+/// address space with uncached MMIO pages and enables ECAM config-space access for them.
+pub fn configure_ecam(base: u64, start_bus: u8, end_bus: u8) -> bool {
+    if base == 0 || end_bus < start_bus || memory::phys_mem_offset().as_u64() == 0 {
+        return false;
+    }
+    let buses = ((end_bus - start_bus) as u64 + 1).min(ECAM_MAX_BUSES);
+    let pages = ((buses * ECAM_BUS_BYTES) / memory::PAGE_SIZE) as usize;
+    let flags = PageTableFlags::PRESENT
+        | PageTableFlags::WRITABLE
+        | PageTableFlags::NO_EXECUTE
+        | PageTableFlags::NO_CACHE
+        | PageTableFlags::WRITE_THROUGH;
+    if !memory::map_mmio_region(ECAM_VA_BASE, base, pages, flags) {
+        return false;
+    }
+    interrupts::without_interrupts(|| {
+        *ECAM.lock() = Some(EcamState {
+            start_bus,
+            end_bus,
+            mapped_buses: buses,
+        });
+    });
+    true
+}
+
+/// True when PCIe ECAM (MMIO config space) is active for at least the first bus.
+pub fn using_ecam() -> bool {
+    interrupts::without_interrupts(|| ECAM.lock().is_some())
+}
+
+fn ecam_offset(state: &EcamState, bus: u8, device: u8, function: u8, offset: u8) -> Option<u64> {
+    if bus < state.start_bus || bus > state.end_bus || device >= 32 || function >= 8 {
+        return None;
+    }
+    let bus_idx = (bus - state.start_bus) as u64;
+    if bus_idx >= state.mapped_buses {
+        return None;
+    }
+    let rel = (bus_idx << 20)
+        | ((device as u64) << 15)
+        | ((function as u64) << 12)
+        | ((offset as u64) & 0xFFC);
+    ECAM_VA_BASE.checked_add(rel)
+}
+
+fn ecam_read_u32(state: &EcamState, bus: u8, device: u8, function: u8, offset: u8) -> Option<u32> {
+    let virt = ecam_offset(state, bus, device, function, offset)?;
+    let va = VirtAddr::try_new(virt).ok()?;
+    Some(unsafe { core::ptr::read_volatile(va.as_ptr::<u32>()) })
+}
+
+fn ecam_write_u32(state: &EcamState, bus: u8, device: u8, function: u8, offset: u8, value: u32) {
+    if let Some(virt) = ecam_offset(state, bus, device, function, offset) {
+        if let Ok(va) = VirtAddr::try_new(virt) {
+            unsafe {
+                core::ptr::write_volatile(va.as_mut_ptr::<u32>(), value);
+            }
+        }
+    }
+}
+
+fn legacy_read_config_u32(bus: u8, device: u8, function: u8, offset: u8) -> u32 {
+    let address = 0x8000_0000u32
+        | ((bus as u32) << 16)
+        | ((device as u32) << 11)
+        | ((function as u32) << 8)
+        | ((offset as u32) & 0xFC);
+    unsafe {
+        let mut addr_port: Port<u32> = Port::new(CONFIG_ADDRESS);
+        let mut data_port: Port<u32> = Port::new(CONFIG_DATA);
+        addr_port.write(address);
+        data_port.read()
+    }
+}
 
 /// A PCI function discovered through legacy configuration mechanism #1 (`0xCF8`/`0xCFC`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,33 +150,41 @@ impl PciDevice {
 }
 
 /// Reads a 32-bit dword from PCI configuration space of `(bus, device, function)`.
+/// Uses PCIe ECAM (MMIO) when configured and the bus is within the mapped ECAM range;
+/// otherwise falls back to legacy configuration mechanism #1 (`0xCF8`/`0xCFC`).
 pub fn read_config_u32(bus: u8, device: u8, function: u8, offset: u8) -> u32 {
-    let address = 0x8000_0000u32
-        | ((bus as u32) << 16)
-        | ((device as u32) << 11)
-        | ((function as u32) << 8)
-        | ((offset as u32) & 0xFC);
-    unsafe {
-        let mut addr_port: Port<u32> = Port::new(CONFIG_ADDRESS);
-        let mut data_port: Port<u32> = Port::new(CONFIG_DATA);
-        addr_port.write(address);
-        data_port.read()
-    }
+    interrupts::without_interrupts(|| {
+        if let Some(state) = *ECAM.lock() {
+            if let Some(value) = ecam_read_u32(&state, bus, device, function, offset) {
+                return value;
+            }
+        }
+        legacy_read_config_u32(bus, device, function, offset)
+    })
 }
 
 /// Writes a 32-bit dword to PCI configuration space of `(bus, device, function)`.
+/// Uses ECAM when available for that bus, otherwise legacy mechanism #1.
 pub fn write_config_u32(bus: u8, device: u8, function: u8, offset: u8, value: u32) {
-    let address = 0x8000_0000u32
-        | ((bus as u32) << 16)
-        | ((device as u32) << 11)
-        | ((function as u32) << 8)
-        | ((offset as u32) & 0xFC);
-    unsafe {
-        let mut addr_port: Port<u32> = Port::new(CONFIG_ADDRESS);
-        let mut data_port: Port<u32> = Port::new(CONFIG_DATA);
-        addr_port.write(address);
-        data_port.write(value);
-    }
+    interrupts::without_interrupts(|| {
+        if let Some(state) = *ECAM.lock() {
+            if ecam_offset(&state, bus, device, function, offset).is_some() {
+                ecam_write_u32(&state, bus, device, function, offset, value);
+                return;
+            }
+        }
+        let address = 0x8000_0000u32
+            | ((bus as u32) << 16)
+            | ((device as u32) << 11)
+            | ((function as u32) << 8)
+            | ((offset as u32) & 0xFC);
+        unsafe {
+            let mut addr_port: Port<u32> = Port::new(CONFIG_ADDRESS);
+            let mut data_port: Port<u32> = Port::new(CONFIG_DATA);
+            addr_port.write(address);
+            data_port.write(value);
+        }
+    });
 }
 
 /// Reads the 16-bit PCI command register (offset 0x04).
@@ -330,5 +433,28 @@ pub fn self_test() -> bool {
         }
         None => false,
     };
-    count >= 2 && has_intel && has_host_bridge && has_isa_bridge && has_vga_mem_bar && cmd_roundtrip_ok
+    // When ECAM is active, every bus-0 function's config dword must match legacy CF8/CFC reads.
+    let ecam_consistent = if using_ecam() {
+        let mut consistent = true;
+        for device in 0..32u8 {
+            for function in 0..8u8 {
+                let ecam_val = read_config_u32(0, device, function, 0);
+                let legacy_val = legacy_read_config_u32(0, device, function, 0);
+                if ecam_val != legacy_val {
+                    consistent = false;
+                }
+            }
+        }
+        consistent
+    } else {
+        true
+    };
+
+    count >= 2
+        && has_intel
+        && has_host_bridge
+        && has_isa_bridge
+        && has_vga_mem_bar
+        && cmd_roundtrip_ok
+        && ecam_consistent
 }

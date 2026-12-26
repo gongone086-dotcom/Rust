@@ -1418,6 +1418,56 @@ pub fn map_protected_page(
     Ok(())
 }
 
+/// Maps `pages` 4 KiB MMIO physical pages starting at `phys_base` into the kernel virtual
+/// address space at `va_base` (page-aligned, unused range) with the given flags (typically
+/// PRESENT | WRITABLE | NO_EXECUTE | NO_CACHE | WRITE_THROUGH). Intermediate page tables are
+/// allocated from the global frame allocator. Returns `true` if the whole range is mapped.
+pub fn map_mmio_region(va_base: u64, phys_base: u64, pages: usize, flags: PageTableFlags) -> bool {
+    if pages == 0
+        || (va_base & (PAGE_SIZE - 1)) != 0
+        || (phys_base & (PAGE_SIZE - 1)) != 0
+    {
+        return false;
+    }
+    interrupts::without_interrupts(|| {
+        let mut mapper_guard = match PAGE_MANAGER.try_lock() {
+            Some(g) => g,
+            None => return false,
+        };
+        let mapper = match mapper_guard.as_mut() {
+            Some(m) => m,
+            None => return false,
+        };
+        let mut alloc_guard = match FRAME_ALLOCATOR.try_lock() {
+            Some(g) => g,
+            None => return false,
+        };
+        let frame_allocator = match alloc_guard.as_mut() {
+            Some(a) => a,
+            None => return false,
+        };
+        for i in 0..pages {
+            let Some(va) = va_base.checked_add((i as u64) * PAGE_SIZE) else {
+                return false;
+            };
+            let Some(pa) = phys_base.checked_add((i as u64) * PAGE_SIZE) else {
+                return false;
+            };
+            let page = Page::<Size4KiB>::containing_address(VirtAddr::new(va));
+            let frame = PhysFrame::containing_address(PhysAddr::new(pa));
+            // Skip pages that are already mapped (idempotent re-configuration).
+            if mapper.translate_addr(VirtAddr::new(va)).is_some() {
+                continue;
+            }
+            match unsafe { mapper.map_to(page, frame, flags, frame_allocator) } {
+                Ok(flush) => flush.flush(),
+                Err(_) => return false,
+            }
+        }
+        true
+    })
+}
+
 /// Dynamically grows the kernel heap by up to `allocator::HEAP_GROW_CHUNK` bytes (capped at
 /// `allocator::HEAP_MAX_SIZE`) by mapping fresh RW+NX zeroed pages right after the current
 /// heap end and adding them to the allocator free list. Returns `true` if the heap grew.

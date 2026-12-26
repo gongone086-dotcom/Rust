@@ -89,7 +89,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     vga_buffer::clear_screen();
     vga_buffer::set_color(vga_buffer::Color::LightCyan, vga_buffer::Color::Black);
     println!("========================================");
-    println!("     Welcome to RustOS Kernel v2.7.0    ");
+    println!("     Welcome to RustOS Kernel v2.8.0    ");
     println!("========================================");
     println!();
 
@@ -103,7 +103,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         security_log::Severity::Info,
         security_log::EventKind::Boot,
         5,
-        "Kernel v2.7.0 boot started",
+        "Kernel v2.8.0 boot started",
     );
 
     let phys_mem_offset = VirtAddr::new(boot_info.physical_memory_offset);
@@ -117,6 +117,12 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     // Discover ACPI tables (RSDP -> RSDT/XSDT -> FACP/MADT/HPET/MCFG) through the
     // bootloader's physical memory mapping.
     let acpi_found = acpi::init();
+    // If ACPI MCFG describes a PCIe ECAM region, map it and switch config access to ECAM.
+    if let Some(info) = acpi::info() {
+        if info.has_mcfg && info.ecam_base != 0 {
+            let _ = pci::configure_ecam(info.ecam_base, info.ecam_start_bus, info.ecam_end_bus);
+        }
+    }
 
     let mem_report = memory::setup_memory_policies();
     let mem_all_ok = matches!(mem_report, Ok(ref r) if r.all_verified());
@@ -310,7 +316,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     );
 
     serial_println!(
-        "[RustOS v2.7.0] Boot OK | mem_ok={} | heap_ok={} | ramfs_ok={} | kguard_ok={} | elf_wx_ok={} | ipc_ok={} | sc_ok={} | noncanon={} | ctx_ok={} | hash_ok={} | sha256_ok={} | hmac_ok={} | msr_ok={} | hardening_ok={} | pci_ok={} | acpi_ok={} | smep={} | smap={} | umip={} | rdrand={}",
+        "[RustOS v2.8.0] Boot OK | mem_ok={} | heap_ok={} | ramfs_ok={} | kguard_ok={} | elf_wx_ok={} | ipc_ok={} | sc_ok={} | noncanon={} | ctx_ok={} | hash_ok={} | sha256_ok={} | hmac_ok={} | msr_ok={} | hardening_ok={} | pci_ok={} | acpi_ok={} | smep={} | smap={} | umip={} | rdrand={}",
         mem_all_ok,
         heap_ok,
         ramfs_ok,
@@ -408,7 +414,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
                 serial_println!();
             }
         });
-        serial_println!("[PCI] devices={}", pci_count);
+        serial_println!("[PCI] devices={} ecam={}", pci_count, pci::using_ecam());
         if let Some(info) = acpi::info() {
             serial_println!(
                 "[ACPI] rsdp=0x{:x} rev={} tables={} fadt={} madt={} hpet={} mcfg={} cpus={} ioapics={} lapic=0x{:x} ioapic=0x{:x}",

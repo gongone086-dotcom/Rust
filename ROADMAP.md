@@ -1,8 +1,8 @@
 # RustOS — خريطة التطوير (Roadmap)
 
-> الحالة الحالية: **v2.7.0** — نواة x86_64 أحادية النواة (Uniprocessor) بـ Ring 3 multi-process،
+> الحالة الحالية: **v2.8.0** — نواة x86_64 أحادية النواة (Uniprocessor) بـ Ring 3 multi-process،
 > إدارة ذاكرة افتراضية/فيزيائية، جدولة استباقية، IPC، RamFS، ELF64، وسجل تدقيق HMAC-SHA256،
-> مع توسيع ديناميكي للـKernel Heap وOOM handler وCrashRecord، ودعم ELF PIE (ET_DYN + ASLR)، تعداد PCI، واكتشاف جداول ACPI، وBARs/Capabilities لأجهزة PCI.
+> مع توسيع ديناميكي للـKernel Heap وOOM handler وCrashRecord، ودعم ELF PIE (ET_DYN + ASLR)، تعداد PCI، واكتشاف جداول ACPI، وBARs/Capabilities لأجهزة PCI، ووصول ECAM عبر MCFG.
 >
 > الرموز: ✅ منفّذ ومغطّى باختبار — 🟡 جزئي/أساس موجود — ⛔ مخطط (لم يبدأ)
 
@@ -57,7 +57,7 @@
 
 | التعريف | الحالة | ملاحظات |
 |---|---|---|
-| PCIe | 🟡 | تعداد PCI عبر آلية #1 (`0xCF8/0xCFC`) + `lspci` (v2.5.0)، وBARs (mem32/64 + io) + capabilities + command register (v2.7.0)؛ المطلوب ECAM (MCFG) + MSI/MSI-X + تشغيل درايفرات. |
+| PCIe | 🟡 | تعداد PCI + `lspci` (v2.5.0)، BARs/capabilities/command (v2.7.0)، وECAM من MCFG مع fallback لآلية #1 (v2.8.0)؛ المطلوب MSI/MSI-X + تشغيل درايفرات (AHCI/NVMe/xHCI). |
 | ACPI | 🟡 | اكتشاف RSDP/RSDT/XSDT وتحليل FACP/MADT/HPET/MCFG + أمر `acpi` (v2.6.0)؛ المطلوب تشغيل IOAPIC/HPET وإدارة الطاقة والإطفاء. |
 | USB / xHCI | ⛔ | يحتاج PCIe + مؤقت عالي الدقة. |
 | USB HID | ⛔ | ماوس/كيبورد فوق xHCI. |
@@ -124,7 +124,8 @@
 - ✅ إضافات v2.5.0: ELF PIE (`ET_DYN` + ASLR base) + تعداد PCI وأمر `lspci`.
 - ✅ إضافات v2.6.0: اكتشاف وتحليل جداول ACPI (RSDP/RSDT/XSDT، MADT، HPET، MCFG) + أمر `acpi`.
 - ✅ إضافات v2.7.0: BARs (mem32/mem64/io) + capabilities + command register + `lspci` موسّع.
-- ⏭️ التالي: تشغيل IOAPIC/HPET (بدل PIC/PIT) + ECAM + أول درايفر تخزين (AHCI) + KPTI + Threads/Signals.
+- ✅ إضافات v2.8.0: PCIe ECAM عبر MCFG (MMIO config) + fallback لآلية #1 + اختبار اتساق.
+- ⏭️ التالي: تشغيل IOAPIC/HPET (بدل PIC/PIT) + أول درايفر تخزين (AHCI) + KPTI + Threads/Signals.
 - **معيار القبول**: كل اختبارات `test-*` خضراء + اختبارات جديدة لـ threads/ELF PIE/OOM.
 
 ### Phase 2 — Hardware Foundation

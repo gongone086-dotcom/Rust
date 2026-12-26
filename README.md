@@ -1,6 +1,14 @@
-# RustOS Secure Kernel (x86_64) — v2.7.0
+# RustOS Secure Kernel (x86_64) — v2.8.0
 
 نواة `no_std` مكتوبة بلغة Rust لمعمارية `x86_64`، تم التحقق من بنائها بدون تحذيرات (`RUSTFLAGS="-D warnings"`) وتشغيلها فعليًا على QEMU وGitHub Actions مع 6 حزم اختبار سريعة عبر `isa-debug-exit`.
+
+## جديد `v2.8.0` — PCIe ECAM (MMIO Configuration)
+
+1. **`memory::map_mmio_region`**: تخطيط صفحات MMIO فيزيائية (4 KiB) داخل مساحة عنوان النواة بصلاحيات uncached (`NO_CACHE | WRITE_THROUGH`) و`NO_EXECUTE`.
+2. **`pci::configure_ecam`**: عند وجود جدول `MCFG` في ACPI يتم تخطيط أول 4 buses من منطقة ECAM على `ECAM_VA_BASE = 0x4444_C000_0000` وتمكين قراءة/كتابة إعدادات PCI عبر MMIO (`read_config_u32`/`write_config_u32`).
+3. **Fallback تلقائي**: أي bus خارج نطاق ECAM المُخطط أو جهاز بلا MCFG (مثل i440fx) يستمر في استخدام آلية #1 (`0xCF8/0xCFC`).
+4. **اختبار اتساق**: عند تفعيل ECAM يقارن `pci::self_test` قراءات ECAM مع قراءات legacy لكل دوال bus 0 (256 مقارنة) — يمر على QEMU q35 (`ecam=true`) بينما i440fx يعمل بـ`ecam=false`.
+5. **`lspci`** يعرض حالة ECAM: `PCI devices: 6 (ecam=true)`، وسطر `[PCI] devices=6 ecam=…` في `test-boot`.
 
 ## جديد `v2.7.0` — PCI BARs وCapabilities
 
