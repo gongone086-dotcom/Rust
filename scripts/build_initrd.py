@@ -41,6 +41,15 @@ def assemble_flat(asm_src: str) -> bytes:
             return f.read()
 
 
+def natural_p_align(vaddr: int, offset: int, cap: int = 0x1000) -> int:
+    """Largest power-of-two alignment (capped at `cap`) that satisfies the ELF
+    congruence rule `p_vaddr % p_align == p_offset % p_align` for a hand-packed image."""
+    v = vaddr | offset
+    if v == 0:
+        return cap
+    return min(v & -v, cap)
+
+
 def build_elf64(code: bytes, rodata: bytes, with_rw_data: bool = False) -> bytes:
     phdrs = []
     segs = []
@@ -62,6 +71,7 @@ def build_elf64(code: bytes, rodata: bytes, with_rw_data: bool = False) -> bytes
     for flags, vaddr, content, memsz in phdrs:
         filesz = len(content)
         off = cur_off if filesz > 0 else 0
+        p_align = natural_p_align(vaddr, off if filesz > 0 else 0)
         ph_bytes += struct.pack(
             "<IIQQQQQQ",
             PT_LOAD,
@@ -71,7 +81,7 @@ def build_elf64(code: bytes, rodata: bytes, with_rw_data: bool = False) -> bytes
             vaddr,
             filesz,
             memsz,
-            0x1000,
+            p_align,
         )
         if filesz > 0:
             payload += content

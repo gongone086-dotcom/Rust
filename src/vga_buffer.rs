@@ -101,17 +101,41 @@ impl Writer {
         self.color_code = ColorCode::new(foreground, background);
     }
 
-    pub fn backspace(&mut self) {
-        if self.column_position > 0 {
-            self.column_position -= 1;
-            let row = BUFFER_HEIGHT - 1;
-            let col = self.column_position;
-            let color_code = self.color_code;
-            self.buffer.chars[row][col].write(ScreenChar {
+    /// Redraws the bottom input line as `prompt + line` and places the cursor at `cursor`
+    /// (byte offset into `line`). Non-ASCII bytes are shown as `?` because VGA text mode
+    /// has no Arabic glyphs; serial output still receives the raw UTF-8 bytes.
+    pub fn redraw_input(&mut self, prompt: &str, line: &[u8], cursor: usize) {
+        let row = BUFFER_HEIGHT - 1;
+        let color_code = self.color_code;
+        let mut col = 0usize;
+        for byte in prompt.bytes() {
+            if col < BUFFER_WIDTH {
+                self.buffer.chars[row][col].write(ScreenChar {
+                    ascii_character: byte,
+                    color_code,
+                });
+            }
+            col += 1;
+        }
+        for &byte in line {
+            let ch = if (0x20..=0x7E).contains(&byte) { byte } else { b'?' };
+            if col < BUFFER_WIDTH {
+                self.buffer.chars[row][col].write(ScreenChar {
+                    ascii_character: ch,
+                    color_code,
+                });
+            }
+            col += 1;
+        }
+        let end_col = col.min(BUFFER_WIDTH);
+        for c in end_col..BUFFER_WIDTH {
+            self.buffer.chars[row][c].write(ScreenChar {
                 ascii_character: b' ',
                 color_code,
             });
         }
+        let cursor_col = prompt.len().saturating_add(cursor);
+        self.column_position = cursor_col.min(BUFFER_WIDTH - 1);
     }
 
     fn new_line(&mut self) {
@@ -198,8 +222,9 @@ pub fn try_set_color(foreground: Color, background: Color) {
     }
 }
 
-pub fn backspace() {
+/// Redraws the interactive input line on VGA with the cursor at `cursor` bytes into `line`.
+pub fn redraw_input(prompt: &str, line: &[u8], cursor: usize) {
     interrupts::without_interrupts(|| {
-        WRITER.lock().backspace();
+        WRITER.lock().redraw_input(prompt, line, cursor);
     });
 }

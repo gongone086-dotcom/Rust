@@ -1,4 +1,5 @@
 use crate::{ipc, keyboard, memory, process, security_log, serial};
+use x86_64::VirtAddr;
 
 pub const SYS_WRITE: u64 = 1;
 pub const SYS_GETPID: u64 = 2;
@@ -138,7 +139,9 @@ pub fn dispatch(number: u64, arg1: u64, arg2: u64, arg3: u64) -> Result<u64, Sys
             let mut kbuf = [0u8; MAX_READ_LEN];
             let mut count = 0usize;
             while count < max_len {
-                if let Some(byte) = keyboard::pop_byte() {
+                // Use the unified input source (PS/2 keyboard + IRQ4 COM1 RX + COM1 poll)
+                // so Ring 3 programs receive serial input exactly like the kernel shell.
+                if let Some(byte) = keyboard::pop_input_byte() {
                     kbuf[count] = byte;
                     count += 1;
                 } else {
@@ -154,6 +157,17 @@ pub fn dispatch(number: u64, arg1: u64, arg2: u64, arg3: u64) -> Result<u64, Sys
         SYS_MMAP => {
             let len = arg2 as usize;
             let prot = arg3;
+            // Enforce W^X before touching the process address space so the policy also
+            // holds for kernel/bootstrap callers (e.g. self-test) without a user CR3.
+            if (prot & memory::PROT_WRITE) != 0 && (prot & memory::PROT_EXEC) != 0 {
+                security_log::record(
+                    security_log::Severity::Critical,
+                    security_log::EventKind::SecurityViolation,
+                    prot,
+                    "SYS_MMAP denied: W^X violation",
+                );
+                return Err(SyscallError::PermissionDenied);
+            }
             match process::current_mmap(arg1, len, prot) {
                 Ok(addr) => Ok(addr),
                 Err(msg) if msg.contains("W^X") => {
@@ -171,9 +185,12 @@ pub fn dispatch(number: u64, arg1: u64, arg2: u64, arg3: u64) -> Result<u64, Sys
         SYS_MUNMAP => process::current_munmap(arg1, arg2 as usize)
             .map(|n| n as u64)
             .map_err(|_| SyscallError::InvalidAddress),
-        SYS_IPC_CREATE => ipc::create_channel()
-            .map(|id| id as u64)
-            .map_err(|_| SyscallError::OutOfMemory),
+        SYS_IPC_CREATE => {
+            let owner = process::current_pid().map(|p| p.0).unwrap_or(0);
+            ipc::create_channel(owner)
+                .map(|id| id as u64)
+                .map_err(|_| SyscallError::OutOfMemory)
+        }
         SYS_IPC_SEND => {
             let channel_id = arg1 as usize;
             let ptr = arg2;
@@ -186,9 +203,11 @@ pub fn dispatch(number: u64, arg1: u64, arg2: u64, arg3: u64) -> Result<u64, Sys
                 return Err(SyscallError::InvalidAddress);
             }
             let sender = process::current_pid().map(|p| p.0).unwrap_or(0);
-            ipc::send(channel_id, sender, &kbuf[..len])
-                .map(|n| n as u64)
-                .map_err(|_| SyscallError::IoError)
+            match ipc::send(channel_id, sender, &kbuf[..len]) {
+                Ok(n) => Ok(n as u64),
+                Err(msg) if msg == "permission denied" => Err(SyscallError::PermissionDenied),
+                Err(_) => Err(SyscallError::IoError),
+            }
         }
         SYS_IPC_RECV => {
             let channel_id = arg1 as usize;
@@ -197,15 +216,18 @@ pub fn dispatch(number: u64, arg1: u64, arg2: u64, arg3: u64) -> Result<u64, Sys
             if max_len == 0 {
                 return Err(SyscallError::InvalidLength);
             }
-            let mut kbuf = [0u8; ipc::MAX_MSG_SIZE];
-            match ipc::recv(channel_id, &mut kbuf[..max_len]) {
+            let caller = process::current_pid().map(|p| p.0).unwrap_or(0);
+            // Copy directly from the queued message into user memory. The IPC layer only
+            // dequeues the message when the full payload fits and `copy_to_user` succeeds,
+            // so invalid pointers or small buffers never lose or truncate messages.
+            match ipc::recv_with(channel_id, caller, max_len, |msg| {
+                memory::copy_to_user(ptr, msg).is_ok()
+            }) {
                 Ok(None) => Ok(0),
-                Ok(Some((_sender, n))) => {
-                    if memory::copy_to_user(ptr, &kbuf[..n]).is_err() {
-                        return Err(SyscallError::InvalidAddress);
-                    }
-                    Ok(n as u64)
-                }
+                Ok(Some((_sender, n))) => Ok(n as u64),
+                Err(ipc::RecvError::BufferTooSmall) => Err(SyscallError::InvalidLength),
+                Err(ipc::RecvError::UserCopyFailed) => Err(SyscallError::InvalidAddress),
+                Err(ipc::RecvError::PermissionDenied) => Err(SyscallError::PermissionDenied),
                 Err(_) => Err(SyscallError::IoError),
             }
         }
@@ -232,4 +254,41 @@ pub fn self_test() -> (bool, bool, bool, bool, bool) {
         wx_blocked,
         unknown_blocked,
     )
+}
+
+/// Self-test proving `SYS_IPC_RECV` never loses or truncates messages when the user pointer
+/// is invalid or the receive buffer is too small, exercised through the real dispatcher.
+pub fn self_test_ipc_safety() -> bool {
+    let payload = b"ipc-safety";
+    let send_ptr = memory::USER_CODE_PAGE;
+    let Some(phys) = memory::translate_addr(VirtAddr::new(send_ptr)) else {
+        return false;
+    };
+    let dst = (memory::phys_mem_offset() + phys.as_u64()).as_mut_ptr::<u8>();
+    unsafe {
+        core::ptr::copy_nonoverlapping(payload.as_ptr(), dst, payload.len());
+    }
+
+    // Queue one message on the shared channel 0.
+    if dispatch(SYS_IPC_SEND, 0, send_ptr, payload.len() as u64) != Ok(payload.len() as u64) {
+        return false;
+    }
+
+    // 1. Invalid (kernel) destination pointer: rejected, message stays queued.
+    let invalid_dst = dispatch(SYS_IPC_RECV, 0, 0xb8000, 64) == Err(SyscallError::InvalidAddress);
+    // 2. Too-small user buffer: rejected (no truncation), message stays queued.
+    let small_dst =
+        dispatch(SYS_IPC_RECV, 0, memory::USER_STACK_PAGE, 4) == Err(SyscallError::InvalidLength);
+    // 3. Valid receive delivers the complete payload into user memory.
+    let recv_ok =
+        dispatch(SYS_IPC_RECV, 0, memory::USER_STACK_PAGE, 64) == Ok(payload.len() as u64);
+    let Some(phys) = memory::translate_addr(VirtAddr::new(memory::USER_STACK_PAGE)) else {
+        return false;
+    };
+    let src = (memory::phys_mem_offset() + phys.as_u64()).as_ptr::<u8>();
+    let data_ok = unsafe { core::slice::from_raw_parts(src, payload.len()) == payload };
+    // 4. Queue is now empty: the next receive reports 0 bytes.
+    let empty_ok = dispatch(SYS_IPC_RECV, 0, memory::USER_STACK_PAGE, 64) == Ok(0);
+
+    invalid_dst && small_dst && recv_ok && data_ok && empty_ok
 }

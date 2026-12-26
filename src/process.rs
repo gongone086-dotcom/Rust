@@ -1,9 +1,8 @@
 use crate::context::{self, CpuContext};
-use crate::memory::{self, UserAddressSpace, PAGE_SIZE};
+use crate::memory::{self, UserAddressSpace};
 use crate::{cpu_security, elf, gdt, syscall_msr};
 use spin::Mutex;
 use x86_64::instructions::interrupts;
-use x86_64::structures::paging::PageTableFlags;
 use x86_64::VirtAddr;
 
 /// Maximum concurrent processes in the scheduler table.
@@ -183,8 +182,16 @@ impl Scheduler {
         // 1. Allocate a fresh guard-paged kernel stack for this Ring 3 process.
         let kstack_top = memory::map_kernel_stack(slot)?;
 
+        // From here on every failure path must release the kernel stack (and any address
+        // space) so repeated failed spawns cannot exhaust kernel-stack frames.
         // 2. Create an isolated CR3 address space copying kernel maps only.
-        let mut space = memory::create_user_address_space()?;
+        let mut space = match memory::create_user_address_space() {
+            Ok(space) => space,
+            Err(e) => {
+                let _ = memory::unmap_kernel_stack(slot);
+                return Err(e);
+            }
+        };
 
         // 3. Load ELF64 PT_LOAD segments with strict W^X enforcement.
         let loaded = match elf::load_elf64(elf_bytes, &mut space) {
@@ -193,6 +200,7 @@ impl Scheduler {
                 unsafe {
                     let _ = memory::destroy_user_address_space(space);
                 }
+                let _ = memory::unmap_kernel_stack(slot);
                 return Err(e);
             }
         };
@@ -210,6 +218,7 @@ impl Scheduler {
                 unsafe {
                     let _ = memory::destroy_user_address_space(space);
                 }
+                let _ = memory::unmap_kernel_stack(slot);
                 return Err(e);
             }
         };
@@ -312,6 +321,12 @@ impl Scheduler {
                     if let Some(space) = pcb.address_space.take() {
                         let freed = unsafe { memory::destroy_user_address_space(space) };
                         reaped_frames += freed;
+                    }
+                    // Release the per-slot kernel stack frames too (PID 0 has none).
+                    if pcb.kernel_stack_top != 0 {
+                        if let Ok(freed) = memory::unmap_kernel_stack(idx) {
+                            reaped_frames += freed;
+                        }
                     }
                     reaped_procs += 1;
                 }
@@ -442,85 +457,21 @@ impl Scheduler {
         let idx = self.current_index.ok_or("no current process")?;
         let pcb = self.processes[idx].as_mut().ok_or("missing PCB")?;
         let space = pcb.address_space.as_mut().ok_or("not a user process")?;
-
-        if requested_end == 0 {
-            return Ok(space.heap_break);
-        }
-        if requested_end < memory::USER_HEAP_BASE || requested_end > memory::USER_HEAP_LIMIT {
-            return Err("brk outside user heap bounds");
-        }
-        let target_aligned = (requested_end + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
-        let current_aligned = (space.heap_break + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
-
-        if target_aligned > current_aligned {
-            let flags = PageTableFlags::PRESENT
-                | PageTableFlags::WRITABLE
-                | PageTableFlags::USER_ACCESSIBLE
-                | PageTableFlags::NO_EXECUTE;
-            let mut addr = current_aligned;
-            while addr < target_aligned {
-                memory::map_user_page_in_space(space, addr, flags, None, 0)?;
-                addr += PAGE_SIZE;
-            }
-        } else if target_aligned < current_aligned {
-            let len = (current_aligned - target_aligned) as usize;
-            let _ = memory::unmap_user_range_in_space(space, target_aligned, len);
-        }
-        space.heap_break = requested_end;
-        Ok(space.heap_break)
+        space.brk(requested_end)
     }
 
     pub fn current_mmap(&mut self, addr_hint: u64, len: usize, prot: u64) -> Result<u64, &'static str> {
-        const PROT_WRITE: u64 = 0x2;
-        const PROT_EXEC: u64 = 0x4;
-
-        if len == 0 || len > 256 * 1024 {
-            return Err("invalid mmap length");
-        }
-        // Mandatory W^X enforcement.
-        if (prot & PROT_WRITE) != 0 && (prot & PROT_EXEC) != 0 {
-            return Err("W^X violation: mmap forbids PROT_WRITE | PROT_EXEC");
-        }
-
         let idx = self.current_index.ok_or("no current process")?;
         let pcb = self.processes[idx].as_mut().ok_or("missing PCB")?;
         let space = pcb.address_space.as_mut().ok_or("not a user process")?;
-
-        let pages = (len as u64 + PAGE_SIZE - 1) / PAGE_SIZE;
-        let map_bytes = pages * PAGE_SIZE;
-        let start = if addr_hint >= memory::USER_MMAP_BASE
-            && addr_hint + map_bytes <= memory::USER_MMAP_LIMIT
-            && (addr_hint & 0xFFF) == 0
-        {
-            addr_hint
-        } else {
-            let base = space.mmap_cursor;
-            if base + map_bytes > memory::USER_MMAP_LIMIT {
-                return Err("user mmap arena exhausted");
-            }
-            space.mmap_cursor = base + map_bytes + PAGE_SIZE; // 1 guard page between mappings
-            base
-        };
-
-        let mut flags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
-        if (prot & PROT_WRITE) != 0 {
-            flags |= PageTableFlags::WRITABLE;
-        }
-        if (prot & PROT_EXEC) == 0 {
-            flags |= PageTableFlags::NO_EXECUTE;
-        }
-
-        for i in 0..pages {
-            memory::map_user_page_in_space(space, start + i * PAGE_SIZE, flags, None, 0)?;
-        }
-        Ok(start)
+        space.mmap(addr_hint, len, prot)
     }
 
     pub fn current_munmap(&mut self, addr: u64, len: usize) -> Result<usize, &'static str> {
         let idx = self.current_index.ok_or("no current process")?;
         let pcb = self.processes[idx].as_mut().ok_or("missing PCB")?;
         let space = pcb.address_space.as_mut().ok_or("not a user process")?;
-        memory::unmap_user_range_in_space(space, addr, len)
+        space.munmap(addr, len)
     }
 }
 
@@ -674,4 +625,39 @@ pub fn stats() -> (usize, usize, Option<ProcessId>) {
 
 pub fn snapshots(out: &mut [Option<ProcessSnapshot>; MAX_PROCESSES]) -> usize {
     interrupts::without_interrupts(|| SCHEDULER.lock().snapshots(out))
+}
+
+/// Self-test verifying that failed Ring 3 spawns release all frames (kernel stack + address
+/// space) and that reaping a terminated process also reclaims its kernel-stack frames.
+pub fn self_test_spawn_cleanup() -> bool {
+    let baseline_frames = memory::frame_stats().allocated_live;
+    let baseline_procs = stats().0;
+
+    // 1. Repeated invalid-ELF spawn attempts must all fail without leaking frames or slots.
+    let bad_elf = [0u8; 32];
+    let mut all_failed = true;
+    for _ in 0..8 {
+        if spawn_user_elf("bad_elf", &bad_elf, CAPS_STANDARD_USER, false).is_ok() {
+            all_failed = false;
+        }
+    }
+    let failures_clean = all_failed
+        && memory::frame_stats().allocated_live == baseline_frames
+        && stats().0 == baseline_procs;
+
+    // 2. A valid ELF that is terminated and reaped must return every frame it owned.
+    let Some((fname, bytes)) = crate::initrd::lookup("hello") else {
+        return false;
+    };
+    let Ok((pid, _entry, _rsp)) = spawn_user_elf(fname, bytes, CAPS_STANDARD_USER, false) else {
+        return false;
+    };
+    let grew = memory::frame_stats().allocated_live > baseline_frames;
+    let _ = terminate(pid, 0);
+    let (reaped_procs, _) = reap_terminated();
+    let reclaimed = reaped_procs == 1
+        && memory::frame_stats().allocated_live == baseline_frames
+        && stats().0 == baseline_procs;
+
+    failures_clean && grew && reclaimed
 }

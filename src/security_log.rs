@@ -483,13 +483,11 @@ impl AuditLog {
 
 pub static AUDIT_LOG: Mutex<AuditLog> = Mutex::new(AuditLog::new());
 
-/// Keys the audit log with 256 bits of boot entropy from RDRAND/RDTSC.
+/// Keys the audit log with 256 bits from the kernel ChaCha20 DRBG (RDRAND + RDTSC seeded,
+/// rekeyed after every request) instead of exposing raw RDTSC output.
 pub fn init_hmac_key() {
     let mut key = [0u8; 32];
-    for i in 0..4 {
-        let word = crate::cpu_security::aslr_random_u64();
-        key[i * 8..i * 8 + 8].copy_from_slice(&word.to_le_bytes());
-    }
+    crate::cpu_security::fill_random(&mut key);
     interrupts::without_interrupts(|| {
         AUDIT_LOG.lock().set_hmac_key(key);
     });

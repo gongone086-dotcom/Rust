@@ -5,7 +5,7 @@ use uart_16550::SerialPort;
 use x86_64::instructions::interrupts;
 use x86_64::instructions::port::Port;
 
-const RX_BUF_CAP: usize = 256;
+const RX_BUF_CAP: usize = 1024;
 
 struct SerialRxBuffer {
     buf: [u8; RX_BUF_CAP],
@@ -78,16 +78,16 @@ pub fn on_rx_irq() {
         while (lsr.read() & 0x01) != 0 {
             let b = data.read();
             let normalized = if b == b'\r' { b'\n' } else { b };
-            if let Some(mut rx) = SERIAL_RX_BUF.try_lock() {
-                rx.push(normalized);
-            }
+            // IRQ4 runs with interrupts disabled; the reader only locks inside
+            // `without_interrupts`, so blocking here cannot deadlock and never drops bytes.
+            SERIAL_RX_BUF.lock().push(normalized);
         }
     }
 }
 
 /// Pops the next buffered byte received over COM1 (IRQ4).
 pub fn pop_rx_byte() -> Option<u8> {
-    interrupts::without_interrupts(|| SERIAL_RX_BUF.try_lock().and_then(|mut rx| rx.pop()))
+    interrupts::without_interrupts(|| SERIAL_RX_BUF.lock().pop())
 }
 
 /// Deadlock-safe formatted print to COM1.
@@ -110,9 +110,9 @@ pub fn _print_panic(args: fmt::Arguments) {
 
 #[macro_export]
 macro_rules! serial_print {
-    ($($arg:tt)*) => {
-        $crate::serial::_print(format_args!($($arg)*));
-    };
+    ($($arg:tt)*) => {{
+        $crate::serial::_print(format_args!($($arg)*))
+    }};
 }
 
 #[macro_export]

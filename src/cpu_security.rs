@@ -1,6 +1,8 @@
 use core::arch::asm;
 use core::arch::x86_64::{__cpuid, __cpuid_count};
 use core::sync::atomic::{AtomicBool, Ordering};
+use spin::Mutex;
+use x86_64::instructions::interrupts;
 use x86_64::registers::control::{Cr4, Cr4Flags};
 
 /// CPUID-detected hardware security feature status.
@@ -75,6 +77,12 @@ pub fn init() -> SecurityFeatures {
     RDRAND_AVAILABLE.store(rdrand, Ordering::Release);
     SYSCALL_EXT_AVAILABLE.store(syscall_ext, Ordering::Release);
 
+    // Seed the ChaCha20 DRBG as early as possible (after RDRAND availability is known)
+    // so the audit-log HMAC key and ASLR never rely on raw RDTSC output.
+    interrupts::without_interrupts(|| {
+        DRBG.lock().seed();
+    });
+
     SecurityFeatures {
         smep: has_smep,
         smap: has_smap,
@@ -140,28 +148,33 @@ pub fn read_tsc() -> u64 {
     ((hi as u64) << 32) | (lo as u64)
 }
 
-/// Attempts hardware randomness via `RDRAND` if supported by CPUID.
+/// Number of retries for `RDRAND` before giving up on a hardware random word.
+const RDRAND_RETRIES: usize = 16;
+
+/// Attempts hardware randomness via `RDRAND` if supported by CPUID, retrying while the
+/// carry flag reports failure (up to `RDRAND_RETRIES` attempts).
 #[inline]
-fn try_rdrand() -> Option<u64> {
+fn rdrand_u64() -> Option<u64> {
     if !RDRAND_AVAILABLE.load(Ordering::Acquire) {
         return None;
     }
-    let val: u64;
-    let ok: u8;
-    unsafe {
-        asm!(
-            "rdrand {val}",
-            "setc {ok}",
-            val = out(reg) val,
-            ok = out(reg_byte) ok,
-            options(nostack, nomem)
-        );
+    for _ in 0..RDRAND_RETRIES {
+        let val: u64;
+        let ok: u8;
+        unsafe {
+            asm!(
+                "rdrand {val}",
+                "setc {ok}",
+                val = out(reg) val,
+                ok = out(reg_byte) ok,
+                options(nostack, nomem)
+            );
+        }
+        if ok != 0 {
+            return Some(val);
+        }
     }
-    if ok != 0 {
-        Some(val)
-    } else {
-        None
-    }
+    None
 }
 
 /// Mixes entropy using SplitMix64 finalizer (non-zero seed guaranteed).
@@ -172,11 +185,154 @@ fn splitmix64(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
-/// Generates a pseudo-random 64-bit value for simple ASLR using `RDRAND` mixed with `RDTSC`.
+#[inline]
+fn quarter_round(state: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
+    state[a] = state[a].wrapping_add(state[b]);
+    state[d] ^= state[a];
+    state[d] = state[d].rotate_left(16);
+    state[c] = state[c].wrapping_add(state[d]);
+    state[b] ^= state[c];
+    state[b] = state[b].rotate_left(12);
+    state[a] = state[a].wrapping_add(state[b]);
+    state[d] ^= state[a];
+    state[d] = state[d].rotate_left(8);
+    state[c] = state[c].wrapping_add(state[d]);
+    state[b] ^= state[c];
+    state[b] = state[b].rotate_left(7);
+}
+
+/// Full 20-round ChaCha20 block function (RFC 8439) over a 256-bit key, 64-bit counter,
+/// and 64-bit nonce.
+fn chacha20_block(key: &[u32; 8], counter: u64, nonce: u64, out: &mut [u8; 64]) {
+    let mut initial = [0u32; 16];
+    initial[0] = 0x6170_7865;
+    initial[1] = 0x3320_646E;
+    initial[2] = 0x7962_2D32;
+    initial[3] = 0x6B20_6574;
+    initial[4..12].copy_from_slice(key);
+    initial[12] = counter as u32;
+    initial[13] = (counter >> 32) as u32;
+    initial[14] = nonce as u32;
+    initial[15] = (nonce >> 32) as u32;
+
+    let mut working = initial;
+    for _ in 0..10 {
+        quarter_round(&mut working, 0, 4, 8, 12);
+        quarter_round(&mut working, 1, 5, 9, 13);
+        quarter_round(&mut working, 2, 6, 10, 14);
+        quarter_round(&mut working, 3, 7, 11, 15);
+        quarter_round(&mut working, 0, 5, 10, 15);
+        quarter_round(&mut working, 1, 6, 11, 12);
+        quarter_round(&mut working, 2, 7, 8, 13);
+        quarter_round(&mut working, 3, 4, 9, 14);
+    }
+    for i in 0..16 {
+        let word = working[i].wrapping_add(initial[i]);
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_le_bytes());
+    }
+}
+
+/// ChaCha20-based CSPRNG (DRBG) with automatic rekeying after every request.
+///
+/// Seeded from `RDRAND` (retried) mixed with `RDTSC` through SplitMix64. If the CPU lacks
+/// `RDRAND`, the seed still passes through ChaCha20, but the caller should treat entropy
+/// as best-effort (reported via `features().rdrand`).
+struct ChaChaDrbg {
+    key: [u32; 8],
+    nonce: u64,
+    counter: u64,
+    seeded: bool,
+}
+
+impl ChaChaDrbg {
+    const fn new() -> Self {
+        Self {
+            key: [0; 8],
+            nonce: 0,
+            counter: 0,
+            seeded: false,
+        }
+    }
+
+    fn seed(&mut self) {
+        let mut seed_words = [0u32; 8];
+        let mut tsc = read_tsc();
+        for (i, slot) in seed_words.iter_mut().enumerate() {
+            let hw = rdrand_u64().unwrap_or(0);
+            tsc = tsc.wrapping_add(read_tsc().rotate_left(((i as u32 * 7 + 3) % 63) as u32));
+            let mixed = splitmix64(
+                hw ^ tsc ^ (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15),
+            );
+            *slot = (mixed >> 32) as u32 ^ mixed as u32;
+        }
+        self.key = seed_words;
+        self.nonce = read_tsc().rotate_left(19) ^ 0xD1B5_4A32_D192_ED03;
+        self.counter = 0;
+        self.seeded = true;
+
+        // Warm-up block, then rekey from the generator output so the raw seed is not
+        // the key used for the first exposed output.
+        let warm = self.next_block();
+        self.absorb_rekey_block(&warm);
+    }
+
+    fn absorb_rekey_block(&mut self, block: &[u8; 64]) {
+        for (i, word) in self.key.iter_mut().enumerate() {
+            let b = u32::from_le_bytes([
+                block[i * 4],
+                block[i * 4 + 1],
+                block[i * 4 + 2],
+                block[i * 4 + 3],
+            ]);
+            *word ^= b;
+        }
+        self.counter = 0;
+    }
+
+    fn next_block(&mut self) -> [u8; 64] {
+        let mut block = [0u8; 64];
+        chacha20_block(&self.key, self.counter, self.nonce, &mut block);
+        self.counter = self.counter.wrapping_add(1);
+        block
+    }
+
+    fn fill_bytes(&mut self, out: &mut [u8]) {
+        let mut offset = 0usize;
+        while offset < out.len() {
+            let block = self.next_block();
+            let take = (out.len() - offset).min(block.len());
+            out[offset..offset + take].copy_from_slice(&block[..take]);
+            offset += take;
+        }
+        // Forward secrecy: rekey from a fresh block after every request.
+        let rekey = self.next_block();
+        self.absorb_rekey_block(&rekey);
+    }
+}
+
+static DRBG: Mutex<ChaChaDrbg> = Mutex::new(ChaChaDrbg::new());
+
+/// Fills `out` with cryptographically strong random bytes from the kernel ChaCha20 DRBG.
+pub fn fill_random(out: &mut [u8]) {
+    interrupts::without_interrupts(|| {
+        let mut drbg = DRBG.lock();
+        if !drbg.seeded {
+            drbg.seed();
+        }
+        drbg.fill_bytes(out);
+    });
+}
+
+/// Returns a cryptographically strong random 64-bit value from the kernel ChaCha20 DRBG.
+pub fn random_u64() -> u64 {
+    let mut bytes = [0u8; 8];
+    fill_random(&mut bytes);
+    u64::from_le_bytes(bytes)
+}
+
+/// Generates a pseudo-random 64-bit value for ASLR from the kernel CSPRNG.
 pub fn aslr_random_u64() -> u64 {
-    let hw = try_rdrand().unwrap_or(0xA5A5_5A5A_C3C3_3C3C);
-    let tsc = read_tsc();
-    splitmix64(hw ^ tsc ^ tsc.rotate_left(17))
+    random_u64()
 }
 
 /// Returns a page-aligned ASLR slide in `[0, max_pages) * 4096`.

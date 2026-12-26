@@ -6,8 +6,8 @@ use x86_64::instructions::interrupts;
 
 /// Virtual address range reserved for the kernel heap.
 pub const HEAP_START: usize = 0x4444_4444_0000;
-/// 1 MiB kernel heap (256 x 4 KiB pages).
-pub const HEAP_SIZE: usize = 1024 * 1024;
+/// 2 MiB kernel heap (512 x 4 KiB pages) to leave headroom for RamFS + IPC + process metadata.
+pub const HEAP_SIZE: usize = 2 * 1024 * 1024;
 
 static HEAP_TOTAL: AtomicUsize = AtomicUsize::new(0);
 static HEAP_USED: AtomicUsize = AtomicUsize::new(0);
@@ -17,6 +17,21 @@ struct FreeNode {
     size: usize,
     next: *mut FreeNode,
 }
+
+/// Per-allocation header stored immediately before the returned payload.
+///
+/// `size` records the *exact* number of bytes owned by the allocation (header + payload +
+/// any small tail that was absorbed because it could not hold a `FreeNode`). `deallocate`
+/// reads this value so absorbed tail bytes are returned to the free list instead of leaking.
+#[repr(C)]
+struct AllocHeader {
+    size: usize,
+    magic: usize,
+}
+
+const ALLOC_MAGIC: usize = 0x5255_5354_4F53_414C; // "RUSTOSAL"
+
+const _: () = assert!(core::mem::size_of::<AllocHeader>() == core::mem::size_of::<FreeNode>());
 
 /// Coalescing address-ordered free-list allocator for `no_std` kernel `alloc`.
 pub struct LinkedListAllocator {
@@ -63,7 +78,7 @@ impl LinkedListAllocator {
         let min_size = core::mem::size_of::<FreeNode>();
         let align = layout.align().max(min_align);
         let size = layout.size().max(min_size);
-        let aligned_size = (size + min_align - 1) & !(min_align - 1);
+        let aligned_size = size.checked_add(min_align - 1)? & !(min_align - 1);
         Some((aligned_size, align))
     }
 
@@ -75,6 +90,7 @@ impl LinkedListAllocator {
             return null_mut();
         };
         let node_size = core::mem::size_of::<FreeNode>();
+        let header_size = core::mem::size_of::<AllocHeader>();
 
         let mut prev: *mut FreeNode = null_mut();
         let mut curr = self.head;
@@ -85,38 +101,71 @@ impl LinkedListAllocator {
                 let block_size = (*curr).size;
                 let block_end = block_start.saturating_add(block_size);
 
-                // Compute aligned allocation start inside this block.
-                let mut alloc_start = (block_start + req_align - 1) & !(req_align - 1);
-                let mut front_padding = alloc_start.saturating_sub(block_start);
-                if front_padding > 0 && front_padding < node_size {
-                    // Front remainder too small to keep as a FreeNode; bump to next aligned slot.
-                    let min_start = block_start.saturating_add(node_size);
-                    alloc_start = (min_start + req_align - 1) & !(req_align - 1);
-                    front_padding = alloc_start.saturating_sub(block_start);
+                // Layout inside the block:
+                //   [front free node][header][payload ...][back free node]
+                // The header sits immediately before the aligned payload. The front remainder
+                // (block_start .. header_start) can stay as a free node only if it is at least
+                // `node_size`; otherwise the payload is bumped to the next aligned slot so the
+                // front remainder is either zero (absorbed) or large enough for a FreeNode.
+                let Some(header_min) = block_start.checked_add(header_size) else {
+                    prev = curr;
+                    curr = (*curr).next;
+                    continue;
+                };
+                let Some(align_bump) = header_min.checked_add(req_align - 1) else {
+                    prev = curr;
+                    curr = (*curr).next;
+                    continue;
+                };
+                let mut payload = align_bump & !(req_align - 1);
+                let mut front_rem = payload - header_size - block_start;
+                if front_rem > 0 && front_rem < node_size {
+                    let Some(min_payload) = block_start
+                        .checked_add(header_size)
+                        .and_then(|v| v.checked_add(node_size))
+                    else {
+                        prev = curr;
+                        curr = (*curr).next;
+                        continue;
+                    };
+                    let Some(bump) = min_payload.checked_add(req_align - 1) else {
+                        prev = curr;
+                        curr = (*curr).next;
+                        continue;
+                    };
+                    payload = bump & !(req_align - 1);
+                    front_rem = payload - header_size - block_start;
                 }
 
-                let Some(alloc_end) = alloc_start.checked_add(req_size) else {
+                let Some(payload_end) = payload.checked_add(req_size) else {
                     prev = curr;
                     curr = (*curr).next;
                     continue;
                 };
 
-                if alloc_end <= block_end {
-                    let back_padding = block_end - alloc_end;
+                if payload_end <= block_end {
+                    let back_padding = block_end - payload_end;
                     let next = (*curr).next;
+                    let header_start = payload - header_size;
 
-                    // Only split off back remainder if it can hold a FreeNode.
-                    let (final_alloc_size, back_node) = if back_padding >= node_size {
-                        let bnode = alloc_end as *mut FreeNode;
+                    // Split off the back remainder only if it can hold a FreeNode; otherwise the
+                    // tiny tail is absorbed into this allocation and recorded in its header so
+                    // `deallocate` can return it later.
+                    let (owned_size, back_node) = if back_padding >= node_size {
+                        let bnode = payload_end as *mut FreeNode;
                         (*bnode).size = back_padding;
                         (*bnode).next = next;
-                        (req_size, bnode)
+                        (header_size + req_size, bnode)
                     } else {
-                        (req_size + back_padding, next)
+                        (block_end - header_start, next)
                     };
 
-                    if front_padding >= node_size {
-                        (*curr).size = front_padding;
+                    let header_ptr = header_start as *mut AllocHeader;
+                    (*header_ptr).size = owned_size;
+                    (*header_ptr).magic = ALLOC_MAGIC;
+
+                    if front_rem >= node_size {
+                        (*curr).size = front_rem;
                         (*curr).next = back_node;
                     } else if prev.is_null() {
                         self.head = back_node;
@@ -124,8 +173,8 @@ impl LinkedListAllocator {
                         (*prev).next = back_node;
                     }
 
-                    HEAP_USED.fetch_add(final_alloc_size, Ordering::Relaxed);
-                    return alloc_start as *mut u8;
+                    HEAP_USED.fetch_add(owned_size, Ordering::Relaxed);
+                    return payload as *mut u8;
                 }
 
                 prev = curr;
@@ -136,17 +185,30 @@ impl LinkedListAllocator {
         null_mut()
     }
 
-    fn deallocate(&mut self, ptr: *mut u8, layout: Layout) {
+    fn deallocate(&mut self, ptr: *mut u8, _layout: Layout) {
         if ptr.is_null() || !self.initialized {
             return;
         }
-        let Some((mut freed_size, _)) = Self::alloc_align_and_size(layout) else {
-            return;
-        };
+        let header_size = core::mem::size_of::<AllocHeader>();
         let node_size = core::mem::size_of::<FreeNode>();
-        let freed_start = ptr as usize;
+        let payload = ptr as usize;
+        if payload < HEAP_START + header_size {
+            return;
+        }
+        let freed_start = payload - header_size;
 
         unsafe {
+            let header_ptr = freed_start as *mut AllocHeader;
+            if (*header_ptr).magic != ALLOC_MAGIC {
+                // Double free or foreign pointer: fail closed without corrupting the free list.
+                return;
+            }
+            let freed_size = (*header_ptr).size;
+            (*header_ptr).magic = 0;
+            if freed_size < node_size || freed_start.saturating_add(freed_size) > HEAP_START + HEAP_TOTAL.load(Ordering::Relaxed) {
+                return;
+            }
+
             // Find insertion position keeping the free list sorted by address.
             let mut prev: *mut FreeNode = null_mut();
             let mut curr = self.head;
@@ -155,8 +217,6 @@ impl LinkedListAllocator {
                 curr = (*curr).next;
             }
 
-            // Track actual freed bytes accurately for stats (note: small unsplit tail
-            // bytes <= node_size may be absorbed in allocate; clamp subtraction safely).
             let new_node = freed_start as *mut FreeNode;
             (*new_node).size = freed_size;
             (*new_node).next = curr;
@@ -180,10 +240,6 @@ impl LinkedListAllocator {
                 self.head = new_node;
             }
 
-            // Ensure stats never underflow even if caller layout differed from min_size.
-            if freed_size < node_size {
-                freed_size = node_size;
-            }
             let prev_used = HEAP_USED.load(Ordering::Relaxed);
             HEAP_USED.store(prev_used.saturating_sub(freed_size), Ordering::Relaxed);
         }
@@ -231,12 +287,15 @@ pub fn stats() -> (usize, usize, usize) {
     (used, total.saturating_sub(used), total)
 }
 
-/// Self-test verifying `Box`, `Vec`, `String`, alignment, and reuse after free.
+/// Self-test verifying `Box`, `Vec`, `String`, alignment, reuse after free, and exact
+/// accounting across many allocation sizes (including tail-absorbing splits).
 pub fn self_test() -> bool {
     extern crate alloc;
     use alloc::boxed::Box;
     use alloc::string::String;
     use alloc::vec::Vec;
+
+    let baseline = stats().0;
 
     let b = Box::new(0x1234_5678_9ABC_DEF0u64);
     if *b != 0x1234_5678_9ABC_DEF0 {
@@ -260,5 +319,28 @@ pub fn self_test() -> bool {
 
     // Ensure coalescing works by allocating a larger contiguous block afterwards.
     let big: Vec<u8> = alloc::vec![0xAA; 4096];
-    big.len() == 4096 && big[0] == 0xAA && big[4095] == 0xAA
+    let big_ok = big.len() == 4096 && big[0] == 0xAA && big[4095] == 0xAA;
+    drop(big);
+    if !big_ok {
+        return false;
+    }
+
+    // Stress mixed sizes and alignments, then verify the heap accounting returns exactly
+    // to the baseline (any absorbed tail byte would leak and make `used` drift upward).
+    let mut ok = true;
+    for size in 1..=192usize {
+        let mut block: Vec<u8> = Vec::with_capacity(size);
+        block.resize(size, (size & 0xFF) as u8);
+        if block.len() != size || block[0] != (size & 0xFF) as u8 {
+            ok = false;
+        }
+        drop(block);
+    }
+    #[repr(align(64))]
+    struct Aligned64([u8; 64]);
+    let aligned = Box::new(Aligned64([0x5A; 64]));
+    let aligned_ok =
+        (aligned.0.as_ptr() as usize) % 64 == 0 && aligned.0[0] == 0x5A && aligned.0[63] == 0x5A;
+    drop(aligned);
+    ok && aligned_ok && stats().0 == baseline
 }

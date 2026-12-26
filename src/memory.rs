@@ -9,7 +9,7 @@ use x86_64::instructions::interrupts;
 use x86_64::instructions::tlb;
 use x86_64::registers::control::{Cr0, Cr0Flags, Cr3, Cr3Flags};
 use x86_64::registers::model_specific::{Efer, EferFlags};
-use x86_64::structures::paging::mapper::TranslateResult;
+use x86_64::structures::paging::mapper::{MappedFrame, TranslateResult};
 use x86_64::structures::paging::{
     FrameAllocator, Mapper, OffsetPageTable, Page, PageTable, PageTableFlags, PhysFrame, Size4KiB,
     Translate,
@@ -17,6 +17,14 @@ use x86_64::structures::paging::{
 use x86_64::{PhysAddr, VirtAddr};
 
 pub const PAGE_SIZE: u64 = 4096;
+
+/// `mmap` protection bits (Linux-compatible subset).
+pub const PROT_READ: u64 = 0x1;
+pub const PROT_WRITE: u64 = 0x2;
+pub const PROT_EXEC: u64 = 0x4;
+pub const PROT_VALID_MASK: u64 = PROT_READ | PROT_WRITE | PROT_EXEC;
+/// Maximum size of a single `mmap` request (256 KiB).
+pub const MAX_MMAP_LEN: usize = 256 * 1024;
 
 /// Kernel memory protection test pages.
 pub const READ_ONLY_TEST_PAGE: u64 = 0x4444_0000_0000;
@@ -81,6 +89,15 @@ pub struct FrameStats {
     pub reusable_free_list: usize,
 }
 
+/// A virtual memory area reserved by `SYS_MMAP` inside a process address space.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MmapRegion {
+    pub start: u64,
+    /// Length in bytes (always a non-zero multiple of `PAGE_SIZE`).
+    pub len: u64,
+    pub prot: u64,
+}
+
 /// Owned per-process isolated address space (`CR3` PML4 + private `PDPT[1]` + tracked frames).
 #[derive(Debug)]
 pub struct UserAddressSpace {
@@ -90,13 +107,264 @@ pub struct UserAddressSpace {
     owned_frames: Vec<PhysFrame<Size4KiB>>,
     /// Mapped user page virtual addresses (kept for unmap/MUNMAP tracking).
     mapped_user_pages: Vec<(VirtAddr, PhysFrame<Size4KiB>)>,
+    /// Registry of active `mmap` regions so `munmap` can only release pages it owns.
+    mmap_regions: Vec<MmapRegion>,
     pub heap_break: u64,
     pub mmap_cursor: u64,
+}
+
+#[inline]
+fn align_up_page(addr: u64) -> Option<u64> {
+    addr.checked_add(PAGE_SIZE - 1)
+        .map(|v| v & !(PAGE_SIZE - 1))
+}
+
+fn page_flags_for_prot(prot: u64) -> PageTableFlags {
+    let mut flags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
+    if (prot & PROT_WRITE) != 0 {
+        flags |= PageTableFlags::WRITABLE;
+    }
+    if (prot & PROT_EXEC) == 0 {
+        flags |= PageTableFlags::NO_EXECUTE;
+    }
+    flags
 }
 
 impl UserAddressSpace {
     pub fn owned_frame_count(&self) -> usize {
         self.owned_frames.len()
+    }
+
+    /// Number of active `mmap` regions tracked for this address space.
+    pub fn mmap_region_count(&self) -> usize {
+        self.mmap_regions.len()
+    }
+
+    /// Translates a virtual address using this address space's page tables (even when not active).
+    pub fn translate_in_space(&self, virt: VirtAddr) -> Option<PhysAddr> {
+        let phys_offset = phys_mem_offset();
+        if phys_offset.as_u64() == 0 {
+            return None;
+        }
+        interrupts::without_interrupts(|| {
+            let user_pml4 = unsafe {
+                &mut *((phys_offset + self.pml4_phys.as_u64()).as_mut_ptr::<PageTable>())
+            };
+            let mapper = unsafe { OffsetPageTable::new(user_pml4, phys_offset) };
+            mapper.translate_addr(virt)
+        })
+    }
+
+    /// True when no mapped user page or `mmap` region intersects `[start, start + len)`.
+    fn range_is_free(&self, start: u64, len: u64) -> bool {
+        let Some(end) = start.checked_add(len) else {
+            return false;
+        };
+        if self
+            .mmap_regions
+            .iter()
+            .any(|r| start < r.start.saturating_add(r.len) && r.start < end)
+        {
+            return false;
+        }
+        !self.mapped_user_pages.iter().any(|(v, _)| {
+            let va = v.as_u64();
+            va >= start && va < end
+        })
+    }
+
+    fn scan_free_range(&self, from: u64, map_bytes: u64) -> Option<u64> {
+        let mut candidate = align_up_page(from)?;
+        loop {
+            let end = candidate.checked_add(map_bytes)?;
+            if end > USER_MMAP_LIMIT {
+                return None;
+            }
+            if self.range_is_free(candidate, map_bytes) {
+                return Some(candidate);
+            }
+            let mut next = candidate.checked_add(PAGE_SIZE)?;
+            for r in &self.mmap_regions {
+                let r_end = r.start.saturating_add(r.len);
+                if candidate < r_end && r.start < end {
+                    next = next.min(r_end.saturating_add(PAGE_SIZE));
+                }
+            }
+            for (v, _) in &self.mapped_user_pages {
+                let va = v.as_u64();
+                if va >= candidate && va < end {
+                    next = next.min(va.saturating_add(PAGE_SIZE));
+                }
+            }
+            candidate = align_up_page(next)?;
+        }
+    }
+
+    /// Reserves and maps a private anonymous mapping inside the mmap arena.
+    ///
+    /// - `addr_hint == 0` picks a free range automatically (with a guard page gap).
+    /// - A non-zero hint must be page-aligned, inside `[USER_MMAP_BASE, USER_MMAP_LIMIT)`,
+    ///   overflow-free, and completely unmapped; otherwise the call fails instead of
+    ///   aliasing an existing mapping.
+    /// - `PROT_WRITE | PROT_EXEC` is always rejected (`W^X`).
+    pub fn mmap(&mut self, addr_hint: u64, len: usize, prot: u64) -> Result<u64, &'static str> {
+        if len == 0 || len > MAX_MMAP_LEN {
+            return Err("invalid mmap length");
+        }
+        if (prot & !PROT_VALID_MASK) != 0 {
+            return Err("invalid mmap protection flags");
+        }
+        if (prot & PROT_WRITE) != 0 && (prot & PROT_EXEC) != 0 {
+            return Err("W^X violation: mmap forbids PROT_WRITE | PROT_EXEC");
+        }
+        let pages = (len as u64)
+            .checked_add(PAGE_SIZE - 1)
+            .ok_or("mmap length overflow")?
+            / PAGE_SIZE;
+        let map_bytes = pages.checked_mul(PAGE_SIZE).ok_or("mmap length overflow")?;
+        if map_bytes == 0 || map_bytes > USER_MMAP_LIMIT - USER_MMAP_BASE {
+            return Err("invalid mmap length");
+        }
+
+        let start = if addr_hint != 0 {
+            if (addr_hint & (PAGE_SIZE - 1)) != 0 {
+                return Err("mmap hint must be page-aligned");
+            }
+            if addr_hint < USER_MMAP_BASE {
+                return Err("mmap hint outside mmap arena");
+            }
+            let end = addr_hint
+                .checked_add(map_bytes)
+                .ok_or("mmap hint address overflow")?;
+            if end > USER_MMAP_LIMIT {
+                return Err("mmap hint outside mmap arena");
+            }
+            if !self.range_is_free(addr_hint, map_bytes) {
+                return Err("mmap hint range already mapped");
+            }
+            addr_hint
+        } else {
+            let found = self
+                .scan_free_range(self.mmap_cursor.max(USER_MMAP_BASE), map_bytes)
+                .or_else(|| self.scan_free_range(USER_MMAP_BASE, map_bytes))
+                .ok_or("user mmap arena exhausted")?;
+            self.mmap_cursor = found
+                .saturating_add(map_bytes)
+                .saturating_add(PAGE_SIZE); // 1 guard page between mappings
+            found
+        };
+
+        let flags = page_flags_for_prot(prot);
+        let mut mapped = 0u64;
+        while mapped < pages {
+            let va = start + mapped * PAGE_SIZE;
+            if let Err(e) = map_user_page_in_space(self, va, flags, None, 0) {
+                if mapped > 0 {
+                    // Roll back partially mapped pages so a failed request leaks nothing.
+                    let _ = unmap_user_range_in_space(self, start, (mapped * PAGE_SIZE) as usize);
+                }
+                return Err(e);
+            }
+            mapped += 1;
+        }
+        self.mmap_regions.push(MmapRegion {
+            start,
+            len: map_bytes,
+            prot,
+        });
+        Ok(start)
+    }
+
+    /// Releases pages previously reserved by [`Self::mmap`].
+    ///
+    /// Every page in `[addr, addr + len)` must belong to an active `mmap` region; ranges that
+    /// touch ELF images, heap, stacks, or other non-mmap pages are rejected untouched.
+    pub fn munmap(&mut self, addr: u64, len: usize) -> Result<usize, &'static str> {
+        if len == 0 || (addr & (PAGE_SIZE - 1)) != 0 {
+            return Err("invalid munmap range (page-aligned addr and non-zero len required)");
+        }
+        let end = addr.checked_add(len as u64).ok_or("munmap range overflow")?;
+        if addr < USER_MMAP_BASE || end > USER_MMAP_LIMIT {
+            return Err("munmap range outside mmap arena");
+        }
+
+        // Validate ownership before unmapping anything.
+        let mut page = addr;
+        while page < end {
+            let owned = self
+                .mmap_regions
+                .iter()
+                .any(|r| page >= r.start && page < r.start.saturating_add(r.len));
+            if !owned {
+                return Err("munmap range contains pages not owned by mmap");
+            }
+            page += PAGE_SIZE;
+        }
+
+        let freed = unmap_user_range_in_space(self, addr, len)?;
+
+        // Trim or split the tracked regions to match the unmapped sub-range.
+        let mut remaining = Vec::with_capacity(self.mmap_regions.len() + 1);
+        for region in self.mmap_regions.drain(..) {
+            let region_end = region.start.saturating_add(region.len);
+            if region_end <= addr || region.start >= end {
+                remaining.push(region);
+                continue;
+            }
+            if region.start < addr {
+                remaining.push(MmapRegion {
+                    start: region.start,
+                    len: addr - region.start,
+                    prot: region.prot,
+                });
+            }
+            if region_end > end {
+                remaining.push(MmapRegion {
+                    start: end,
+                    len: region_end - end,
+                    prot: region.prot,
+                });
+            }
+        }
+        self.mmap_regions = remaining;
+        Ok(freed)
+    }
+
+    /// Adjusts the program break (heap) with `W^X` (`RW+NX`) pages and rollback on failure.
+    pub fn brk(&mut self, requested_end: u64) -> Result<u64, &'static str> {
+        if requested_end == 0 {
+            return Ok(self.heap_break);
+        }
+        if requested_end < USER_HEAP_BASE || requested_end > USER_HEAP_LIMIT {
+            return Err("brk outside user heap bounds");
+        }
+        let target_aligned = align_up_page(requested_end).ok_or("brk overflow")?;
+        let current_aligned = align_up_page(self.heap_break).ok_or("brk overflow")?;
+
+        if target_aligned > current_aligned {
+            let flags = PageTableFlags::PRESENT
+                | PageTableFlags::WRITABLE
+                | PageTableFlags::USER_ACCESSIBLE
+                | PageTableFlags::NO_EXECUTE;
+            let mut addr = current_aligned;
+            let mut mapped = 0u64;
+            while addr < target_aligned {
+                if let Err(e) = map_user_page_in_space(self, addr, flags, None, 0) {
+                    if mapped > 0 {
+                        let _ =
+                            unmap_user_range_in_space(self, current_aligned, (mapped * PAGE_SIZE) as usize);
+                    }
+                    return Err(e);
+                }
+                mapped += 1;
+                addr += PAGE_SIZE;
+            }
+        } else if target_aligned < current_aligned {
+            let len = (current_aligned - target_aligned) as usize;
+            let _ = unmap_user_range_in_space(self, target_aligned, len);
+        }
+        self.heap_break = requested_end;
+        Ok(self.heap_break)
     }
 }
 
@@ -349,7 +617,8 @@ pub fn setup_memory_policies() -> Result<MemoryPolicyReport, &'static str> {
 
 /// Maps a guard-paged kernel stack for scheduler slot `slot`.
 /// The lowest 4 KiB page at `slot_base` stays unmapped as a real hardware Guard Page.
-/// Returns the 16-byte-aligned stack top address.
+/// Returns the 16-byte-aligned stack top address. On failure any pages mapped by this
+/// call are rolled back so no frames leak.
 pub fn map_kernel_stack(slot: usize) -> Result<u64, &'static str> {
     let phys_offset = phys_mem_offset();
     let slot_base = KERNEL_STACK_ARENA_BASE + (slot as u64) * KERNEL_STACK_SLOT_STRIDE;
@@ -367,18 +636,69 @@ pub fn map_kernel_stack(slot: usize) -> Result<u64, &'static str> {
         let flags =
             PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE;
 
+        let mut mapped_now = 0usize;
         for i in 0..KERNEL_STACK_MAPPED_PAGES {
             let page_addr = mapped_start + (i as u64) * PAGE_SIZE;
             let page = Page::containing_address(VirtAddr::new(page_addr));
             if matches!(mapper.translate(VirtAddr::new(page_addr)), TranslateResult::NotMapped) {
-                let frame = frame_allocator
-                    .allocate_frame()
-                    .ok_or("out of frames for kernel stack")?;
+                let Some(frame) = frame_allocator.allocate_frame() else {
+                    // Roll back pages mapped by this call.
+                    for j in 0..mapped_now {
+                        let addr = mapped_start + (j as u64) * PAGE_SIZE;
+                        let p = Page::<Size4KiB>::containing_address(VirtAddr::new(addr));
+                        if let Ok((f, flush)) = mapper.unmap(p) {
+                            flush.flush();
+                            frame_allocator.deallocate_frame(f);
+                        }
+                    }
+                    return Err("out of frames for kernel stack");
+                };
                 unsafe { zero_frame(frame, phys_offset) };
-                map_protected_page(page, frame, flags, mapper, frame_allocator)?;
+                if map_protected_page(page, frame, flags, mapper, frame_allocator).is_err() {
+                    frame_allocator.deallocate_frame(frame);
+                    for j in 0..mapped_now {
+                        let addr = mapped_start + (j as u64) * PAGE_SIZE;
+                        let p = Page::<Size4KiB>::containing_address(VirtAddr::new(addr));
+                        if let Ok((f, flush)) = mapper.unmap(p) {
+                            flush.flush();
+                            frame_allocator.deallocate_frame(f);
+                        }
+                    }
+                    return Err("failed to map kernel stack page");
+                }
+                mapped_now += 1;
             }
         }
         Ok(stack_top & !0xFu64)
+    })
+}
+
+/// Unmaps the mapped pages of the kernel stack for scheduler slot `slot`, returning their
+/// physical frames to the global allocator. Used on failed process creation and when a
+/// terminated process is reaped so kernel-stack frames never leak.
+pub fn unmap_kernel_stack(slot: usize) -> Result<usize, &'static str> {
+    let slot_base = KERNEL_STACK_ARENA_BASE + (slot as u64) * KERNEL_STACK_SLOT_STRIDE;
+    let mapped_start = slot_base + KERNEL_STACK_GUARD_SIZE;
+
+    interrupts::without_interrupts(|| {
+        let mut mapper_guard = PAGE_MANAGER.lock();
+        let mapper = mapper_guard.as_mut().ok_or("page manager not initialized")?;
+        let mut alloc_guard = FRAME_ALLOCATOR.lock();
+        let frame_allocator = alloc_guard
+            .as_mut()
+            .ok_or("frame allocator not initialized")?;
+
+        let mut freed = 0usize;
+        for i in 0..KERNEL_STACK_MAPPED_PAGES {
+            let addr = mapped_start + (i as u64) * PAGE_SIZE;
+            let page = Page::<Size4KiB>::containing_address(VirtAddr::new(addr));
+            if let Ok((frame, flush)) = mapper.unmap(page) {
+                flush.flush();
+                frame_allocator.deallocate_frame(frame);
+                freed += 1;
+            }
+        }
+        Ok(freed)
     })
 }
 
@@ -453,6 +773,7 @@ pub fn create_user_address_space() -> Result<UserAddressSpace, &'static str> {
             pdpt_phys: pdpt_frame.start_address(),
             owned_frames,
             mapped_user_pages: Vec::new(),
+            mmap_regions: Vec::new(),
             heap_break: USER_HEAP_BASE,
             mmap_cursor: USER_MMAP_BASE,
         })
@@ -488,6 +809,10 @@ pub fn enforce_wx(flags: PageTableFlags) -> Result<(), &'static str> {
 
 /// Allocates a zeroed frame, copies optional initial data, and maps it into `space`
 /// with strict `W^X` enforcement.
+///
+/// Strict: if `virt_addr`'s page is already mapped in `space`, the call fails instead of
+/// aliasing/overwriting the existing mapping. (ELF segment page-sharing uses
+/// [`map_elf_page_in_space`], which merges permissions explicitly.)
 pub fn map_user_page_in_space(
     space: &mut UserAddressSpace,
     virt_addr: u64,
@@ -500,12 +825,31 @@ pub fn map_user_page_in_space(
     }
     let page_flags = flags | PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
     enforce_wx(page_flags)?;
+    if let Some(bytes) = init_data {
+        if init_offset
+            .checked_add(bytes.len())
+            .map_or(true, |end| end > PAGE_SIZE as usize)
+        {
+            return Err("init_data exceeds page boundary");
+        }
+    }
 
     let phys_offset = phys_mem_offset();
     let page_virt = VirtAddr::new(virt_addr & !0xFFF);
     let page = Page::<Size4KiB>::containing_address(page_virt);
 
     interrupts::without_interrupts(|| {
+        // Refuse to silently alias an existing mapping before allocating any frame.
+        {
+            let user_pml4 = unsafe {
+                &mut *((phys_offset + space.pml4_phys.as_u64()).as_mut_ptr::<PageTable>())
+            };
+            let mapper = unsafe { OffsetPageTable::new(user_pml4, phys_offset) };
+            if mapper.translate_addr(page_virt).is_some() {
+                return Err("user page already mapped");
+            }
+        }
+
         let mut alloc_guard = FRAME_ALLOCATOR.lock();
         let frame_allocator = alloc_guard
             .as_mut()
@@ -517,10 +861,6 @@ pub fn map_user_page_in_space(
         unsafe { zero_frame(data_frame, phys_offset) };
 
         if let Some(bytes) = init_data {
-            if init_offset + bytes.len() > PAGE_SIZE as usize {
-                frame_allocator.deallocate_frame(data_frame);
-                return Err("init_data exceeds page boundary");
-            }
             let dst = (phys_offset + data_frame.start_address().as_u64()).as_mut_ptr::<u8>();
             unsafe {
                 core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst.add(init_offset), bytes.len());
@@ -531,18 +871,6 @@ pub fn map_user_page_in_space(
             &mut *((phys_offset + space.pml4_phys.as_u64()).as_mut_ptr::<PageTable>())
         };
         let mut mapper = unsafe { OffsetPageTable::new(user_pml4, phys_offset) };
-
-        // If already mapped (e.g. two ELF segments sharing a page boundary), merge data into existing frame.
-        if let Some(existing_phys) = mapper.translate_addr(page_virt) {
-            if let Some(bytes) = init_data {
-                let dst = (phys_offset + existing_phys.as_u64()).as_mut_ptr::<u8>();
-                unsafe {
-                    core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst.add(init_offset), bytes.len());
-                }
-            }
-            frame_allocator.deallocate_frame(data_frame);
-            return Ok(PhysFrame::containing_address(existing_phys));
-        }
 
         let mut tracker = TrackingAllocator {
             inner: frame_allocator,
@@ -568,6 +896,96 @@ pub fn map_user_page_in_space(
             }
         }
     })
+}
+
+/// Maps (or merges into) an ELF `PT_LOAD` page inside `space`.
+///
+/// Two segments may legitimately share one page when their virtual ranges overlap at a page
+/// boundary. In that case the page's effective permissions become the **union** of both
+/// segments, and the merge is rejected if the union would be writable *and* executable
+/// (`W^X`). Initial file bytes from the later segment are copied into the shared frame.
+pub fn map_elf_page_in_space(
+    space: &mut UserAddressSpace,
+    virt_addr: u64,
+    flags: PageTableFlags,
+    init_data: Option<&[u8]>,
+    init_offset: usize,
+) -> Result<PhysFrame<Size4KiB>, &'static str> {
+    if virt_addr < USER_SPACE_START || virt_addr >= USER_SPACE_END {
+        return Err("user page virtual address outside private user space");
+    }
+    let page_flags = flags | PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
+    enforce_wx(page_flags)?;
+    if let Some(bytes) = init_data {
+        if init_offset
+            .checked_add(bytes.len())
+            .map_or(true, |end| end > PAGE_SIZE as usize)
+        {
+            return Err("init_data exceeds page boundary");
+        }
+    }
+
+    let phys_offset = phys_mem_offset();
+    let page_virt = VirtAddr::new(virt_addr & !0xFFF);
+    let page = Page::<Size4KiB>::containing_address(page_virt);
+
+    // Fast path: page already mapped by an earlier segment → merge permissions and data.
+    let existing: Option<PhysFrame<Size4KiB>> = interrupts::without_interrupts(|| {
+        let user_pml4 = unsafe {
+            &mut *((phys_offset + space.pml4_phys.as_u64()).as_mut_ptr::<PageTable>())
+        };
+        let mut mapper = unsafe { OffsetPageTable::new(user_pml4, phys_offset) };
+        match mapper.translate(page_virt) {
+            TranslateResult::Mapped {
+                frame: MappedFrame::Size4KiB(frame),
+                flags: existing_flags,
+                ..
+            } => {
+                // Permission union: writable if either segment writes; executable if either
+                // segment executes (NO_EXECUTE is a negative flag, so it must be AND-merged).
+                let merged_writable = existing_flags.contains(PageTableFlags::WRITABLE)
+                    || page_flags.contains(PageTableFlags::WRITABLE);
+                let merged_exec = !existing_flags.contains(PageTableFlags::NO_EXECUTE)
+                    || !page_flags.contains(PageTableFlags::NO_EXECUTE);
+                if merged_writable && merged_exec {
+                    return Err(
+                        "ELF W^X violation: overlapping segments share a page with W+X permissions",
+                    );
+                }
+                let mut merged = existing_flags | page_flags | PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
+                merged.set(PageTableFlags::WRITABLE, merged_writable);
+                merged.set(PageTableFlags::NO_EXECUTE, !merged_exec);
+                if merged != existing_flags {
+                    let flush = unsafe { mapper.update_flags(page, merged) }
+                        .map_err(|_| "failed to merge ELF page permissions")?;
+                    if current_cr3_phys() == space.pml4_phys {
+                        flush.flush();
+                    } else {
+                        flush.ignore();
+                    }
+                }
+                if let Some(bytes) = init_data {
+                    let dst = (phys_offset + frame.start_address().as_u64()).as_mut_ptr::<u8>();
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            bytes.as_ptr(),
+                            dst.add(init_offset),
+                            bytes.len(),
+                        );
+                    }
+                }
+                Ok(Some(frame))
+            }
+            TranslateResult::Mapped { .. } => Err("unexpected huge page in user address space"),
+            TranslateResult::InvalidFrameAddress(_) => Err("invalid frame address in user page table"),
+            TranslateResult::NotMapped => Ok(None),
+        }
+    })?;
+
+    if let Some(frame) = existing {
+        return Ok(frame);
+    }
+    map_user_page_in_space(space, virt_addr, flags, init_data, init_offset)
 }
 
 /// Unmaps a user virtual page range in `space` and returns its data frames to the free list.
@@ -990,4 +1408,112 @@ pub fn map_protected_page(
             .flush();
     }
     Ok(())
+}
+
+/// Self-test for VMA-based `mmap`/`munmap`: overlap rejection, hint overflow/alignment,
+/// ownership checks (cannot unmap non-mmap pages), partial unmap/split, remap after free,
+/// interleaved allocations in two address spaces (isolation), `brk` grow/shrink, W^X,
+/// and full frame reclamation on destroy.
+pub fn self_test_user_memory() -> bool {
+    let baseline = frame_stats().allocated_live;
+
+    let (mut a, mut b) = match (create_user_address_space(), create_user_address_space()) {
+        (Ok(a), Ok(b)) => (a, b),
+        _ => return false,
+    };
+    let rw = PROT_READ | PROT_WRITE;
+    let page = PAGE_SIZE as usize;
+
+    // 1. Auto-addressed RW mapping inside the mmap arena.
+    let Ok(a1) = a.mmap(0, page, rw) else {
+        return false;
+    };
+    let a1_ok = (a1 & (PAGE_SIZE - 1)) == 0
+        && a1 >= USER_MMAP_BASE
+        && a1 + PAGE_SIZE <= USER_MMAP_LIMIT
+        && a.translate_in_space(VirtAddr::new(a1)).is_some();
+
+    // 2. Re-mapping an already-mapped hint must fail (no silent aliasing).
+    let overlap_rejected = a.mmap(a1, page, rw).is_err();
+
+    // 3. Second auto mapping must land at a different address.
+    let Ok(a2) = a.mmap(0, page, rw) else {
+        return false;
+    };
+    let distinct = a2 != a1 && a.translate_in_space(VirtAddr::new(a2)).is_some();
+
+    // 4. Overflowing, unaligned, and out-of-arena hints must be rejected.
+    let bad_hints_rejected = a.mmap(u64::MAX - 100, page, PROT_READ).is_err()
+        && a.mmap(a1 + 0x800, page, PROT_READ).is_err()
+        && a.mmap(USER_SPACE_START, page, PROT_READ).is_err();
+
+    // 5. A page mapped directly (not through mmap) is not owned by mmap: munmap must reject it.
+    let raw_page = USER_MMAP_BASE + 0x20_0000;
+    let raw_flags = PageTableFlags::PRESENT
+        | PageTableFlags::USER_ACCESSIBLE
+        | PageTableFlags::WRITABLE
+        | PageTableFlags::NO_EXECUTE;
+    let raw_ok = map_user_page_in_space(&mut a, raw_page, raw_flags, None, 0).is_ok()
+        && a.munmap(raw_page, page).is_err()
+        && a.translate_in_space(VirtAddr::new(raw_page)).is_some();
+    let _ = unmap_user_range_in_space(&mut a, raw_page, page);
+
+    // 6. munmap outside the mmap arena (heap/stack) must be rejected.
+    let outside_rejected = a.munmap(USER_HEAP_BASE, page).is_err()
+        && a.munmap(USER_PROC_STACK_TOP_BASE - PAGE_SIZE, page).is_err();
+
+    // 7. Partial munmap splits the region and releases exactly the requested page.
+    let Ok(two) = a.mmap(0, 2 * page, rw) else {
+        return false;
+    };
+    let partial_ok = a.munmap(two + PAGE_SIZE, page) == Ok(1)
+        && a.translate_in_space(VirtAddr::new(two)).is_some()
+        && a.translate_in_space(VirtAddr::new(two + PAGE_SIZE)).is_none();
+
+    // 8. Unmapping a full region frees the hint for reuse.
+    let remap_ok = a.munmap(a1, page) == Ok(1) && a.mmap(a1, page, rw) == Ok(a1);
+
+    // 9. Isolation + interleaved allocation: B maps the same VA as A but gets its own frame.
+    let Ok(b1) = b.mmap(a2, page, rw) else {
+        return false;
+    };
+    let isolation_ok = b1 == a2
+        && a.translate_in_space(VirtAddr::new(a2)).is_some()
+        && b.translate_in_space(VirtAddr::new(a2)).is_some()
+        && a.translate_in_space(VirtAddr::new(a2)) != b.translate_in_space(VirtAddr::new(a2))
+        && a.mmap(0, page, rw).is_ok()
+        && b.munmap(b1, page) == Ok(1)
+        && a.translate_in_space(VirtAddr::new(a2)).is_some();
+
+    // 10. brk grows and shrinks heap pages with exact accounting.
+    let brk_ok = a.brk(USER_HEAP_BASE + 2 * PAGE_SIZE) == Ok(USER_HEAP_BASE + 2 * PAGE_SIZE)
+        && a.translate_in_space(VirtAddr::new(USER_HEAP_BASE)).is_some()
+        && a.translate_in_space(VirtAddr::new(USER_HEAP_BASE + PAGE_SIZE)).is_some()
+        && a.brk(USER_HEAP_BASE) == Ok(USER_HEAP_BASE)
+        && a.translate_in_space(VirtAddr::new(USER_HEAP_BASE)).is_none();
+
+    // 11. W^X and unknown protection bits are rejected.
+    let prot_rejected = a.mmap(0, page, PROT_WRITE | PROT_EXEC).is_err()
+        && a.mmap(0, page, 0x80).is_err();
+
+    let regions_ok = a.mmap_region_count() == 4;
+
+    unsafe {
+        let _ = destroy_user_address_space(a);
+        let _ = destroy_user_address_space(b);
+    }
+    let reclaimed = frame_stats().allocated_live == baseline;
+
+    a1_ok && overlap_rejected
+        && distinct
+        && bad_hints_rejected
+        && raw_ok
+        && outside_rejected
+        && partial_ok
+        && remap_ok
+        && isolation_ok
+        && brk_ok
+        && prot_rejected
+        && regions_ok
+        && reclaimed
 }

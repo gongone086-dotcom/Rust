@@ -5,12 +5,70 @@ use crate::{
 use x86_64::instructions::port::Port;
 
 const MAX_LINE: usize = 128;
+const PROMPT: &str = "rustos> ";
 
 fn print_both_prompt() {
     vga_buffer::set_color(vga_buffer::Color::LightCyan, vga_buffer::Color::Black);
-    print!("rustos> ");
+    print!("{}", PROMPT);
     vga_buffer::set_color(vga_buffer::Color::White, vga_buffer::Color::Black);
-    serial_print!("rustos> ");
+    serial_print!("{}", PROMPT);
+}
+
+#[inline]
+fn is_utf8_continuation(b: u8) -> bool {
+    (b & 0xC0) == 0x80
+}
+
+fn prev_char_boundary(buf: &[u8], pos: usize) -> usize {
+    if pos == 0 {
+        return 0;
+    }
+    let mut p = pos - 1;
+    while p > 0 && is_utf8_continuation(buf[p]) {
+        p -= 1;
+    }
+    p
+}
+
+fn next_char_boundary(buf: &[u8], pos: usize) -> usize {
+    if pos >= buf.len() {
+        return buf.len();
+    }
+    let mut p = pos + 1;
+    while p < buf.len() && is_utf8_continuation(buf[p]) {
+        p += 1;
+    }
+    p
+}
+
+/// Redraws the current input line on both VGA and serial, keeping the cursor at `cursor`
+/// (a UTF-8 aware byte offset into `line`).
+fn redraw_input_line(line: &[u8], cursor: usize) {
+    vga_buffer::redraw_input(PROMPT, line, cursor);
+
+    serial_print!("\r\x1b[K{}", PROMPT);
+    match core::str::from_utf8(line) {
+        Ok(s) => serial_print!("{}", s),
+        Err(_) => {
+            // Partial/invalid UTF-8 mid-character: echo the printable ASCII prefix only.
+            for &b in line {
+                if (0x20..=0x7E).contains(&b) {
+                    serial_print!("{}", b as char);
+                }
+            }
+        }
+    }
+    let after = core::str::from_utf8(&line[cursor..])
+        .map(|s| s.chars().count())
+        .unwrap_or_else(|_| {
+            line[cursor..]
+                .iter()
+                .filter(|b| !is_utf8_continuation(**b))
+                .count()
+        });
+    if after > 0 {
+        serial_print!("\x1b[{}D", after);
+    }
 }
 
 fn out_line(s: &str) {
@@ -46,6 +104,7 @@ fn cmd_help() {
     out_line("  cat <file>        - Print file contents from RamFS");
     out_line("  write <f> <text>  - Write text file into RamFS");
     out_line("  rm <file>         - Remove writable file from RamFS");
+    out_line("  layout [us|ar]    - Show or switch keyboard layout (Right Alt toggles too)");
     out_line("  aslr              - Show CPU security flags & ASLR sample");
     out_line("  ipc               - Show IPC channel stats & run ping test");
     out_line("  clear             - Clear VGA screen");
@@ -138,6 +197,21 @@ fn cmd_ls() {
         println!("  {} {:>6}B  {}", mode, size, name);
         serial_println!("  {} {:>6}B  {}", mode, size, name);
     }
+    let (count, bytes) = ramfs::usage();
+    println!(
+        "RamFS usage: {}/{} files, {}/{} bytes",
+        count,
+        ramfs::MAX_FILES,
+        bytes,
+        ramfs::MAX_TOTAL_BYTES
+    );
+    serial_println!(
+        "RamFS usage: {}/{} files, {}/{} bytes",
+        count,
+        ramfs::MAX_FILES,
+        bytes,
+        ramfs::MAX_TOTAL_BYTES
+    );
     println!("  r-  (initrd ELF64): {:?}", initrd::PROGRAM_NAMES);
     serial_println!("  r-  (initrd ELF64): {:?}", initrd::PROGRAM_NAMES);
 }
@@ -147,22 +221,23 @@ fn cmd_cat(name: &str) {
         out_line("Usage: cat <file>");
         return;
     }
-    match ramfs::read(name) {
-        Some(data) => match core::str::from_utf8(&data) {
-            Ok(s) => {
-                print!("{}", s);
-                serial_print!("{}", s);
-                if !s.ends_with('\n') {
-                    println!();
-                    serial_println!();
-                }
+    // Zero-copy read: print straight from the RamFS-owned buffer while it is locked.
+    let found = ramfs::with_file(name, |data| match core::str::from_utf8(data) {
+        Ok(s) => {
+            print!("{}", s);
+            serial_print!("{}", s);
+            if !s.ends_with('\n') {
+                println!();
+                serial_println!();
             }
-            Err(_) => {
-                println!("<binary {} bytes>", data.len());
-                serial_println!("<binary {} bytes>", data.len());
-            }
-        },
-        None => out_line("File not found."),
+        }
+        Err(_) => {
+            println!("<binary {} bytes>", data.len());
+            serial_println!("<binary {} bytes>", data.len());
+        }
+    });
+    if found.is_none() {
+        out_line("File not found.");
     }
 }
 
@@ -273,6 +348,30 @@ fn cmd_ipc() {
     serial_println!("IPC: active_channels={} queued_msgs={} self_test={}", active, queued, test_ok);
 }
 
+fn cmd_layout(arg: &str) {
+    match arg {
+        "" => {}
+        "us" | "en" => keyboard::set_layout(keyboard::Layout::Us),
+        "ar" | "arabic" => keyboard::set_layout(keyboard::Layout::Arabic),
+        _ => {
+            out_line("Usage: layout [us|ar]");
+            return;
+        }
+    }
+    let name = keyboard::layout().name();
+    let (buffered, dropped) = keyboard::stats();
+    println!(
+        "Keyboard layout={} buffered={}B dropped={}B",
+        name, buffered, dropped
+    );
+    serial_println!(
+        "Keyboard layout={} buffered={}B dropped={}B",
+        name,
+        buffered,
+        dropped
+    );
+}
+
 fn cmd_reboot() -> ! {
     out_line("Rebooting...");
     x86_64::instructions::interrupts::disable();
@@ -306,6 +405,7 @@ pub fn execute_line(line: &str) {
         "cat" => cmd_cat(arg),
         "write" => cmd_write(arg),
         "rm" => cmd_rm(arg),
+        "layout" => cmd_layout(arg),
         "spawn" => cmd_spawn(arg),
         "kill" => cmd_kill(arg),
         "reap" => cmd_reap(),
@@ -321,19 +421,90 @@ pub fn execute_line(line: &str) {
 }
 
 /// Runs the interactive kernel shell reading from both PS/2 keyboard and COM1 serial (IRQ4).
+///
+/// Supports full line editing: Left/Right/Home/End move the cursor, Delete removes the
+/// character under it, Backspace removes the character before it, and UTF-8 input (Arabic
+/// layout via Right Alt or `layout ar`) is stored byte-exact in the line buffer.
 pub fn run() -> ! {
     out_line("Interactive shell ready. Type 'help' for commands.");
     print_both_prompt();
 
     let mut line_buf = [0u8; MAX_LINE];
     let mut line_len = 0usize;
+    let mut cursor = 0usize;
+    // 0 = normal, 1 = saw ESC, 2 = saw ESC [
+    let mut esc_state: u8 = 0;
+    let mut csi_digit: u8 = 0;
 
     loop {
         let _ = process::reap_terminated();
         process::reschedule_if_needed();
 
         while let Some(b) = keyboard::pop_input_byte() {
+            if esc_state == 1 {
+                if b == b'[' {
+                    esc_state = 2;
+                    csi_digit = 0;
+                } else {
+                    esc_state = 0;
+                }
+                continue;
+            }
+            if esc_state == 2 {
+                match b {
+                    b'A' | b'B' => {
+                        // Up/Down: no history buffer yet; consume the sequence.
+                        esc_state = 0;
+                    }
+                    b'C' => {
+                        esc_state = 0;
+                        if cursor < line_len {
+                            cursor = next_char_boundary(&line_buf[..line_len], cursor);
+                            redraw_input_line(&line_buf[..line_len], cursor);
+                        }
+                    }
+                    b'D' => {
+                        esc_state = 0;
+                        if cursor > 0 {
+                            cursor = prev_char_boundary(&line_buf[..line_len], cursor);
+                            redraw_input_line(&line_buf[..line_len], cursor);
+                        }
+                    }
+                    b'H' => {
+                        esc_state = 0;
+                        cursor = 0;
+                        redraw_input_line(&line_buf[..line_len], cursor);
+                    }
+                    b'F' => {
+                        esc_state = 0;
+                        cursor = line_len;
+                        redraw_input_line(&line_buf[..line_len], cursor);
+                    }
+                    b'0'..=b'9' => {
+                        csi_digit = b;
+                    }
+                    b'~' => {
+                        esc_state = 0;
+                        if csi_digit == b'3' && cursor < line_len {
+                            // Delete: remove the UTF-8 character at the cursor.
+                            let next = next_char_boundary(&line_buf[..line_len], cursor);
+                            let n = next - cursor;
+                            line_buf.copy_within(next..line_len, cursor);
+                            line_len -= n;
+                            redraw_input_line(&line_buf[..line_len], cursor);
+                        }
+                    }
+                    _ => {
+                        esc_state = 0;
+                    }
+                }
+                continue;
+            }
+
             match b {
+                0x1b => {
+                    esc_state = 1;
+                }
                 b'\n' => {
                     println!();
                     serial_println!();
@@ -341,22 +512,26 @@ pub fn run() -> ! {
                         execute_line(line);
                     }
                     line_len = 0;
+                    cursor = 0;
                     print_both_prompt();
                 }
                 0x08 | 0x7F => {
-                    if line_len > 0 {
-                        line_len -= 1;
-                        vga_buffer::backspace();
-                        serial_print!("\x08 \x08");
+                    if cursor > 0 {
+                        let prev = prev_char_boundary(&line_buf[..line_len], cursor);
+                        let n = cursor - prev;
+                        line_buf.copy_within(cursor..line_len, prev);
+                        line_len -= n;
+                        cursor = prev;
+                        redraw_input_line(&line_buf[..line_len], cursor);
                     }
                 }
-                0x20..=0x7E => {
+                b if b >= 0x20 => {
                     if line_len < MAX_LINE {
-                        line_buf[line_len] = b;
+                        line_buf.copy_within(cursor..line_len, cursor + 1);
+                        line_buf[cursor] = b;
                         line_len += 1;
-                        let ch = b as char;
-                        print!("{}", ch);
-                        serial_print!("{}", ch);
+                        cursor += 1;
+                        redraw_input_line(&line_buf[..line_len], cursor);
                     }
                 }
                 _ => {}

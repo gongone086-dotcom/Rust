@@ -86,7 +86,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     vga_buffer::clear_screen();
     vga_buffer::set_color(vga_buffer::Color::LightCyan, vga_buffer::Color::Black);
     println!("========================================");
-    println!("     Welcome to RustOS Kernel v2.2.0    ");
+    println!("     Welcome to RustOS Kernel v2.3.0    ");
     println!("========================================");
     println!();
 
@@ -100,7 +100,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         security_log::Severity::Info,
         security_log::EventKind::Boot,
         5,
-        "Kernel v2.2.0 boot started",
+        "Kernel v2.3.0 boot started",
     );
 
     let phys_mem_offset = VirtAddr::new(boot_info.physical_memory_offset);
@@ -142,6 +142,22 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     let elf_wx_ok = elf::self_test_wx_rejection();
     let sha256_ok = security_log::sha256_self_test();
     let hmac_ok = security_log::hmac_self_test();
+
+    // v2.3.0 hardening self-tests: ELF validation/overlaps, VMA mmap/munmap isolation,
+    // lossless IPC on bad user pointers, kernel-stack cleanup on spawn failure/reap,
+    // and keyboard layouts/extended keys/buffer accounting.
+    let elf_hard_ok = elf::self_test_hardening();
+    let vma_ok = memory::self_test_user_memory();
+    let ipc_safety_ok = syscall::self_test_ipc_safety();
+    // In `test-ring3` mode the ring3 suite asserts exact reap totals itself, so the
+    // spawn-cleanup self-test (which reaps one process) is skipped there.
+    #[cfg(not(feature = "test-ring3"))]
+    let spawn_cleanup_ok = process::self_test_spawn_cleanup();
+    #[cfg(feature = "test-ring3")]
+    let spawn_cleanup_ok = true;
+    let keyboard_ok = keyboard::self_test();
+    let hardening_ok =
+        elf_hard_ok && vma_ok && ipc_safety_ok && spawn_cleanup_ok && keyboard_ok;
 
     match mem_report {
         Ok(r) if r.all_verified() => {
@@ -222,6 +238,15 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         syscall_msr_ok
     );
     println!(
+        "[{}] Hardening: ELF={} VMA={} IPC_safety={} SpawnCleanup={} Keyboard={}",
+        if hardening_ok { "OK" } else { "FAIL" },
+        elf_hard_ok,
+        vma_ok,
+        ipc_safety_ok,
+        spawn_cleanup_ok,
+        keyboard_ok
+    );
+    println!(
         "[OK] CPU sec: SMEP={} SMAP={} UMIP={} RDRAND={} SYSCALL={}",
         sec_features.smep,
         sec_features.smap,
@@ -247,7 +272,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     );
 
     serial_println!(
-        "[RustOS v2.2.0] Boot OK | mem_ok={} | heap_ok={} | ramfs_ok={} | kguard_ok={} | elf_wx_ok={} | ipc_ok={} | sc_ok={} | noncanon={} | ctx_ok={} | hash_ok={} | sha256_ok={} | hmac_ok={} | msr_ok={} | smep={} | smap={} | umip={} | rdrand={}",
+        "[RustOS v2.3.0] Boot OK | mem_ok={} | heap_ok={} | ramfs_ok={} | kguard_ok={} | elf_wx_ok={} | ipc_ok={} | sc_ok={} | noncanon={} | ctx_ok={} | hash_ok={} | sha256_ok={} | hmac_ok={} | msr_ok={} | hardening_ok={} | smep={} | smap={} | umip={} | rdrand={}",
         mem_all_ok,
         heap_ok,
         ramfs_ok,
@@ -261,6 +286,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         sha256_ok,
         hmac_ok,
         syscall_msr_ok,
+        hardening_ok,
         sec_features.smep,
         sec_features.smap,
         sec_features.umip,
@@ -329,6 +355,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
             && sha256_ok
             && hmac_ok
             && syscall_msr_ok
+            && hardening_ok
             && woke;
         security_log::dump_to_serial_safe();
         qemu::exit_qemu(if all_ok {

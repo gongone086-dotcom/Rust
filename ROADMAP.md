@@ -1,0 +1,154 @@
+# RustOS — خريطة التطوير (Roadmap)
+
+> الحالة الحالية: **v2.3.0** — نواة x86_64 أحادية النواة (Uniprocessor) بـ Ring 3 multi-process،
+> إدارة ذاكرة افتراضية/فيزيائية، جدولة استباقية، IPC، RamFS، ELF64، وسجل تدقيق HMAC-SHA256.
+>
+> الرموز: ✅ منفّذ ومغطّى باختبار — 🟡 جزئي/أساس موجود — ⛔ مخطط (لم يبدأ)
+
+---
+
+## 1. أساسيات نظام التشغيل (Kernel)
+
+| الإضافة | الحالة | الوضع الحالي / المطلوب |
+|---|---|---|
+| SMP Support | ⛔ | النواة أحادية المعالج حالياً (PIC 8259 + PIT). المطلوب: APIC/IOAPIC + SIPI + per-CPU GS/`swapgs` + spinlocks مع تعطيل المقاطعات + TLB shootdown. |
+| Preemptive Scheduler | ✅ | جدولة Round-Robin استباقية عبر مؤقت PIT (`TIME_SLICE_TICKS = 5`) مع تبديل CR3/TSS.RSP0/SYSCALL stack. |
+| Thread Management | ⛔ | العمليات فقط. المطلوب: threads تشترك في `UserAddressSpace` مع مكدسات وملكية إطارات منفصلة (refcount لمساحة العنوان). |
+| Virtual Memory Manager | ✅ | Page tables لكل عملية (`CR3` خاص + `PDPT[1]` معزول)، VMA registry لـ `mmap/munmap`، W^X، guard pages، SMEP/SMAP/UMIP، NX. |
+| Physical Memory Manager | ✅ | Bitmap frames (حتى 512 MiB) مع حماية double-free، إحصاءات دقيقة، وإعادة كل الإطارات عند `reap`. |
+| Kernel Heap Expansion | 🟡 | Heap ثابت 2 MiB مع محاسب دقيق (رأس تخصيص). المطلوب: توسيع ديناميكي عند الطلب عبر `extend_region` + mapping صفحات إضافية. |
+| OOM Handler | 🟡 | `GlobalAlloc` يُرجع `null` عند النفاد وتفشل الاستدعاءات بأخطاء (`OutOfMemory`/`ENOMEM`). المطلوب: `alloc_error_handler` يسجّل في سجل التدقيق ثم سلوك محدد. |
+| Kernel Panic Recovery | 🟡 | Panic handler يسجّل في سجل التدقيق ويطبع VGA + Serial. المطلوب: بنية `CrashRecord` (RIP/CR2/error code/registers) قابلة للاستخراج + خيار إعادة تشغيل تلقائي. |
+
+## 2. إدارة العمليات والتطبيقات
+
+| البند | الحالة | ملاحظات |
+|---|---|---|
+| Process Lifecycle كامل | ✅ | `spawn_kernel/spawn_user_elf → Ready/Running → Terminated → reap` مع استرجاع كل الإطارات (بما فيها Kernel Stack). |
+| إنشاء وحذف العمليات | ✅ | `SYS_EXIT` + `kill` + `reap_terminated`. |
+| Threads وSynchronization | ⛔ | يحتاج futex/atomic wait + مساحات عنوان مشتركة. |
+| User/Kernel Mode Isolation | ✅ | GDT/TSS/Ring 3 + `iretq` trampoline + CR3 منفصل + اختبارات `iso_a/iso_b` وعزل الأخطاء. |
+| Signals | ⛔ | المطلوب: `SYS_KILL`/signal mask + تسليم عند العودة لـ Ring 3. |
+| System Calls ABI مستقر | 🟡 | 11 syscall عبر `int 0x80` و`SYSCALL/SYSRET` مع capability allowlist؛ المطلوب توثيق ABI + إرجاع `errno` موحد. |
+| Dynamic Linking | ⛔ | حالياً `ET_EXEC` ثابت فقط؛ المطلوب `ET_DYN` (PIE) + loader لـ `.so`. |
+| ELF64 Loader متكامل | ✅ | تحقق كامل من الترويسة، نقطة الدخول داخل مقطع تنفيذي، `p_align`، دمج صلاحيات الصفحات المشتركة مع رفض `W+X`. |
+| Process Permissions | 🟡 | `SyscallCaps` bitmask لكل عملية + ملكية قنوات IPC؛ المطلوب UID/GID وصلاحيات ملفات. |
+| Background Processes | 🟡 | العمليات تُجدول في الخلفية مع الـShell؛ المطلوب daemons + جلسات/مجموعات. |
+
+## 3. نظام الملفات والتخزين
+
+| البند | الحالة | ملاحظات |
+|---|---|---|
+| VFS (Virtual File System) | ⛔ | المطلوب طبقة VFS موحدة (inode/dentry/file_operations) قبل أي FS حقيقي. |
+| FAT32 | ⛔ | بعد VFS + Block Device. |
+| Ext2 | ⛔ | بعد VFS + Block Device. |
+| RamFS محسّن | ✅ | حدود 64 ملف/128 KiB/16 KiB للملف، تحقق أسماء، قراءة zero-copy عبر `with_file`، حماية read-only. |
+| Block Device Driver | ⛔ | واجهة `BlockDevice` (read/write sectors, flush) + IRQ. |
+| SATA/AHCI | ⛔ | PCIe enumeration ثم AHCI. |
+| NVMe Driver | ⛔ | بعد PCIe + queues. |
+| Partition Manager | ⛔ | MBR/GPT parser فوق BlockDevice. |
+| File Permissions | ⛔ | مرتبط بـ UID/GID وVFS. |
+| Symbolic Links | ⛔ | في VFS. |
+| File Caching | ⛔ | Page cache فوق BlockDevice. |
+| Journaling FS | ⛔ | لاحقاً (ext3/ext4-like). |
+
+## 4. تعريفات الأجهزة (Hardware Drivers)
+
+| التعريف | الحالة | ملاحظات |
+|---|---|---|
+| PCIe | ⛔ | أولوية أولى في Phase 2: مسح ECAM + BARs + MSI/MSI-X. |
+| ACPI | ⛔ | جداول RSDP/RMADT/MADT، إدارة الطاقة والإطفاء. |
+| USB / xHCI | ⛔ | يحتاج PCIe + مؤقت عالي الدقة. |
+| USB HID | ⛔ | ماوس/كيبورد فوق xHCI. |
+| AHCI / NVMe | ⛔ | تخزين (انظر القسم 3). |
+| Intel / AMD Audio | ⛔ | HDA controller + codec. |
+| GPU Driver | ⛔ | يبدأ بـ framebuffer بسيط ثم virtio-gpu/Bochs. |
+| Ethernet | ⛔ | e1000/virtio-net أولاً. |
+| Wi-Fi | ⛔ | لاحقاً (يتطلب 802.11 stack). |
+
+## 5. الشبكات والإنترنت
+
+| البند | الحالة | ملاحظات |
+|---|---|---|
+| Ethernet Stack | ⛔ | NIC driver + frames. |
+| ARP / IPv4 / IPv6 | ⛔ | — |
+| ICMP / UDP / TCP | ⛔ | TCP يحتاج timers + retransmission. |
+| DNS / DHCP | ⛔ | — |
+| Socket API | ⛔ | syscalls جديدة + fd table. |
+| TLS / Firewall | ⛔ | لاحقاً. |
+| Network Configuration Manager | ⛔ | — |
+
+## 6. واجهة المستخدم GUI
+
+| البند | الحالة | ملاحظات |
+|---|---|---|
+| Desktop Environment / Window Manager / Taskbar / Start Menu | ⛔ | userland مستقل عن النواة (framebuffer + IPC). |
+| File Manager / Terminal / Settings / Notifications | ⛔ | — |
+| Display Manager / Mouse Cursor / Compositor | ⛔ | يتطلب PS/2 mouse أو USB HID + double buffering. |
+
+## 7. الأمان والحماية
+
+| البند | الحالة | ملاحظات |
+|---|---|---|
+| User Account System | ⛔ | UID/GID + login. |
+| Permissions وCapabilities | 🟡 | capability allowlist لكل عملية (`CAPS_*`). |
+| ASLR | ✅ | stack slide عبر ChaCha20 DRBG. |
+| Stack Canaries | ⛔ | يحتاج دعم في userland SDK. |
+| Secure Boot | ⛔ | لاحقاً (توقيع الصور). |
+| Kernel Address Space Isolation | 🟡 | Kernel mappings مشتركة عبر PML4؛ المطلوب KPTI. |
+| Driver Isolation | ⛔ | drivers في Ring 3 (microkernel-style). |
+| Process Sandboxing | ✅ | ملف `CAPS_SANDBOX_USER` + اختبار `sandbox.elf` + عزل CR3. |
+| Audit Logging | ✅ | HMAC-SHA256 chain + anchor + NIST/RFC4231 self-tests. |
+| CSPRNG | ✅ | ChaCha20-DRBG مزروع من RDRAND (retry) + RDTSC مع rekey لكل طلب. |
+| Secure IPC | ✅ | استقبال lossless (لا فقد/قصّ عند خطأ العنوان)، ملكية قناة (`owner_pid`). |
+
+## 8. أدوات المطورين
+
+| البند | الحالة | ملاحظات |
+|---|---|---|
+| Rust SDK | 🟡 | مثال `userland/rust_app` + `linker.ld`؛ المطلوب crate مكتبة (`syscall` wrappers). |
+| C/C++ SDK | ⛔ | — |
+| System Libraries | ⛔ | — |
+| POSIX Compatibility Layer | ⛔ | — |
+| Package Manager / Installer | ⛔ | — |
+| Debugger / Kernel Tracing | ⛔ | يبدأ بـ serial logging + GDB stub. |
+| Crash Dump Analyzer | ⛔ | مع `CrashRecord` في القسم 1. |
+| Documentation Generator | ⛔ | — |
+
+## 9. خريطة التطوير المقترحة (بالترتيب)
+
+### Phase 1 — Kernel Stabilization (الأولوية الحالية)
+- ✅ إصلاحات المراجعة الأمنية في v2.3.0: MMAP/VMA، ELF، IPC، Kernel Heap، RamFS، CSPRNG، Kernel Stack leaks، Keyboard/Shell.
+- ⏭️ التالي: Kernel Heap Expansion (ديناميكي) + OOM/`alloc_error_handler` + `CrashRecord` + KPTI.
+- ⏭️ Threads + Signals + ABI موثق + `ET_DYN`/PIE.
+- **معيار القبول**: كل اختبارات `test-*` خضراء + اختبارات جديدة لـ threads/ELF PIE/OOM.
+
+### Phase 2 — Hardware Foundation
+- PCIe enumeration → APIC/IOAPIC + HPET → ACPI → AHCI/NVMe → xHCI/USB HID → SMP.
+- **معيار القبول**: اكتشاف أجهزة QEMU (`-device ahci`, `-device qemu-xhci`) وقراءة/كتابة قطاع من القرص.
+
+### Phase 3 — Storage & Networking
+- VFS + FAT32 (قراءة ثم كتابة) → Partition Manager → Page Cache → ext2 → e1000/virtio-net → ARP/IPv4/ICMP/UDP/TCP → DNS/DHCP → Socket API.
+- **معيار القبول**: mount قرص FAT32 وقراءة ملف، وping/HTTP عبر QEMU user-mode networking.
+
+### Phase 4 — Userland
+- SDK (Rust/C) + POSIX layer مبسط + shell متقدم (history/pipes) + package manager + debugger/tracing.
+- **معيار القبول**: بناء برنامج Ring 3 بـ SDK وتشغيله عبر shell.
+
+### Phase 5 — Desktop Environment
+- framebuffer + compositor + window manager + taskbar + file manager + terminal + settings + notifications.
+- **معيار القبول**: تشغيل نافذتين وتعامل ماوس/كيبورد.
+
+### Phase 6 — Advanced / Hybrid
+- SMP scaling، driver isolation، GPU/audio/power management، multi-user، remote desktop، hypervisor/containers/AI runtime لاحقاً.
+- **معيار القبول**: تشغيل خدمات خلفية + واجهة رسومية معاً على أكثر من نواة.
+
+---
+
+## 10. Sprint القادم (مقترح تنفيذي)
+
+1. **Kernel Heap Expansion**: `allocator::extend_region()` + `memory::grow_kernel_heap(pages)` + استدعاؤه من OOM handler حتى حد 16 MiB.
+2. **CrashRecord**: حفظ `RIP/CR2/error_code/CR3/PID` عند `#PF/#GP/panic` وطباعته في `log` و`verify`.
+3. **Threads (أساس)**: `ProcessControlBlock` يدعم `is_thread` + refcount لـ `UserAddressSpace` + `SYS_CLONE` مبسط.
+4. **ELF PIE (ET_DYN)**: تحميل بقاعدة عشوائية من DRBG + اختبار `pie.elf`.
+5. **PCIe enumeration**: مسح ECAM على QEMU وطباعة الأجهزة في `lspci` shell command.
