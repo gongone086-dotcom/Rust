@@ -681,3 +681,44 @@ pub fn detach(tid: u64) -> Result<(), i64> {
         Err(e) => Err(e),
     }
 }
+
+// ---- Stack canaries (v2.44.0) ----
+
+/// Global stack canary guard read by compiler-inserted prologue checks
+/// (`-Z stack-protector=strong`).
+#[no_mangle]
+pub static __stack_chk_guard: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0x5A5A_5A5A_DEAD_BEEF);
+
+/// Called by compiler-inserted epilogue checks when a frame's canary was modified: writes
+/// `STACK_CANARY_TRIPPED` to the console and terminates the process with exit code 134
+/// (`SIGABRT`-style) using raw syscalls so the handler itself cannot recurse.
+#[no_mangle]
+pub extern "C" fn __stack_chk_fail() -> ! {
+    let msg = b"STACK_CANARY_TRIPPED\n";
+    unsafe {
+        asm!(
+            "syscall",
+            inlateout("rax") 1u64 => _,
+            in("rdi") msg.as_ptr() as u64,
+            in("rsi") msg.len() as u64,
+            in("rdx") 0u64,
+            lateout("rcx") _,
+            lateout("r11") _,
+            options(nostack)
+        );
+        asm!(
+            "syscall",
+            inlateout("rax") 4u64 => _,
+            in("rdi") 134u64,
+            in("rsi") 0u64,
+            in("rdx") 0u64,
+            lateout("rcx") _,
+            lateout("r11") _,
+            options(nostack)
+        );
+    }
+    loop {
+        core::hint::spin_loop();
+    }
+}

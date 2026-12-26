@@ -1,6 +1,14 @@
-# RustOS Secure Kernel (x86_64) — v2.43.0
+# RustOS Secure Kernel (x86_64) — v2.44.0
 
 نواة `no_std` مكتوبة بلغة Rust لمعمارية `x86_64`، تم التحقق من بنائها دون تحذيرات (`RUSTFLAGS="-D warnings"`) وتشغيلها فعليًا على QEMU وGitHub Actions مع 6 حزم اختبار سريعة عبر `isa-debug-exit`.
+
+## جديد `v2.44.0` — Stack Canaries للنواة وUserland
+
+1. **`-Z stack-protector=strong`**: النواة (في `.cargo/config.toml` وCI) وكل تطبيقات Rust في userland تُبنى مع حماية مكدس، فيُدرج rustc فحص canary في بداية/نهاية الدوال التي تحتوي مصفوفات محلية.
+2. **دعم النواة (`src/canary.rs`)**: `__stack_chk_guard` (قيمة 64-bit عشوائية من CSPRNG عند الإقلاع)، `__stack_chk_fail` (يسجّل Critical SecurityViolation + يطبع `[CANARY] kernel stack smashing detected — halting` + يوقف النواة)، و`self_test()` يتحقق أن الحارس غير صفري وأن الـcanary موجود فعلًا في إطار محمي → `canary_ok=true`.
+3. **دعم Userland (SDK)**: `__stack_chk_guard` و`__stack_chk_fail` (يطبع `STACK_CANARY_TRIPPED` ثم يخرج بالكود 134 عبر syscalls خام دون تكرار).
+4. **تطبيق `canary_app.elf`**: يطبع `CANARY_ARMED` ثم يفيض على مصفوفة 16 بايت بـ64 كتابة volatile فيكتشف الـepilogue تلف الـcanary → `STACK_CANARY_TRIPPED` وكود خروج 134.
+5. **النتيجة**: `test-ring3`: `spawned=24 total_reaped=33` مع `[CANARY] guard=0x… protector=strong ok=true` في الإقلاع.
 
 ## جديد `v2.43.0` — PCI MSI (Message Signaled Interrupts) + اختبار تسليم حقيقي
 

@@ -5,4 +5,4 @@ json-target-spec = true
 
 [build]
 target = "../../x86_64-rust_os.json"
-rustflags = ["-C", "link-arg=-Tlinker.ld", "-C", "relocation-model=static", "-C", "link-arg=-n"]
+rustflags = ["-C", "link-arg=-Tlinker.ld", "-C", "relocation-model=static", "-C", "link-arg=-n", "-Z", "stack-protector=strong"]

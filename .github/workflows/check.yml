@@ -43,14 +43,14 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          RUSTFLAGS="-D warnings" cargo bootimage
+          RUSTFLAGS="-D warnings -Z stack-protector=strong" cargo bootimage
           cp target/x86_64-rust_os/debug/bootimage-rust_os.bin ci-artifacts/bootimage-default.bin
 
       - name: Build & run boot self-check suite (isa-debug-exit)
         shell: bash
         run: |
           set -euo pipefail
-          RUSTFLAGS="-D warnings" cargo bootimage --features test-boot
+          RUSTFLAGS="-D warnings -Z stack-protector=strong" cargo bootimage --features test-boot
           cp target/x86_64-rust_os/debug/bootimage-rust_os.bin ci-artifacts/bootimage-test-boot.bin
           status=0
           timeout --signal=TERM 25s qemu-system-x86_64 \
@@ -64,7 +64,7 @@ jobs:
             > ci-artifacts/serial-boot.log 2>&1 || status=$?
           cat ci-artifacts/serial-boot.log
           test "$status" -eq 33
-          grep -Fq "[RustOS v2.43.0] Boot OK" ci-artifacts/serial-boot.log
+          grep -Fq "[RustOS v2.44.0] Boot OK" ci-artifacts/serial-boot.log
           grep -Fq "mem_ok=true" ci-artifacts/serial-boot.log
           grep -Fq "heap_ok=true" ci-artifacts/serial-boot.log
           grep -Fq "ramfs_ok=true" ci-artifacts/serial-boot.log
@@ -90,6 +90,8 @@ jobs:
           grep -Fq "tcp_ok=true" ci-artifacts/serial-boot.log
           grep -Fq "dentry_ok=true" ci-artifacts/serial-boot.log
           grep -Fq "msi_ok=true" ci-artifacts/serial-boot.log
+          grep -Fq "canary_ok=true" ci-artifacts/serial-boot.log
+          grep -Fq "[CANARY] guard=0x" ci-artifacts/serial-boot.log
           grep -Fq "[MSI] present=true msi=true" ci-artifacts/serial-boot.log
           grep -Fq "vector=0x50 delivered=1 ok=true" ci-artifacts/serial-boot.log
           grep -Fq "kpti_ok=true" ci-artifacts/serial-boot.log
@@ -116,7 +118,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          RUSTFLAGS="-D warnings" cargo bootimage --features test-boot
+          RUSTFLAGS="-D warnings -Z stack-protector=strong" cargo bootimage --features test-boot
           python3 scripts/make_fat_image.py ci-artifacts/fat.img
           python3 scripts/make_ext2_image.py ci-artifacts/ext2.img
           python3 scripts/make_nvme_image.py ci-artifacts/nvme.img
@@ -136,7 +138,7 @@ jobs:
             > ci-artifacts/serial-q35.log 2>&1 || status=$?
           cat ci-artifacts/serial-q35.log
           test "$status" -eq 33
-          grep -Fq "[RustOS v2.43.0] Boot OK" ci-artifacts/serial-q35.log
+          grep -Fq "[RustOS v2.44.0] Boot OK" ci-artifacts/serial-q35.log
           grep -Fq "ecam=true" ci-artifacts/serial-q35.log
           grep -Fq "[APIC] mode=true timer_hz=100" ci-artifacts/serial-q35.log
           grep -Fq "[NET] present=true" ci-artifacts/serial-q35.log
@@ -169,7 +171,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          RUSTFLAGS="-D warnings" cargo bootimage --features test-ring3
+          RUSTFLAGS="-D warnings -Z stack-protector=strong" cargo bootimage --features test-ring3
           cp target/x86_64-rust_os/debug/bootimage-rust_os.bin ci-artifacts/bootimage-ring3.bin
           status=0
           timeout --signal=TERM 10s qemu-system-x86_64 \
@@ -233,13 +235,15 @@ jobs:
           grep -Fq "TCPRETRANS_START" ci-artifacts/serial-ring3.log
           grep -Fq "TCP_RETRANS_OK" ci-artifacts/serial-ring3.log
           grep -Fq "TCP_RETRANS_CLOSE_OK" ci-artifacts/serial-ring3.log
-          grep -Fq "total_reaped=32" ci-artifacts/serial-ring3.log
+          grep -Fq "CANARY_ARMED" ci-artifacts/serial-ring3.log
+          grep -Fq "STACK_CANARY_TRIPPED" ci-artifacts/serial-ring3.log
+          grep -Fq "total_reaped=33" ci-artifacts/serial-ring3.log
 
       - name: Build & run read-only page fault test (isa-debug-exit)
         shell: bash
         run: |
           set -euo pipefail
-          RUSTFLAGS="-D warnings" cargo bootimage --features test-ro-fault
+          RUSTFLAGS="-D warnings -Z stack-protector=strong" cargo bootimage --features test-ro-fault
           status=0
           timeout --signal=TERM 10s qemu-system-x86_64 \
             -drive format=raw,file=target/x86_64-rust_os/debug/bootimage-rust_os.bin \
@@ -257,7 +261,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          RUSTFLAGS="-D warnings" cargo bootimage --features test-nx-fault
+          RUSTFLAGS="-D warnings -Z stack-protector=strong" cargo bootimage --features test-nx-fault
           status=0
           timeout --signal=TERM 10s qemu-system-x86_64 \
             -drive format=raw,file=target/x86_64-rust_os/debug/bootimage-rust_os.bin \
@@ -275,7 +279,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          RUSTFLAGS="-D warnings" cargo bootimage --features test-smap-fault
+          RUSTFLAGS="-D warnings -Z stack-protector=strong" cargo bootimage --features test-smap-fault
           status=0
           timeout --signal=TERM 10s qemu-system-x86_64 \
             -drive format=raw,file=target/x86_64-rust_os/debug/bootimage-rust_os.bin \
@@ -291,7 +295,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          RUSTFLAGS="-D warnings" cargo bootimage --features test-kguard-fault
+          RUSTFLAGS="-D warnings -Z stack-protector=strong" cargo bootimage --features test-kguard-fault
           status=0
           timeout --signal=TERM 10s qemu-system-x86_64 \
             -drive format=raw,file=target/x86_64-rust_os/debug/bootimage-rust_os.bin \

@@ -26,6 +26,7 @@ mod ahci;
 mod allocator;
 mod block_cache;
 mod blockdev;
+mod canary;
 mod context;
 mod cpu_security;
 mod e1000;
@@ -109,7 +110,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     vga_buffer::clear_screen();
     vga_buffer::set_color(vga_buffer::Color::LightCyan, vga_buffer::Color::Black);
     println!("========================================");
-    println!("     Welcome to RustOS Kernel v2.43.0    ");
+    println!("     Welcome to RustOS Kernel v2.44.0    ");
     println!("========================================");
     println!();
 
@@ -119,13 +120,15 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     let mouse_init_ok = mouse::init();
     memory::enable_memory_protections();
     let sec_features = cpu_security::init();
+    // v2.44.0: randomize the stack canary guard (kernel built with -Z stack-protector=strong).
+    let _ = canary::init();
     security_log::init_hmac_key();
 
     security_log::record(
         security_log::Severity::Info,
         security_log::EventKind::Boot,
         5,
-        "Kernel v2.43.0 boot started",
+        "Kernel v2.44.0 boot started",
     );
 
     let phys_mem_offset = VirtAddr::new(boot_info.physical_memory_offset);
@@ -167,7 +170,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     // Map and initialize HPET (high-resolution clock) and I/O APIC + Local APIC info.
     let hpet_init_ok = hpet::init();
     let ioapic_init_ok = ioapic::init();
-    // v2.43.0: move IRQ delivery from the 8259 PIC to APIC mode — enable the Local APIC,
+    // v2.44.0: move IRQ delivery from the 8259 PIC to APIC mode — enable the Local APIC,
     // calibrate/start its periodic timer at 100 Hz against the HPET, and route the keyboard,
     // COM1 and PS/2 mouse IRQs through the I/O APIC (falls back to the PIC if unsupported).
     let apic_timer_ok = hpet_init_ok && ioapic_init_ok && ioapic::enable_apic_mode(100);
@@ -179,11 +182,11 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     let fat_init_ok = fat::init();
     // Probe MBR/GPT partitions and mount a read-only ext2 volume if one is present.
     let ext2_init_ok = ext2::init();
-    // v2.43.0: e1000 NIC driver + Ethernet/ARP/IPv4/ICMP stack (QEMU user-mode networking).
+    // v2.44.0: e1000 NIC driver + Ethernet/ARP/IPv4/ICMP stack (QEMU user-mode networking).
     let net_init_ok = net::init();
-    // v2.43.0: NVMe driver (admin queues, IDENTIFY, I/O queue pair, block read/write).
+    // v2.44.0: NVMe driver (admin queues, IDENTIFY, I/O queue pair, block read/write).
     let nvme_init_ok = nvme::init();
-    // v2.43.0: bring up application processors (INIT/SIPI/SIPI + per-CPU GS area).
+    // v2.44.0: bring up application processors (INIT/SIPI/SIPI + per-CPU GS area).
     let smp_report = smp::init();
     let _ = &smp_report;
 
@@ -206,7 +209,9 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     // and keyboard layouts/extended keys/buffer accounting.
     let elf_hard_ok = elf::self_test_hardening();
     let vma_ok = memory::self_test_user_memory();
-    // v2.43.0 addition: KPTI-lite restricted Ring 3 page tables self-test.
+    // v2.44.0 addition: stack canary guard + compiler-inserted canary probe.
+    let canary_ok = canary::self_test();
+    // v2.44.0 addition: KPTI-lite restricted Ring 3 page tables self-test.
     let kpti_ok = memory::kpti_self_test();
     let ipc_safety_ok = syscall::self_test_ipc_safety();
     // In `test-ring3` mode the ring3 suite asserts exact reap totals itself, so the
@@ -229,7 +234,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     let fat_ok = fat_init_ok && fat::self_test();
     // v2.12.0 addition: unified VFS paths over RamFS (/ram) and FAT32 (/fat).
     let vfs_ok = vfs::self_test();
-    // v2.43.0 addition: VFS dentry cache + synthetic inode self-test.
+    // v2.44.0 addition: VFS dentry cache + synthetic inode self-test.
     let dentry_ok = vfs::cache_self_test();
     // v2.14.0 additions: HPET monotonic clock and IOAPIC/LAPIC readback.
     let hpet_ok = hpet_init_ok && hpet::self_test();
@@ -241,26 +246,26 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     let power_ok = power::self_test();
     // v2.18.0 addition: shared write-through block cache (FAT32/ext2 reads go through it).
     let cache_ok = block_cache::self_test();
-    // v2.43.0 addition: unified block device layer (AHCI drives + NVMe namespace).
+    // v2.44.0 addition: unified block device layer (AHCI drives + NVMe namespace).
     let blk_ok = blockdev::self_test();
     // v2.23.0 addition: PS/2 mouse driver (i8042 aux + IRQ12 packet decoding).
     let mouse_ok = mouse_init_ok && mouse::self_test();
-    // v2.43.0 addition: e1000 NIC + ARP resolution + ICMP echo to the QEMU gateway.
+    // v2.44.0 addition: e1000 NIC + ARP resolution + ICMP echo to the QEMU gateway.
     let net_ok = net_init_ok && net::self_test();
-    // v2.43.0 addition: PCI MSI enable + real interrupt delivery on the e1000 NIC.
+    // v2.44.0 addition: PCI MSI enable + real interrupt delivery on the e1000 NIC.
     let msi_ok = msi::self_test();
-    // v2.43.0 addition: NVMe marker read + write/read-back verification.
-    // v2.43.0 addition: per-process VFS file descriptor table self-test.
+    // v2.44.0 addition: NVMe marker read + write/read-back verification.
+    // v2.44.0 addition: per-process VFS file descriptor table self-test.
     let fd_ok = fd::self_test();
-    // v2.43.0 addition: credentials, permission bits and symlink self-test.
+    // v2.44.0 addition: credentials, permission bits and symlink self-test.
     let perm_ok = fd::perm_self_test();
-    // v2.43.0 addition: user account table + salted SHA-256 password authentication.
+    // v2.44.0 addition: user account table + salted SHA-256 password authentication.
     let users_ok = users::self_test();
-    // v2.43.0 addition: detached process self-test (auto-reap, waitpid rejection).
+    // v2.44.0 addition: detached process self-test (auto-reap, waitpid rejection).
     let spawn_ok = process::self_test_detach();
-    // v2.43.0 addition: SMP online/per-CPU self-test.
+    // v2.44.0 addition: SMP online/per-CPU self-test.
     let smp_ok = smp::self_test();
-    // v2.43.0 addition: TCP self-test (loopback echo service on 127.0.0.1:8080).
+    // v2.44.0 addition: TCP self-test (loopback echo service on 127.0.0.1:8080).
     let tcp_ok = tcp::self_test();
     let nvme_ok = if nvme::present() {
         nvme_init_ok && nvme::self_test()
@@ -293,6 +298,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         && tcp_ok
         && kpti_ok
         && msi_ok
+        && canary_ok
         && perm_ok
         && users_ok
         && blk_ok
@@ -378,7 +384,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         syscall_msr_ok
     );
     println!(
-        "[{}] Hardening: ELF={} VMA={} IPC_safety={} SpawnCleanup={} Keyboard={} HeapGrow={} Crash={} PCI={} ACPI={} AHCI={} FAT={} VFS={} DENTRY={} HPET={} IOAPIC={} EXT2={} POWER={} CACHE={} MOUSE={} NET={} NVME={} FD={} TCP={} KPTI={} MSI={} PERM={} USERS={} BLK={} SMP={} SPAWN={}",
+        "[{}] Hardening: ELF={} VMA={} IPC_safety={} SpawnCleanup={} Keyboard={} HeapGrow={} Crash={} PCI={} ACPI={} AHCI={} FAT={} VFS={} DENTRY={} HPET={} IOAPIC={} EXT2={} POWER={} CACHE={} MOUSE={} NET={} NVME={} FD={} TCP={} KPTI={} MSI={} CANARY={} PERM={} USERS={} BLK={} SMP={} SPAWN={}",
         if hardening_ok { "OK" } else { "FAIL" },
         elf_hard_ok,
         vma_ok,
@@ -405,6 +411,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         tcp_ok,
         kpti_ok,
         msi_ok,
+        canary_ok,
         perm_ok,
         users_ok,
         blk_ok,
@@ -412,7 +419,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         spawn_ok
     );
     serial_println!(
-        "[{}] Hardening: ELF={} VMA={} IPC_safety={} SpawnCleanup={} Keyboard={} HeapGrow={} Crash={} PCI={} ACPI={} AHCI={} FAT={} VFS={} DENTRY={} HPET={} IOAPIC={} EXT2={} POWER={} CACHE={} MOUSE={} NET={} NVME={} FD={} TCP={} KPTI={} MSI={} PERM={} USERS={} BLK={} SMP={} SPAWN={}",
+        "[{}] Hardening: ELF={} VMA={} IPC_safety={} SpawnCleanup={} Keyboard={} HeapGrow={} Crash={} PCI={} ACPI={} AHCI={} FAT={} VFS={} DENTRY={} HPET={} IOAPIC={} EXT2={} POWER={} CACHE={} MOUSE={} NET={} NVME={} FD={} TCP={} KPTI={} MSI={} CANARY={} PERM={} USERS={} BLK={} SMP={} SPAWN={}",
         if hardening_ok { "OK" } else { "FAIL" },
         elf_hard_ok,
         vma_ok,
@@ -439,6 +446,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         tcp_ok,
         kpti_ok,
         msi_ok,
+        canary_ok,
         perm_ok,
         users_ok,
         blk_ok,
@@ -471,7 +479,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     );
 
     serial_println!(
-        "[RustOS v2.43.0] Boot OK | mem_ok={} | heap_ok={} | ramfs_ok={} | kguard_ok={} | elf_wx_ok={} | ipc_ok={} | sc_ok={} | noncanon={} | ctx_ok={} | hash_ok={} | sha256_ok={} | hmac_ok={} | msr_ok={} | hardening_ok={} | pci_ok={} | acpi_ok={} | ahci_ok={} | fat_ok={} | vfs_ok={} | dentry_ok={} | hpet_ok={} | ioapic_ok={} | apic_ok={} | ext2_ok={} | power_ok={} | cache_ok={} | mouse_ok={} | net_ok={} | nvme_ok={} | fd_ok={} | tcp_ok={} | kpti_ok={} | msi_ok={} | perm_ok={} | users_ok={} | blk_ok={} | smp_ok={} | spawn_ok={} | smep={} | smap={} | umip={} | rdrand={}",
+        "[RustOS v2.44.0] Boot OK | mem_ok={} | heap_ok={} | ramfs_ok={} | kguard_ok={} | elf_wx_ok={} | ipc_ok={} | sc_ok={} | noncanon={} | ctx_ok={} | hash_ok={} | sha256_ok={} | hmac_ok={} | msr_ok={} | hardening_ok={} | pci_ok={} | acpi_ok={} | ahci_ok={} | fat_ok={} | vfs_ok={} | dentry_ok={} | hpet_ok={} | ioapic_ok={} | apic_ok={} | ext2_ok={} | power_ok={} | cache_ok={} | mouse_ok={} | net_ok={} | nvme_ok={} | fd_ok={} | tcp_ok={} | kpti_ok={} | msi_ok={} | canary_ok={} | perm_ok={} | users_ok={} | blk_ok={} | smp_ok={} | spawn_ok={} | smep={} | smap={} | umip={} | rdrand={}",
         mem_all_ok,
         heap_ok,
         ramfs_ok,
@@ -505,6 +513,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         tcp_ok,
         kpti_ok,
         msi_ok,
+        canary_ok,
         perm_ok,
         users_ok,
         blk_ok,
@@ -757,6 +766,11 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
             ipi_acks,
             shootdown_acks
         );
+        serial_println!(
+            "[CANARY] guard=0x{:016x} protector=strong ok={}",
+            canary::guard(),
+            canary_ok
+        );
         if let Some(ms) = msi::report() {
             serial_println!(
                 "[MSI] present={} msi={} msix={} addr64={} vector=0x{:x} delivered={} ok={}",
@@ -892,7 +906,7 @@ fn run_ring3_test_suite() -> ! {
     let _ = process::terminate(process::ProcessId(1), 0);
     let _ = process::reap_terminated();
 
-    let spawn_list: [(&str, u64); 23] = [
+    let spawn_list: [(&str, u64); 24] = [
         ("hello", process::CAPS_STANDARD_USER),
         ("fast", process::CAPS_STANDARD_USER),
         ("rust_app", process::CAPS_STANDARD_USER),
@@ -916,6 +930,7 @@ fn run_ring3_test_suite() -> ! {
         ("login_app", process::CAPS_STANDARD_USER),
         ("spawn_app", process::CAPS_STANDARD_USER),
         ("tcpretrans_app", process::CAPS_STANDARD_USER),
+        ("canary_app", process::CAPS_STANDARD_USER),
     ];
 
     let mut spawned = 0usize;
