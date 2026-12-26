@@ -1,7 +1,7 @@
 extern crate alloc;
 
 use crate::{
-    acpi, ahci, allocator, block_cache, cpu_security, ext2, fat, hpet, initrd, ioapic, ipc,
+    acpi, ahci, allocator, block_cache, blockdev, cpu_security, ext2, fat, hpet, initrd, ioapic, ipc,
     keyboard, memory, mouse, net, nvme, partition, pci, print, println, process, ramfs, security_log, users,
     serial_print, serial_println, vga_buffer, vfs,
 };
@@ -112,6 +112,7 @@ fn cmd_help() {
     out_line("  power             - Show ACPI power management (PM1a_CNT / reset register)");
     out_line("  shutdown          - Power off via ACPI S5");
     out_line("  cache             - Show block cache statistics (hits/misses/entries)");
+    out_line("  blk               - List unified block devices (AHCI drives + NVMe namespace)");
     out_line("  mouse             - Show PS/2 mouse state (position/buttons/packets)");
     out_line("  net               - Show e1000 NIC + DHCP/ARP/IPv4/ICMP/UDP/DNS status");
     out_line("  nvme              - Show NVMe controller/namespace info and read LBA 16");
@@ -1100,6 +1101,29 @@ fn cmd_ext2rm(path: &str) {
     }
 }
 
+fn cmd_blk() {
+    let count = blockdev::device_count();
+    println!("Block devices: {}", count);
+    serial_println!("Block devices: {}", count);
+    for dev in 0..count {
+        if let Some(info) = blockdev::info(dev) {
+            let model = core::str::from_utf8(&info.model[..info.model_len]).unwrap_or("?");
+            println!(
+                "  dev={} kind={} model='{}' sectors={} sector_size={}",
+                info.index, info.kind, model, info.sectors, info.sector_size
+            );
+            serial_println!(
+                "  dev={} kind={} model='{}' sectors={} sector_size={}",
+                info.index,
+                info.kind,
+                model,
+                info.sectors,
+                info.sector_size
+            );
+        }
+    }
+}
+
 fn cmd_cache() {
     let (hits, misses, entries) = block_cache::stats();
     println!(
@@ -1327,6 +1351,7 @@ pub fn execute_line(line: &str) {
         "power" => cmd_power(),
         "shutdown" => cmd_shutdown(),
         "cache" => cmd_cache(),
+        "blk" => cmd_blk(),
         "mouse" => cmd_mouse(),
         "net" => cmd_net(),
         "nvme" => cmd_nvme(),

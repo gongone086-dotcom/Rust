@@ -1,6 +1,13 @@
-# RustOS Secure Kernel (x86_64) — v2.36.0
+# RustOS Secure Kernel (x86_64) — v2.37.0
 
 نواة `no_std` مكتوبة بلغة Rust لمعمارية `x86_64`، تم التحقق من بنائها دون تحذيرات (`RUSTFLAGS="-D warnings"`) وتشغيلها فعليًا على QEMU وGitHub Actions مع 6 حزم اختبار سريعة عبر `isa-debug-exit`.
+
+## جديد `v2.37.0` — طبقة Block Device موحّدة + Page Cache (256 سطرًا)
+
+1. **`src/blockdev.rs`**: سجل موحّد يعرض كل أقراص AHCI (الفهرس = خانة AHCI) ثم NVMe namespace (إن وُجد) كأجهزة قطاعات 512 بايت: `device_count`/`info`/`read_sector`/`write_sector`/`is_nvme`، ويوجّه الطلبات إلى AHCI أو NVMe.
+2. **Page Cache**: سعة الكاش ارتفعت من 64 إلى **256 سطرًا (128 KiB)** مع LRU، والقراءة/الكتابة تمر عبر `blockdev` فيعمل الكاش مع NVMe أيضًا.
+3. **Partition scanner**: يقرأ عبر `blockdev`، وسطر `[BLK]` في `test-boot` يعرض كل جهاز (`dev=3 kind=nvme model='QEMU NVMe Ctrl' ...`)، و`blk_ok=true` في `hardening_ok` وسطر الإقلاع.
+4. **Shell**: أمر `blk` جديد لعرض الأجهزة.
 
 ## جديد `v2.36.0` — حسابات المستخدمين + تسجيل الدخول
 

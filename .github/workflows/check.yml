@@ -62,7 +62,7 @@ jobs:
             > ci-artifacts/serial-boot.log 2>&1 || status=$?
           cat ci-artifacts/serial-boot.log
           test "$status" -eq 33
-          grep -Fq "[RustOS v2.36.0] Boot OK" ci-artifacts/serial-boot.log
+          grep -Fq "[RustOS v2.37.0] Boot OK" ci-artifacts/serial-boot.log
           grep -Fq "mem_ok=true" ci-artifacts/serial-boot.log
           grep -Fq "heap_ok=true" ci-artifacts/serial-boot.log
           grep -Fq "ramfs_ok=true" ci-artifacts/serial-boot.log
@@ -89,6 +89,7 @@ jobs:
           grep -Fq "kpti_ok=true" ci-artifacts/serial-boot.log
           grep -Fq "perm_ok=true" ci-artifacts/serial-boot.log
           grep -Fq "users_ok=true" ci-artifacts/serial-boot.log
+          grep -Fq "blk_ok=true" ci-artifacts/serial-boot.log
           grep -Fq "[NET] present=true" ci-artifacts/serial-boot.log
           grep -Fq "arp_ok=true icmp_ok=true" ci-artifacts/serial-boot.log
           grep -Fq "dhcp_ok=true" ci-artifacts/serial-boot.log
@@ -122,7 +123,7 @@ jobs:
             > ci-artifacts/serial-q35.log 2>&1 || status=$?
           cat ci-artifacts/serial-q35.log
           test "$status" -eq 33
-          grep -Fq "[RustOS v2.36.0] Boot OK" ci-artifacts/serial-q35.log
+          grep -Fq "[RustOS v2.37.0] Boot OK" ci-artifacts/serial-q35.log
           grep -Fq "ecam=true" ci-artifacts/serial-q35.log
           grep -Fq "[APIC] mode=true timer_hz=100" ci-artifacts/serial-q35.log
           grep -Fq "[NET] present=true" ci-artifacts/serial-q35.log
@@ -148,6 +149,8 @@ jobs:
           grep -Fq "nvme_ok=true" ci-artifacts/serial-q35.log
           grep -Fq "[NVME] model='QEMU NVMe Ctrl'" ci-artifacts/serial-q35.log
           grep -Fq "marker_ok=true write_ok=true" ci-artifacts/serial-q35.log
+          grep -Fq "blk_ok=true" ci-artifacts/serial-q35.log
+          grep -Fq "kind=nvme" ci-artifacts/serial-q35.log
 
       - name: Build & run Ring 3 multi-process ELF64 suite (isa-debug-exit)
         shell: bash

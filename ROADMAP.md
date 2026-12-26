@@ -1,8 +1,8 @@
 # RustOS — خريطة التطوير (Roadmap)
 
-> الحالة الحالية: **v2.36.0** — نواة x86_64 أحادية النواة (Uniprocessor) بـ Ring 3 multi-process،
+> الحالة الحالية: **v2.37.0** — نواة x86_64 أحادية النواة (Uniprocessor) بـ Ring 3 multi-process،
 > إدارة ذاكرة افتراضية/فيزيائية، جدولة استباقية، IPC، RamFS، ELF64، وسجل تدقيق HMAC-SHA256،
-> مع توسيع ديناميكي للـKernel Heap وOOM handler وCrashRecord، ودعم ELF PIE (ET_DYN + ASLR)، تعداد PCI، واكتشاف جداول ACPI، وBARs/Capabilities لأجهزة PCI، ووصول ECAM عبر MCFG، وأول درايفر تخزين AHCI (قراءة أقراص SATA)، وFAT32 قراءة/كتابة فوقه، وطبقة VFS موحّدة، ومجلدات فرعية وحذف في FAT32، وتشغيل HPET وقراءة IOAPIC/LAPIC، وPartition Manager + Ext2 قراءة/كتابة، وإدارة طاقة ACPI (shutdown/reboot)، ودعم LFN وBlock Cache، وThreads أساسية عبر `SYS_CLONE`، وإنشاء أسماء FAT32 الطويلة، وSignals أساسية، وFutex/Waitpid للـThreads، وماوس PS/2 (IRQ12)، وRust SDK للـRing 3، وTLS لكل Thread، ووضع APIC (مؤقت LAPIC بتردد 100Hz + توجيه IOAPIC للكيبورد/COM1/الماوس)، وSignal handlers في user-space عبر `SYS_SIGACTION`/`SYS_SIGRETURN`/`SYS_SIGPROCMASK`، وبداية الشبكات: درايفر e1000 + Ethernet/ARP/IPv4/ICMP echo + UDP + DHCP client + DNS resolver + Socket API أولية (UDP/DNS/NET_INFO) وتطبيق Ring 3 شبكي، ودرايفر NVMe (طوابير Admin + I/O وقراءة/كتابة كتل)، وVFS file descriptors للمستخدم (open/read/write/close/size)، وTCP مصغّر (اتصال/بيانات/إغلاق عبر loopback + syscalls)، وKPTI-lite (CR3 مقيّد لـRing 3 + تبديل CR3 عند الدخول/الخروج)، وصلاحيات ملفات + UID/GID + روابط رمزية، وحسابات مستخدمين + تسجيل دخول.
+> مع توسيع ديناميكي للـKernel Heap وOOM handler وCrashRecord، ودعم ELF PIE (ET_DYN + ASLR)، تعداد PCI، واكتشاف جداول ACPI، وBARs/Capabilities لأجهزة PCI، ووصول ECAM عبر MCFG، وأول درايفر تخزين AHCI (قراءة أقراص SATA)، وFAT32 قراءة/كتابة فوقه، وطبقة VFS موحّدة، ومجلدات فرعية وحذف في FAT32، وتشغيل HPET وقراءة IOAPIC/LAPIC، وPartition Manager + Ext2 قراءة/كتابة، وإدارة طاقة ACPI (shutdown/reboot)، ودعم LFN وBlock Cache، وThreads أساسية عبر `SYS_CLONE`، وإنشاء أسماء FAT32 الطويلة، وSignals أساسية، وFutex/Waitpid للـThreads، وماوس PS/2 (IRQ12)، وRust SDK للـRing 3، وTLS لكل Thread، ووضع APIC (مؤقت LAPIC بتردد 100Hz + توجيه IOAPIC للكيبورد/COM1/الماوس)، وSignal handlers في user-space عبر `SYS_SIGACTION`/`SYS_SIGRETURN`/`SYS_SIGPROCMASK`، وبداية الشبكات: درايفر e1000 + Ethernet/ARP/IPv4/ICMP echo + UDP + DHCP client + DNS resolver + Socket API أولية (UDP/DNS/NET_INFO) وتطبيق Ring 3 شبكي، ودرايفر NVMe (طوابير Admin + I/O وقراءة/كتابة كتل)، وVFS file descriptors للمستخدم (open/read/write/close/size)، وTCP مصغّر (اتصال/بيانات/إغلاق عبر loopback + syscalls)، وKPTI-lite (CR3 مقيّد لـRing 3 + تبديل CR3 عند الدخول/الخروج)، وصلاحيات ملفات + UID/GID + روابط رمزية، وحسابات مستخدمين + تسجيل دخول، وطبقة Block Device موحّدة (AHCI+NVMe) وPage Cache 128KiB.
 >
 > الرموز: ✅ منفّذ ومغطّى باختبار — 🟡 جزئي/أساس موجود — ⛔ مخطط (لم يبدأ)
 
@@ -44,13 +44,13 @@
 | FAT32 | ✅ | قراءة/كتابة/حذف + مجلدات فرعية (v2.13.0) + قراءة وإنشاء الأسماء الطويلة LFN مع اسم مختصر فريد (v2.18.0–v2.20.0). |
 | Ext2 | ✅ | قراءة وكتابة عبر VFS على `/ext2`: تخصيص/تحرير كتل وinodes، إنشاء/استبدال/حذف ملفات ومجلدات فارغة، كتل مباشرة + غير مباشرة مفردة (v2.16.0)؛ غير مباشرة مزدوجة للكتابة/journaling لاحقاً. |
 | RamFS محسّن | ✅ | حدود 64 ملف/128 KiB/16 KiB للملف، تحقق أسماء، قراءة zero-copy عبر `with_file`، حماية read-only. |
-| Block Device Driver | 🟡 | قراءة/كتابة قطاعات 512 بايت عبر AHCI polling/DMA (`read_sector_at`/`write_sector_at`)؛ المطلوب تجريد `BlockDevice` + IRQ + VFS. |
+| Block Device Driver | 🟡 | طبقة `blockdev` موحّدة (AHCI + NVMe) بأجهزة 512B مع `info`/`read_sector`/`write_sector` (v2.37.0)؛ المتبقي: مقاطعات/MSI وqueued I/O. |
 | SATA/AHCI | ✅ | اكتشاف المتحكم، تهيئة المنفذ، IDENTIFY، وقراءة قطاعات DMA (v2.9.0)؛ الكتابة/queued commands لاحقاً. |
 | NVMe Driver | ✅ | اكتشاف PCI، BAR0 MMIO، Admin queues + IDENTIFY + Create I/O CQ/SQ، قراءة/كتابة كتل (512B/4KB) مع اختبار marker + write/read-back (v2.31.0)؛ المتبقي: مقاطعات/MSI-X وqueued I/O متعدد. |
 | Partition Manager | ✅ | قراءة MBR (4 مدخلات) وGPT (protective MBR + EFI PART + مدخلات 128 بايت) + أمر `parts` (v2.15.0). |
 | File Permissions | 🟡 | UID/GID لكل عملية + owner/mode في RamFS + فرض القراءة/الكتابة في `SYS_FS_OPEN` + `SYS_FS_STAT`/`SYS_FS_CHMOD` (v2.35.0)؛ المتبقي: أذونات FAT32/ext2 وchown. |
 | Symbolic Links | 🟡 | روابط رمزية في RamFS (`SYS_FS_SYMLINK`/`SYS_FS_READLINK`) مع متابعتها في VFS (v2.35.0)؛ المتبقي: روابط على FAT32/ext2. |
-| File Caching | 🟡 | كاش قطاعات 512B write-through بسعة 64 سطرًا (LRU) مشترك لـFAT32/ext2 (v2.18.0)؛ المطلوب page cache بكتل أكبر. |
+| File Caching | ✅ | Page cache write-through بـ256 سطرًا (128 KiB، LRU) فوق `blockdev` مشترك لـFAT32/ext2/partition (v2.37.0)؛ (كتل أكبر/read-ahead لاحقًا). |
 | Journaling FS | ⛔ | لاحقاً (ext3/ext4-like). |
 
 ## 4. تعريفات الأجهزة (Hardware Drivers)
@@ -61,7 +61,7 @@
 | ACPI | 🟡 | اكتشاف RSDP/RSDT/XSDT وتحليل FACP/MADT/HPET/MCFG (v2.6.0)، تشغيل HPET وقراءة IOAPIC/LAPIC (v2.14.0)، وإدارة الطاقة S5 shutdown/reboot عبر FADT (v2.17.0)؛ المطلوب تحويل المقاطعات لـIOAPIC/APIC timer ونوم S3. |
 | USB / xHCI | ⛔ | يحتاج PCIe + مؤقت عالي الدقة. |
 | USB HID | ⛔ | ماوس/كيبورد فوق xHCI (يوجد حالياً PS/2 mouse عبر i8042/IRQ12 في v2.23.0). |
-| AHCI / NVMe | 🟡 | AHCI (v2.9.0) + NVMe (v2.31.0)؛ المتبقي: NVMe interrupts + block layer موحّد. |
+| AHCI / NVMe | ✅ | AHCI (v2.9.0) + NVMe (v2.31.0) + طبقة block موحّدة (v2.37.0)؛ (مقاطعات/MSI لاحقًا). |
 | Intel / AMD Audio | ⛔ | HDA controller + codec. |
 | GPU Driver | ⛔ | يبدأ بـ framebuffer بسيط ثم virtio-gpu/Bochs. |
 | Ethernet | 🟡 | درايفر e1000 (polling، QEMU user-mode net) (v2.28.0)؛ المتبقي: virtio-net + مقاطعات/MSI. |
@@ -153,7 +153,8 @@
 - ✅ إضافات v2.34.0: KPTI-lite — user PML4 مقيّد + زوج CR3 لكل عملية + تبديل CR3 في مساري syscall والمقاطعات + `kpti_self_test`.
 - ✅ إضافات v2.35.0: UID/GID + صلاحيات ملفات RamFS (owner/mode) + روابط رمزية + `SYS_GETUID/SETUID/GETGID/SETGID/FS_STAT/FS_CHMOD/FS_SYMLINK/FS_READLINK` + `perm_app.elf`.
 - ✅ إضافات v2.36.0: حسابات المستخدمين + `SYS_LOGIN` (SHA-256 مملّح) + `whoami`/`login` + `login_app.elf`.
-- ⏭️ التالي: SMP (SIPI + per-CPU + swapgs + spinlocks + TLB shootdown)، أو Page Cache/BlockDevice، أو TCP استقبال من NIC.
+- ✅ إضافات v2.37.0: طبقة `blockdev` موحّدة (AHCI+NVMe) + Page Cache 256 سطرًا (128KiB) + فحص أقسام عبر blockdev + أمر `blk` + `blk_ok`.
+- ⏭️ التالي: SMP (SIPI + per-CPU + swapgs + spinlocks + TLB shootdown)، أو TCP استقبال من NIC/إعادة إرسال، أو Stack Canaries/Dynamic Linking.
 - **معيار القبول**: كل اختبارات `test-*` خضراء + اختبارات جديدة لـ threads/ELF PIE/OOM.
 
 ### Phase 2 — Hardware Foundation

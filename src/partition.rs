@@ -1,6 +1,6 @@
-//! MBR / GPT partition table parser over the AHCI block layer.
+//! MBR / GPT partition table parser over the unified block device layer.
 
-use crate::ahci;
+use crate::blockdev;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -18,11 +18,11 @@ pub struct Partition {
 
 fn read_sector(drive: usize, lba: u64) -> Option<[u8; 512]> {
     let mut sec = [0u8; 512];
-    ahci::read_sector_at(drive, lba, &mut sec)?;
+    blockdev::read_sector(drive, lba, &mut sec)?;
     Some(sec)
 }
 
-/// Scans the partition table of AHCI drive `drive` (MBR, or GPT when a protective MBR with
+/// Scans the partition table of block device `drive` (MBR, or GPT when a protective MBR with
 /// type `0xEE` is present). Returns an empty list when no table or no entries are found.
 pub fn scan_drive(drive: usize) -> Vec<Partition> {
     let mut out: Vec<Partition> = Vec::new();

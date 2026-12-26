@@ -1,11 +1,12 @@
-//! Small write-through sector cache (LRU eviction) shared by the filesystem drivers
-//! (FAT32, ext2) on top of the AHCI block layer.
+//! Write-through page cache (LRU eviction, 256 × 512-byte sectors = 128 KiB) shared by
+//! the filesystem drivers (FAT32, ext2) and the partition scanner on top of the unified
+//! block device layer (`blockdev`: AHCI + NVMe).
 
-use crate::ahci;
+use crate::blockdev;
 use spin::Mutex;
 use x86_64::instructions::interrupts;
 
-const CACHE_LINES: usize = 64;
+const CACHE_LINES: usize = 256;
 
 #[derive(Clone, Copy)]
 struct CacheLine {
@@ -63,8 +64,8 @@ impl BlockCache {
 
 static CACHE: Mutex<BlockCache> = Mutex::new(BlockCache::new());
 
-/// Cached sector read. On a miss the sector is fetched from AHCI and inserted (evicting the
-/// least recently used line when full).
+/// Cached sector read. On a miss the sector is fetched through the block device layer
+/// and inserted (evicting the least recently used line when full).
 pub fn read_sector_at(drive: usize, lba: u64, out: &mut [u8; 512]) -> Option<()> {
     interrupts::without_interrupts(|| {
         let mut cache = CACHE.lock();
@@ -77,7 +78,7 @@ pub fn read_sector_at(drive: usize, lba: u64, out: &mut [u8; 512]) -> Option<()>
             return Some(());
         }
         let mut data = [0u8; 512];
-        ahci::read_sector_at(drive, lba, &mut data)?;
+        blockdev::read_sector(drive, lba, &mut data)?;
         cache.misses += 1;
         let slot = cache.victim();
         cache.lines[slot] = CacheLine {
@@ -92,10 +93,10 @@ pub fn read_sector_at(drive: usize, lba: u64, out: &mut [u8; 512]) -> Option<()>
     })
 }
 
-/// Write-through sector write: updates AHCI first, then refreshes/inserts the cache line.
+/// Write-through sector write: updates the device first, then refreshes/inserts the line.
 pub fn write_sector_at(drive: usize, lba: u64, data: &[u8; 512]) -> Option<()> {
     interrupts::without_interrupts(|| {
-        ahci::write_sector_at(drive, lba, data)?;
+        blockdev::write_sector(drive, lba, data)?;
         let mut cache = CACHE.lock();
         cache.clock = cache.clock.wrapping_add(1);
         let stamp = cache.clock;
@@ -129,9 +130,9 @@ pub fn stats() -> (u64, u64, usize) {
 }
 
 /// Self-test: reading the same sector twice must hit the cache on the second read (skipped
-/// when no AHCI drive exists).
+/// when no block device exists).
 pub fn self_test() -> bool {
-    if ahci::port_count() == 0 {
+    if blockdev::device_count() == 0 {
         return true;
     }
     let (hits0, misses0, _) = stats();

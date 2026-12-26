@@ -20,7 +20,7 @@ pub struct RamFile {
     pub name: String,
     pub read_only: bool,
     pub data: Vec<u8>,
-    /// Owner user/group IDs and POSIX-style permission bits (v2.36.0).
+    /// Owner user/group IDs and POSIX-style permission bits (v2.37.0).
     pub uid: u32,
     pub gid: u32,
     pub mode: u32,
@@ -219,10 +219,10 @@ pub fn init() {
         let mut fs = RAMFS.lock();
         let _ = fs.write(
             "motd",
-            b"Welcome to RustOS v2.36.0 RamFS! Try 'ls', 'cat motd', 'write note hello', 'cat note'.\n",
+            b"Welcome to RustOS v2.37.0 RamFS! Try 'ls', 'cat motd', 'write note hello', 'cat note'.\n",
             true,
         );
-        let _ = fs.write("version", b"RustOS 2.36.0 x86_64\n", true);
+        let _ = fs.write("version", b"RustOS 2.37.0 x86_64\n", true);
     });
 }
 
